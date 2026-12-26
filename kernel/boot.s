@@ -7,6 +7,10 @@
  * at 0xC0100000, so this code builds the boot page tables, enables paging
  * and continues in the higher half.
  *
+ * Boot protocol v1: EAX holds the physical address of the boot_info_t
+ * structure (include/bootinfo.h).  It is kept in EBX across the paging
+ * setup and passed to kernel_main() as a higher-half pointer.
+ *
  * Memory map set up here:
  *   - 256 page tables (1 MiB in .bss) mapping physical 0 - 1 GiB at
  *     0xC0000000 - 0xFFFFFFFF.
@@ -20,6 +24,7 @@
 .global _start
 .type _start, @function
 _start:
+    movl %eax, %ebx                 /* boot_info_t physical pointer */
     cli
     cld
 
@@ -104,7 +109,13 @@ _start_higher:
     /* Remember the physical address of the boot page directory (CR3). */
     movl $boot_page_directory - KERNEL_VMA, kernel_page_table
 
+    /* kernel_main(boot_info_t *boot): convert the hand-off pointer to the
+     * higher-half direct-map address. */
+    movl %ebx, %eax
+    addl $KERNEL_VMA, %eax
+    pushl %eax
     call kernel_main
+    addl $4, %esp
 
     /* kernel_main never returns; halt forever if it does. */
 3:
@@ -126,6 +137,11 @@ boot_page_directory:
 .global boot_page_tables
 boot_page_tables:
     .skip 1048576                   /* 256 page tables x 4096 bytes */
+
+.align 4096
+.global boot_stack_guard
+boot_stack_guard:
+    .skip 4096                      /* unmapped guard page below the boot stack */
 
 .align 16
 stack_bottom:

@@ -529,8 +529,8 @@ static int sys_mprotect(uint32_t addr, size_t length, int prot)
 
     /* Update PTEs for already-mapped pages (walk the page tables). */
     for (uint32_t a = start; a < end; a += 0x1000) {
-        if (arch_mm_user_present(task, a))
-            arch_mm_set_user_writable(task, a, (vm_flags & VM_WRITE) != 0);
+        if (mmu_user_present(task, a))
+            mmu_set_user_writable(task, a, (vm_flags & VM_WRITE) != 0);
     }
 
     return 0;
@@ -566,7 +566,7 @@ static int sys_munmap(uint32_t addr, size_t length)
                     !(vma->vm_flags & VM_IO)) {
                     for (uint32_t a = vma->vm_start; a < vma->vm_end;
                          a += 0x1000) {
-                        if (arch_mm_user_present(task, a)) {
+                        if (mmu_user_present(task, a)) {
                             uint32_t file_off =
                                 vma->vm_file_off + (a - vma->vm_start);
                             char page[0x1000];
@@ -576,8 +576,13 @@ static int sys_munmap(uint32_t addr, size_t length)
                     }
                 }
 
-                /* Unmap pages in this region (in the task's own pgdir) */
-                arch_mm_unmap_user_range(task, vma->vm_start, vma->vm_end);
+                /* Unmap pages in this region (in the task's own pgdir).
+                 * Normal mappings release their frames (and COW reference
+                 * counts); device mappings are just cleared. */
+                if (vma->vm_flags & VM_IO)
+                    mmu_unmap_user_range(task, vma->vm_start, vma->vm_end);
+                else
+                    mmu_free_user_pages(task, vma->vm_start, vma->vm_end);
                 
                 /* vma_destroy unlinks from the list AND frees the VMA.
                  * (vma_remove must NOT be called first: its list_del

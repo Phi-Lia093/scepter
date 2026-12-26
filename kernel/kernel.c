@@ -34,14 +34,48 @@
 #include "kernel/exec.h"
 #include "net/net.h"
 #include "driver/net/rtl8139.h"
+#include "bootinfo.h"
+#include "paging.h"
 
+extern char boot_stack_guard[];
+
+/* Boot protocol hand-off (see include/bootinfo.h). */
+boot_info_t *g_boot_info = NULL;
+char boot_console[16] = "tty0";
+
+/* Pick the console=word out of the boot command line.  Only the device
+ * name is needed by the kernel; userspace gets it via CONSOLE=. */
+static void parse_cmdline(const char *cmd)
+{
+    while (*cmd) {
+        const char *v;
+        int n = 0;
+        while (*cmd == ' ' || *cmd == '\t' || *cmd == '\r' || *cmd == '\n')
+            cmd++;
+        if (cmd[0] == 'c' && cmd[1] == 'o' && cmd[2] == 'n' && cmd[3] == 's' &&
+            cmd[4] == 'o' && cmd[5] == 'l' && cmd[6] == 'e' && cmd[7] == '=') {
+            v = cmd + 8;
+            while (*v && *v != ' ' && *v != '\t' && *v != '\r' && *v != '\n' &&
+                   n < (int)sizeof(boot_console) - 1)
+                boot_console[n++] = *v++;
+            boot_console[n] = '\0';
+            if (n == 0)
+                strcpy(boot_console, "tty0");
+            return;
+        }
+        while (*cmd && *cmd != ' ' && *cmd != '\t' && *cmd != '\r' && *cmd != '\n')
+            cmd++;
+    }
+}
 
 /* =========================================================================
  * kernel_main
  * ========================================================================= */
 
-void kernel_main(void)
+void kernel_main(boot_info_t *boot)
 {
+    g_boot_info = boot;
+
     /* ------------------------------------------------------------------
      * CPU / interrupt infrastructure (i386: GDT/TSS/IDT,
      * exception gates, IRQ gates, early PIC for boot)
@@ -51,6 +85,36 @@ void kernel_main(void)
     /* VGA and serial for early output */
     vga_init();
     serial_init();  /* Initialize serial port early for logging */
+
+    /* Boot protocol information from the stage-2 loader. */
+    if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC &&
+        g_boot_info->version == BOOT_INFO_VERSION) {
+        uint32_t i;
+        printk("[BOOT] protocol v%u, BIOS drive 0x%x, boot partition %u, root partition %u\n",
+               g_boot_info->version, g_boot_info->boot_drive,
+               g_boot_info->boot_partition, g_boot_info->root_partition);
+        printk("[BOOT] E820 map (%u entries):\n", g_boot_info->e820_count);
+        for (i = 0; i < g_boot_info->e820_count; i++) {
+            boot_e820_entry_t *e = &g_boot_info->e820[i];
+            printk("[E820] 0x%08x%08x - 0x%08x%08x  type %u\n",
+                   (uint32_t)(e->base >> 32), (uint32_t)e->base,
+                   (uint32_t)((e->base + e->length) >> 32),
+                   (uint32_t)(e->base + e->length), e->type);
+        }
+        printk("[BOOT] cmdline: '%s'\n", g_boot_info->cmdline);
+        parse_cmdline(g_boot_info->cmdline);
+    } else {
+        printk("[BOOT] WARNING: no valid boot protocol data; using CPU fallbacks\n");
+        g_boot_info = NULL;
+    }
+    printk("[BOOT] console: %s\n", boot_console);
+
+    /* /dev/ttyS0: the serial console tty (COM1). */
+    serial_tty_init();
+
+    /* Guard page below the initial (PID 0) kernel stack.  It is part of the
+     * kernel image, so no allocator gets confused by the unmapped page. */
+    unmap_page((uintptr_t)boot_stack_guard);
 
     /* ------------------------------------------------------------------
      * Memory management (detects RAM, initializes buddy & slab)
@@ -125,17 +189,39 @@ void kernel_main(void)
     /* Disk layout (see tools/mkimage.py):
      *   partition 1 = FAT16 boot partition (boot loader + /boot/kernel.elf)
      *   partition 2 = ext2 root filesystem (/init, /bin, ...)
-     * hda's partition table is block device 4 on IDE and 12 on AHCI;
-     * partition numbering inside fs_mount() is 1-based. */
-    int root_dev = (ahci_disk_count() > 0) ? 12 : 4;
-    if (fs_mount(root_dev, 2, "ext2", "/") != 0) {
-        printk("[KERNEL] ext2 root mount failed (dev %d), trying minix3...\n",
-               root_dev);
-        if (fs_mount(root_dev, 2, "minix3", "/") != 0) {
-            printk("[KERNEL] Failed to mount root filesystem (dev %d)\n",
-                   root_dev);
+     * The boot loader records the root partition in boot_info.  The physical
+     * disk is whichever block device actually carries that partition: IDE
+     * disks register their partition-table device as 4..7 and AHCI disks as
+     * 12..15 (see part_mbr.c), so try each candidate instead of guessing
+     * from the presence of an AHCI controller. */
+    {
+        static const int root_candidates[] = { 4, 5, 6, 7, 12, 13, 14, 15 };
+        int root_part = 2;
+        int mounted = 0;
+        uint32_t i;
+
+        if (g_boot_info && g_boot_info->root_partition)
+            root_part = (int)g_boot_info->root_partition;
+        if (root_part < 1 || root_part > 4)
+            root_part = 2;
+
+        for (i = 0; i < sizeof(root_candidates) / sizeof(root_candidates[0]); i++) {
+            int dev = root_candidates[i];
+            if (fs_mount(dev, root_part, "ext2", "/") == 0) {
+                mounted = 1;
+                break;
+            }
+            if (fs_mount(dev, root_part, "minix3", "/") == 0) {
+                mounted = 1;
+                break;
+            }
+        }
+        if (!mounted) {
+            printk("[KERNEL] Failed to mount root filesystem (partition %d on any IDE/AHCI disk)\n",
+                   root_part);
             sti();
-            while (1);
+            while (1)
+                hlt();
         }
     }
     

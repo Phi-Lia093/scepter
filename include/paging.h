@@ -105,35 +105,35 @@ void *create_user_pgdir(void);
  * ========================================================================= */
 
 /** Initialize the task's MMU state (zero user half, map kernel half). */
-void arch_mm_init(struct task_struct *task);
+void mmu_init(struct task_struct *task);
 
 /** Free all physical pages mapped in [start, end) of the task's user space. */
-void arch_mm_free_user_pages(struct task_struct *task, uintptr_t start, uintptr_t end);
+void mmu_free_user_pages(struct task_struct *task, uintptr_t start, uintptr_t end);
 
 /** Free all user page tables and clear the user half of the page directory. */
-void arch_mm_free_user_tables(struct task_struct *task);
-void arch_mm_free_pgd(struct task_struct *task);
+void mmu_free_user_tables(struct task_struct *task);
+void mmu_free_pgd(struct task_struct *task);
 
 /**
  * Duplicate the parent's user address space into the child (eager copy:
  * every present user page is copied).  Used by fork().
  * @return 0 on success, -1 on out-of-memory
  */
-int arch_mm_copy_user(struct task_struct *parent, struct task_struct *child);
+int mmu_copy_user(struct task_struct *parent, struct task_struct *child);
 
 /** Map one user page in the task's address space. */
-int arch_mm_map_user(struct task_struct *task, uintptr_t vaddr, uintptr_t phys, uint32_t flags);
+int mmu_map_user(struct task_struct *task, uintptr_t vaddr, uintptr_t phys, uint32_t flags);
 
 /** Physical address (CR3 value) of the task's page directory. */
-uint32_t arch_mm_get_pgd_phys(struct task_struct *task);
+uint32_t mmu_get_pgd_phys(struct task_struct *task);
 
 /** Is the user page at vaddr present in the task's page tables? */
-int arch_mm_user_present(struct task_struct *task, uintptr_t vaddr);
+int mmu_user_present(struct task_struct *task, uintptr_t vaddr);
 
 /** Set/clear write permission on one already-present user page (mprotect). */
-void arch_mm_set_user_writable(struct task_struct *task, uintptr_t vaddr, int writable);
+void mmu_set_user_writable(struct task_struct *task, uintptr_t vaddr, int writable);
 
 /** Clear (unmap) user PTEs in [start, end) and invalidate the TLB. */
-void arch_mm_unmap_user_range(struct task_struct *task, uintptr_t start, uintptr_t end);
+void mmu_unmap_user_range(struct task_struct *task, uintptr_t start, uintptr_t end);
 
 #endif /* ARCH_PAGING_H */

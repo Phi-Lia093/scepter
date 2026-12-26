@@ -38,7 +38,7 @@ set(STAGE2_CFLAGS
     -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie
     -fno-common -fno-asynchronous-unwind-tables -fno-unwind-tables
     -mno-sse -mno-sse2 -mno-mmx -mno-80387 -O2 -Wall -Wextra
-    -Wno-unused-parameter)
+    -Wno-unused-parameter -I${PROJECT_SOURCE_DIR}/include)
 
 add_custom_command(
     OUTPUT ${STAGE2_BIN}

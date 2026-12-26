@@ -11,6 +11,7 @@
 #include "mm/slab.h"
 #include "mm/buddy.h"
 #include "mm/mm.h"
+#include "driver/char/serial.h"
 
 /* ============================================================================
  * Global Variables
@@ -45,7 +46,7 @@ void init_task_mm(task_struct_t *task)
     
     /* Set up i386 MMU state (zero user half, map kernel
      * half of the page directory). */
-    arch_mm_init(task);
+    mmu_init(task);
     
     /* Set up memory region defaults */
     task->mm.code_start = USER_TEXT_START;
@@ -109,8 +110,21 @@ task_struct_t *alloc_task(void)
     task->state = TASK_READY;
     task->next_fd = 0;
     
-    /* Allocate kernel stack (16KB = 4 pages, from direct-mapped region) */
-    task->kernel_stack = (uintptr_t)page_alloc(KERNEL_STACK_SIZE);
+    /* Allocate a 32KB kernel stack plus one guard page directly below it.
+     * The guard page stays allocated in the bitmap but its direct-map PTE is
+     * cleared, so a stack overflow hits an unmapped page instead of
+     * silently corrupting the next allocation. */
+    {
+        uintptr_t stack_block = (uintptr_t)page_alloc(KERNEL_STACK_SIZE + PAGE_SIZE);
+        if (!stack_block) {
+            printk("[SCHED] Failed to allocate kernel stack\n");
+            kfree(task);
+            return NULL;
+        }
+        task->kernel_stack_guard = stack_block;
+        task->kernel_stack = stack_block + PAGE_SIZE;
+        unmap_page(stack_block);
+    }
     if (!task->kernel_stack) {
         printk("[SCHED] Failed to allocate kernel stack\n");
         kfree(task);
@@ -135,7 +149,15 @@ void free_task(task_struct_t *task)
         return;
     }
     
-    /* Free kernel stack (16KB = 4 pages, page_free frees one page per call) */
+    /* Free kernel stack (32KB = 8 pages) and its guard page.  The guard's
+     * direct-map PTE must be restored before the frame goes back to the
+     * page allocator. */
+    if (task->kernel_stack_guard) {
+        map_page(NULL, task->kernel_stack_guard,
+                 VIRT_TO_PHYS(task->kernel_stack_guard), 0x3);
+        page_free((void *)task->kernel_stack_guard);
+        task->kernel_stack_guard = 0;
+    }
     if (task->kernel_stack) {
         for (int i = 0; i < KERNEL_STACK_PAGES; i++)
             page_free((void *)(task->kernel_stack + i * PAGE_SIZE));
@@ -145,9 +167,9 @@ void free_task(task_struct_t *task)
      * user page tables themselves.  (sys_exec keeps the mmu_state state in
      * sync with the active CR3, so this walks the process's real, current
      * mappings.) */
-    arch_mm_free_user_pages(task, 0, USER_STACK_TOP);
-    arch_mm_free_user_tables(task);
-    arch_mm_free_pgd(task);
+    mmu_free_user_pages(task, 0, USER_STACK_TOP);
+    mmu_free_user_tables(task);
+    mmu_free_pgd(task);
     
     /* Free task structure itself.
      * task_struct is kalloc'd directly from the buddy allocator (its size
@@ -193,9 +215,18 @@ void timer_tick(int in_user)
 {
     list_head_t *pos;
 
+    /* Poll COM1 for /dev/ttyS0 input and wake serial-console readers. */
+    serial_tty_tick();
+
     /* ITIMER_REAL: counts for every task, every tick. */
     list_for_each(pos, &task_list) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+
+        /* Aging: a READY task that is not running accumulates wait time.
+         * pick_next_task() turns this into a temporary priority boost so a
+         * low-priority task can never starve completely. */
+        if (t != current && t->state == TASK_READY && t->wait_ticks < 100000u)
+            t->wait_ticks++;
 
         if (t->itimer_remaining > 0) {
             t->itimer_remaining--;
@@ -312,6 +343,14 @@ task_struct_t *pick_next_task(void)
     task_struct_t *next = NULL;
     list_head_t *pos;
 
+    /* Effective priority = nice value minus one step per 0.5 s spent waiting
+     * READY.  A low-priority task is therefore boosted until it gets a turn
+     * (capped at nice -20), which prevents starvation without giving up
+     * priority scheduling for runnable tasks. */
+    #define EFF_PRIO(t) \
+        (((t)->priority - (int)((t)->wait_ticks / 50u)) < -20 \
+             ? -20 : ((t)->priority - (int)((t)->wait_ticks / 50u)))
+
     /* Find the best (lowest) nice value among runnable READY tasks that
      * are NOT the current task. */
     int best_other = 1000;
@@ -319,8 +358,8 @@ task_struct_t *pick_next_task(void)
         task_struct_t *task = list_entry(pos, task_struct_t, task_list);
         if (task->state != TASK_READY || task == current)
             continue;
-        if (task->priority < best_other)
-            best_other = task->priority;
+        if (EFF_PRIO(task) < best_other)
+            best_other = EFF_PRIO(task);
     }
 
     /* If the current task is strictly better than every other runnable
@@ -332,7 +371,7 @@ task_struct_t *pick_next_task(void)
         if (current->state == TASK_RUNNING)
             return current;
     } else if (current->state == TASK_RUNNING &&
-               current->priority < best_other) {
+               EFF_PRIO(current) < best_other) {
         return current;
     }
 
@@ -342,7 +381,7 @@ task_struct_t *pick_next_task(void)
         list_for_each(pos, &task_list) {
             task_struct_t *task = list_entry(pos, task_struct_t, task_list);
             if (task->state != TASK_READY ||
-                task->priority != best_other)
+                EFF_PRIO(task) != best_other)
                 continue;
             if (found_current) {
                 next = task;
@@ -355,7 +394,7 @@ task_struct_t *pick_next_task(void)
             list_for_each(pos, &task_list) {
                 task_struct_t *task = list_entry(pos, task_struct_t, task_list);
                 if (task->state == TASK_READY &&
-                    task->priority == best_other && task != current) {
+                    EFF_PRIO(task) == best_other && task != current) {
                     next = task;
                     break;
                 }
@@ -377,6 +416,7 @@ task_struct_t *pick_next_task(void)
         next->state = TASK_RUNNING;
     }
 
+    #undef EFF_PRIO
     return next;
 }
 
@@ -400,6 +440,7 @@ void schedule(void)
         }
     }
     next->state = TASK_RUNNING;
+    next->wait_ticks = 0;
     
     /* Update current */
     current = next;
@@ -418,7 +459,7 @@ void schedule(void)
         /* Kernel task: use stored physical address directly */
         new_cr3 = kernel_pgdir_phys();
     } else {
-        new_cr3 = arch_mm_get_pgd_phys(next);
+        new_cr3 = mmu_get_pgd_phys(next);
     }
     
     /* Perform context switch */

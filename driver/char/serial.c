@@ -227,6 +227,18 @@ static int serial_read(int scnd_id)
     return (char)serial_read_byte(port->io_port);
 }
 
+int serial_try_read(int port_id)
+{
+    if (port_id < 0 || port_id >= serial_port_count)
+        return -1;
+    serial_port_t *port = &serial_ports[port_id];
+    if (!port->active)
+        return -1;
+    if (!(inb(port->io_port + SERIAL_LINE_STATUS) & LSR_DATA_READY))
+        return -1;
+    return (unsigned char)serial_read_byte(port->io_port);
+}
+
 /**
  * Write to serial port
  */

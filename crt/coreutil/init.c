@@ -45,9 +45,16 @@ int main(int argc, char *argv[], char *envp[])
             printf("init: tmpfs mount failed (errno=%d)\n", errno);
     }
 
-    /* Set up the console as fd 0/1/2 */
-    if (open("/dev/tty0", O_RDWR) < 0) {
-        printf("init: cannot open /dev/tty0\n");
+    /* Set up the console as fd 0/1/2.  The boot command line (console=...)
+     * reaches us as CONSOLE=; default is the VGA tty0. */
+    char console_path[32] = "/dev/tty0";
+    {
+        const char *con = getenv("CONSOLE");
+        if (con && *con)
+            snprintf(console_path, sizeof(console_path), "/dev/%s", con);
+    }
+    if (open(console_path, O_RDWR) < 0) {
+        printf("init: cannot open %s\n", console_path);
         exit(1);
     }
     dup(0);

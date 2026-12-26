@@ -176,12 +176,6 @@ void panic_isr(regs_t *r)
     printk("CR0=%08x  CR2=%08x  CR3=%08x  CR4=%08x\n",
            read_cr0(), read_cr2(), read_cr3(), read_cr4());
 
-    /* Stack dump – print 8 words from the faulting stack */
-    printk("\nStack dump (EIP area):\n");
-    uint32_t *stack = (uint32_t *)r->eip;
-    for (int i = 0; i < 8; i++)
-        printk("  [%08x] %08x\n",
-               (uint32_t)(stack + i), stack[i]);
-
+    /* panic() prints a real EBP-chain stack trace before halting. */
     panic(name);
 }

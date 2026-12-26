@@ -48,6 +48,22 @@ This runs QEMU without a window, stops it after 15 seconds and prints the tail
 of the serial log.  `--gdb` adds QEMU's GDB stub on `tcp::1234` and starts
 paused; `--no-build` boots the existing `scepter.img`.
 
+### Serial console
+
+The kernel command line is read from an optional `/boot/cmdline` file in the
+FAT boot partition.  `--cmdline` writes it; `--serial-console` is shorthand
+for `console=ttyS0`:
+
+```text
+python tools/scepter.py run --cmdline "console=ttyS0"
+python tools/scepter.py run --serial-console
+```
+
+With `console=ttyS0`, init opens `/dev/ttyS0` instead of the VGA `/dev/tty0`,
+so the shell prompt and all userland output appear in `build/serial.log`
+(use QEMU's `-serial stdio` yourself for an interactive serial terminal).
+Without the option the console remains tty0.
+
 There is no `ARCH=` variable and no Makefile: the target is always i386.
 
 ## What the build produces
@@ -99,12 +115,35 @@ Boot sequence:
 4. Each `PT_LOAD` segment is copied to its physical address (`p_paddr`,
    starting at `0x00100000`) and the `.bss` tail is zeroed.
 5. Stage 2 enters 32-bit protected mode (flat segments, no paging) and jumps
-   to the kernel's physical entry point.
+   to the kernel's physical entry point with `EAX` pointing at a
+   `boot_info_t` in low memory.  The structure carries the BIOS drive,
+   boot/root partition numbers, the E820 memory map and the command line.
 6. `kernel/boot.s` builds the boot page tables, enables paging, jumps to the
-   higher half and calls `kernel_main()`.
+   higher half and calls `kernel_main(boot_info_t *)`.
 
-Because the root filesystem is now partition 2, the kernel mounts
-`(dev 4 / 12, partition 2)`; partition 1 is the FAT16 boot partition.
+The kernel takes the root partition number from the boot info and tries each
+IDE/AHCI partition-table block device (4..7 and 12..15) with ext2, then
+minix3, until one mounts.  Partition 1 is the FAT16 boot partition, partition
+2 is the ext2 root filesystem.  Memory detection uses the E820 map: usable
+RAM is summed for sizing and E820-reserved holes inside the managed span are
+marked permanently allocated.  The old CMOS probe is only a fallback for a
+loader that supplies no boot info.
+
+## Kernel hardening and diagnostics
+
+* `fork()` uses copy-on-write: private pages are shared read-only with
+  reference-counted frames and the first write fault makes a private copy.
+* Every task has an unmapped guard page below its 32 KiB kernel stack; the
+  boot (PID 0) stack gets one too.
+* The kernel is compiled with `-fstack-protector-strong`
+  (`-mstack-protector-guard=global`) and `-fno-omit-frame-pointer`.
+* `panic()`, `panicf()`, `KASSERT()` and `dump_stack()` print a source
+  location and EBP-chain stack trace before halting.
+* The scheduler ages waiting READY tasks: one nice step per 0.5 s spent
+  waiting (capped at nice -20), so low-priority tasks cannot starve.
+* `/dev/ttyS0` is a serial tty with canonical line editing, echo, signals and
+  termios ioctls; `/dev/kmsg` now has its own device ID (16), separate from
+  the raw `serial0` device (10).
 
 ## Source layout
 
@@ -128,9 +167,11 @@ of the normal tree and the `arch_*` API prefix was removed (for example
 
 ## Notes
 
-* The boot loader is tied to this disk layout: an MBR with a FAT16 boot
-  partition as its first partition, and a kernel ELF32 whose program header
-  table fits in the first FAT cluster (512 bytes at the current cluster size).
+* The boot loader is tied to this disk layout: an MBR whose first FAT16
+  partition holds `/boot/kernel.elf`, `/boot/cmdline` (optional, 8.3 name) and
+  the E820/boot-info hand-off.  The kernel's ELF32 program-header table may
+  span clusters; `boot_info_t` has reserved framebuffer fields and no
+  initramfs support yet.
 * The FAT16/ext2 writers produce small, clean filesystems understood by both
   the boot loader / kernel and normal host tools.  ext2 uses 4 KiB blocks, a
   single block group, 128-byte inodes and the `FILETYPE` incompat feature.

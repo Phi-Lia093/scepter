@@ -17,7 +17,7 @@ The MBR partition table and `0x55AA` signature are written by
 | Address | Use |
 | --- | --- |
 | `0x05000` | scratch sector (MBR, FAT boot sector, directory sector) |
-| `0x06000` | reserved scratch (the ELF header is parsed in the bounce buffer) |
+| `0x06000` | `boot_info_t` hand-off area (`BOOT_INFO_ADDR`) |
 | `0x07C00` | stack top (grows down) |
 | `0x07E00` | stage 2 code/data/bss (at most 16 KiB, 32 sectors) |
 | `0x10000` | 64 KiB bounce buffer for file/directory clusters |
@@ -44,10 +44,18 @@ A BIOS call reloads DS/ES, destroying that limit, so `disk_read()` does:
 
 ## Kernel hand-off
 
-`boot_jump(entry)` loads a flat GDT, enters 32-bit protected mode, sets
+`boot_jump(entry, boot_info_phys)` loads a flat GDT, enters 32-bit protected mode, sets
 `ESP = 0x7C00` and jumps to the **physical** entry address (for the current
-link script `0xC0100000 - 0xC0000000 = 0x00100000`).  Paging is still off;
-`kernel/boot.s` enables it and switches to the higher half.
+link script `0xC0100000 - 0xC0000000 = 0x00100000`) with `EAX` pointing at
+the `boot_info_t` at `0x6000`.  Paging is still off; `kernel/boot.s` enables
+it, switches to the higher half and passes the boot info pointer (converted
+to a higher-half direct-map address) to `kernel_main()`.
+
+`boot_info_t` (see `include/bootinfo.h`) contains the BIOS drive, the 1-based
+MBR slots of the FAT boot partition and the root filesystem, the E820 map
+collected with INT 15h/EAX=E820, and the optional kernel command line read
+from `/boot/cmdline`.  Framebuffer fields exist in the protocol but are not
+filled by stage 2 yet.
 
 ## Building
 
