@@ -5,7 +5,7 @@
 #include "lib/list.h"
 #include "fs/fs.h"
 #include "kernel/signal.h"
-#include "arch/abi.h"
+#include "abi.h"
 
 /* =========================================================================
  * Process States
@@ -36,9 +36,8 @@ typedef struct {
  * ========================================================================= */
 
 typedef struct mm_struct {
-    /* Architecture-specific MMU state (page tables etc.).  Generic code
-     * must only access it through the arch_mm_* API in arch/paging.h. */
-    arch_mm_t arch;
+    /* i386 MMU state: page directory + software page-table pointers. */
+    mmu_state_t mmu;
 
     /* Memory regions (legacy, for compatibility) */
     uintptr_t code_start;       /* Code segment start (e.g., 0x08000000) */

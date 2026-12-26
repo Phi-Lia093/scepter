@@ -1,0 +1,61 @@
+# Scepter boot loader
+
+A two-stage boot loader written for Scepter; GRUB/multiboot is not involved.
+
+| File | Role |
+| --- | --- |
+| `stage1.S`, `stage1.ld` | 512-byte MBR sector. 16-bit real mode, BIOS INT 13h LBA read of stage 2, then `jmp 0000:7E00`. |
+| `stage2.S`, `stage2.ld` | 16-bit entry, A20, unreal-mode enter/leave helpers, GDT, 32-bit protected-mode `boot_jump(entry)`. |
+| `stage2.c` | FAT16 reader + ELF32 loader (`clang -m16`, 16-bit code with 32-bit C pointers). |
+
+The MBR partition table and `0x55AA` signature are written by
+`tools/mkimage.py`; the code/data in `stage1.bin` must stay within the first
+446 bytes.
+
+## Memory map while stage 2 runs
+
+| Address | Use |
+| --- | --- |
+| `0x05000` | scratch sector (MBR, FAT boot sector, directory sector) |
+| `0x06000` | reserved scratch (the ELF header is parsed in the bounce buffer) |
+| `0x07C00` | stack top (grows down) |
+| `0x07E00` | stage 2 code/data/bss (at most 16 KiB, 32 sectors) |
+| `0x10000` | 64 KiB bounce buffer for file/directory clusters |
+| `0x20000` | cached first FAT copy (up to 64 KiB) |
+| `0x100000` | kernel ELF32 `PT_LOAD` segments |
+
+## Unreal mode
+
+Stage 2's C code is compiled with `clang -m16`: 16-bit instructions with
+32-bit pointers.  To access memory above 1 MiB it keeps DS/ES/FS/GS/SS at a
+flat 4 GiB limit (base 0) while still in real mode.
+
+A BIOS call reloads DS/ES, destroying that limit, so `disk_read()` does:
+
+1. `unreal_leave()` — reload real-mode (64 KiB) data segments.
+2. `int $0x13` with a DAP on the stack (below 64 KiB).
+3. `unreal_enter()` — load a flat GDT, set PE, enter a 16-bit
+   protected-mode code segment (`selector 0x18`), clear PE, far-jump back to
+   real mode.  The 16-bit code segment is required because a far jump's
+   offset width follows `CS.D`; jumping straight back from a 32-bit segment
+   would leave the CPU decoding real-mode code as 32-bit.
+
+`unreal_enter()` preserves EAX so the caller keeps the BIOS status code.
+
+## Kernel hand-off
+
+`boot_jump(entry)` loads a flat GDT, enters 32-bit protected mode, sets
+`ESP = 0x7C00` and jumps to the **physical** entry address (for the current
+link script `0xC0100000 - 0xC0000000 = 0x00100000`).  Paging is still off;
+`kernel/boot.s` enables it and switches to the higher half.
+
+## Building
+
+The loader is built by `boot/CMakeLists.txt`; use the Python driver:
+
+```text
+python tools/scepter.py build
+```
+
+`stage1.bin` and `stage2.bin` end up in `build/boot/`.  Diagnostics from
+stage 2 go to COM1, the same UART the kernel later uses.

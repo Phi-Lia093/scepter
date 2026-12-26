@@ -1,6 +1,6 @@
 #include "driver/video/vbe.h"
 #include "driver/pci/pci.h"
-#include "arch/io.h"
+#include "io.h"
 #include "lib/printk.h"
 #include "lib/string.h"
 

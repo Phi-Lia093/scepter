@@ -1,12 +1,11 @@
 /* ============================================================================
  * Executable Loader
  *
- * Primary format:  ELF  (ELF32 on i386, ELF64 on x86_64)
+ * Primary format:  ELF32 (i386)
  * Legacy format:   flat (header-less RWX blob loaded at USER_TEXT_START)
  *
- * All memory mapping goes through the arch-neutral arch_mm_* API
- * (arch/paging.h) and the VMA layer, so this file is identical for every
- * architecture.  Format dispatch is done in load_binary(): files starting
+ * All memory mapping goes through the mmu_* API (paging.h) and the VMA
+ * layer.  Format dispatch is done in load_binary(): files starting
  * with the ELF magic are loaded as ELF, everything else falls back to the
  * legacy flat loader.
  *
@@ -24,7 +23,7 @@
 #include "kernel/elf.h"
 #include "kernel/exec.h"
 #include "kernel/sched.h"
-#include "arch/paging.h"
+#include "paging.h"
 #include "mm/buddy.h"
 #include "mm/slab.h"
 #include "mm/vma.h"
@@ -351,68 +350,6 @@ static int elf32_load(struct task_struct *task, int fd, uint32_t file_size,
     return ret;
 }
 
-static int elf64_load(struct task_struct *task, int fd, uint32_t file_size,
-                      exec_image_t *img)
-{
-    Elf64_Ehdr ehdr;
-
-    if (fs_pread(fd, &ehdr, sizeof(ehdr), 0) != (int)sizeof(ehdr))
-        return -ENOEXEC;
-    if (ehdr.e_type != ET_EXEC)
-        return -ENOEXEC;
-    if (ehdr.e_ehsize < sizeof(ehdr))
-        return -ENOEXEC;
-    if (ehdr.e_phentsize < sizeof(Elf64_Phdr))
-        return -ENOEXEC;
-    if (ehdr.e_phnum == 0 || ehdr.e_phnum > ELF_MAX_PHDRS)
-        return -ENOEXEC;
-    if (ehdr.e_phoff + (uint64_t)ehdr.e_phnum * ehdr.e_phentsize > file_size)
-        return -ENOEXEC;
-
-    elf_seg_t *segs = (elf_seg_t *)kalloc(ehdr.e_phnum * sizeof(elf_seg_t));
-    if (!segs)
-        return -ENOMEM;
-    uint32_t nsegs = 0;
-
-    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr ph;
-        uint32_t off = (uint32_t)(ehdr.e_phoff +
-                                  (uint64_t)i * ehdr.e_phentsize);
-        if (fs_pread(fd, &ph, sizeof(ph), off) != (int)sizeof(ph)) {
-            kfree(segs);
-            return -ENOEXEC;
-        }
-
-        if (ph.p_type != PT_LOAD || ph.p_memsz == 0)
-            continue;
-
-        /* Range sanity: the segment must fit in user space (clear of the
-         * kernel half and the reserved user-stack region) and its file
-         * image must lie inside the executable. */
-        if (ph.p_filesz > ph.p_memsz ||
-            ph.p_vaddr + ph.p_memsz >
-                (uint64_t)(USER_STACK_TOP - USER_STACK_SIZE) ||
-            ph.p_offset + ph.p_filesz > file_size) {
-            kfree(segs);
-            return -ENOEXEC;
-        }
-
-        segs[nsegs].vaddr  = (uintptr_t)ph.p_vaddr;
-        segs[nsegs].filesz = (uintptr_t)ph.p_filesz;
-        segs[nsegs].memsz  = (uintptr_t)ph.p_memsz;
-        segs[nsegs].offset = (uintptr_t)ph.p_offset;
-        segs[nsegs].flags  = ph.p_flags;
-        nsegs++;
-    }
-
-    int ret = elf_load_common(task, fd, segs, nsegs, img);
-    kfree(segs);
-
-    if (ret == 0)
-        img->entry = (uintptr_t)ehdr.e_entry;
-    return ret;
-}
-
 /**
  * elf_check_header - validate the ELF header + program-header table of the
  * file at fd.  No memory is mapped, so this can be called before the old
@@ -432,43 +369,25 @@ static int elf_check_header(int fd, uint32_t file_size)
         return -ENOEXEC;
     if (ident[EI_VERSION] != EV_CURRENT)
         return -ENOEXEC;
-    if (ident[EI_CLASS] != NATIVE_ELF_CLASS) {
+    if (ident[EI_CLASS] != ELFCLASS32) {
         printk("[EXEC] wrong ELF class %u (native is %d)\n",
-               ident[EI_CLASS], NATIVE_ELF_CLASS);
+               ident[EI_CLASS], ELFCLASS32);
         return -ENOEXEC;
     }
 
-    if (ident[EI_CLASS] == ELFCLASS32) {
-        Elf32_Ehdr ehdr;
-        if (fs_pread(fd, &ehdr, sizeof(ehdr), 0) != (int)sizeof(ehdr))
-            return -ENOEXEC;
-        if (ehdr.e_type != ET_EXEC)
-            return -ENOEXEC;
-        if (ehdr.e_ehsize < sizeof(ehdr))
-            return -ENOEXEC;
-        if (ehdr.e_phentsize < sizeof(Elf32_Phdr))
-            return -ENOEXEC;
-        if (ehdr.e_phnum == 0 || ehdr.e_phnum > ELF_MAX_PHDRS)
-            return -ENOEXEC;
-        if ((uint64_t)ehdr.e_phoff + (uint64_t)ehdr.e_phnum * ehdr.e_phentsize >
-            file_size)
-            return -ENOEXEC;
-    } else {                             /* ELFCLASS64 (native, see above) */
-        Elf64_Ehdr ehdr;
-        if (fs_pread(fd, &ehdr, sizeof(ehdr), 0) != (int)sizeof(ehdr))
-            return -ENOEXEC;
-        if (ehdr.e_type != ET_EXEC)
-            return -ENOEXEC;
-        if (ehdr.e_ehsize < sizeof(ehdr))
-            return -ENOEXEC;
-        if (ehdr.e_phentsize < sizeof(Elf64_Phdr))
-            return -ENOEXEC;
-        if (ehdr.e_phnum == 0 || ehdr.e_phnum > ELF_MAX_PHDRS)
-            return -ENOEXEC;
-        if (ehdr.e_phoff + (uint64_t)ehdr.e_phnum * ehdr.e_phentsize >
-            file_size)
-            return -ENOEXEC;
-    }
+    Elf32_Ehdr ehdr;
+    if (fs_pread(fd, &ehdr, sizeof(ehdr), 0) != (int)sizeof(ehdr))
+        return -ENOEXEC;
+    if (ehdr.e_type != ET_EXEC)
+        return -ENOEXEC;
+    if (ehdr.e_ehsize < sizeof(ehdr))
+        return -ENOEXEC;
+    if (ehdr.e_phentsize < sizeof(Elf32_Phdr))
+        return -ENOEXEC;
+    if (ehdr.e_phnum == 0 || ehdr.e_phnum > ELF_MAX_PHDRS)
+        return -ENOEXEC;
+    if (ehdr.e_phoff + (uint64_t)ehdr.e_phnum * ehdr.e_phentsize > file_size)
+        return -ENOEXEC;
     return 0;
 }
 
@@ -479,12 +398,7 @@ static int load_elf(struct task_struct *task, int fd, uint32_t file_size,
     if (ret < 0)
         return ret;
 
-    /* The class has been validated as native; dispatch on it so both the
-     * 32- and 64-bit loaders are compiled on every arch. */
-    if (NATIVE_ELF_CLASS == ELFCLASS32)
-        return elf32_load(task, fd, file_size, img);
-    else
-        return elf64_load(task, fd, file_size, img);
+    return elf32_load(task, fd, file_size, img);
 }
 
 /* ============================================================================

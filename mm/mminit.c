@@ -6,7 +6,7 @@
 #include "mm/slab.h"
 #include "mm/mm.h"
 #include "mm/vmalloc.h"
-#include "arch/mem.h"
+#include "mem.h"
 #include "lib/printk.h"
 
 /* External: Linker-provided symbol for end of kernel image */
@@ -25,8 +25,8 @@ void mm_init(void)
 {
     printk("\n[MM] Initializing memory management...\n");
     
-    /* Detect total memory via the arch (CMOS on i386) */
-    mem_total_kb = arch_mem_detect_kb();
+    /* Detect total memory via CMOS */
+    mem_total_kb = mem_detect_kb();
     uint32_t total_phys = mem_total_kb * 1024;
     printk("[MM] Detected %u KB (%u MB)\n",
            mem_total_kb, mem_total_kb / 1024);

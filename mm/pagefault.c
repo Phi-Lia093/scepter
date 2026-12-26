@@ -4,7 +4,7 @@
 
 #include "mm/pagefault.h"
 #include "mm/vma.h"
-#include "arch/paging.h"
+#include "paging.h"
 #include "mm/buddy.h"
 #include "mm/mm.h"
 #include "kernel/sched.h"
@@ -105,7 +105,7 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
     /* Convert VMA flags to PTE flags */
     uint32_t pte_flags = vma_flags_to_pte(vma->vm_flags);
     
-    /* Map page in the task's page directory (also keeps the arch_mm
+    /* Map page in the task's page directory (also keeps the mmu_state
      * page-table cache in sync, which check_user_range()/copy_to_user()
      * walk for user-range checks). */
     if (arch_mm_map_user(task, vaddr, page_phys, pte_flags) < 0) {

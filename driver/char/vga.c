@@ -1,8 +1,8 @@
 #include "driver/char/vga.h"
 #include "driver/char/char.h"
 #include "fs/devfs.h"
-#include "arch/io.h"
-#include "arch/paging.h"
+#include "io.h"
+#include "paging.h"
 
 /* =========================================================================
  * VGA text-mode constants

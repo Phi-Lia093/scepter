@@ -6,8 +6,8 @@
 /* =========================================================================
  * Kernel panic
  *
- * The exception entry point (panic_isr, arch-specific register dump) is
- * implemented by the active arch in arch/<arch>/trap.c.
+ * The exception entry point (panic_isr, with its i386 register dump) is
+ * implemented in kernel/trap.c.
  * ========================================================================= */
 
 /* General kernel panic – prints message, disables interrupts, halts */

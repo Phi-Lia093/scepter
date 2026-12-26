@@ -1,6 +1,6 @@
-#include "arch/cpu.h"
-#include "arch/irq.h"
-#include "arch/timer.h"
+#include "cpu.h"
+#include "irq.h"
+#include "timer.h"
 #include "kernel/sched.h"
 #include "mm/pagefault.h"
 #include "driver/char/vga.h"
@@ -43,10 +43,10 @@
 void kernel_main(void)
 {
     /* ------------------------------------------------------------------
-     * CPU / interrupt infrastructure (arch-specific: GDT/TSS/IDT,
+     * CPU / interrupt infrastructure (i386: GDT/TSS/IDT,
      * exception gates, IRQ gates, early PIC for boot)
      * ------------------------------------------------------------------ */
-    arch_cpu_init();
+    cpu_init();
 
     /* VGA and serial for early output */
     vga_init();
@@ -69,7 +69,7 @@ void kernel_main(void)
      * ------------------------------------------------------------------ */
     tty_init();
     video_init();  /* switch to VBE graphics + graphics console if available */
-    arch_timer_init(100);
+    timer_init(100);
     kbd_init();
     mouse_init();  /* PS/2 mouse: /dev/mouse */
     rtc_init();  /* RTC prints system time automatically */
@@ -122,14 +122,16 @@ void kernel_main(void)
     /* ------------------------------------------------------------------
      * Mount root filesystem
      * ------------------------------------------------------------------ */
-    /* The merged boot+root disk is the first IDE disk by default:
-     * hda1 = block device 4, partition 1.  The root filesystem is ext2.
-     * If ext2 mounting fails (e.g. a stale disk), fall back to minix3. */
+    /* Disk layout (see tools/mkimage.py):
+     *   partition 1 = FAT16 boot partition (boot loader + /boot/kernel.elf)
+     *   partition 2 = ext2 root filesystem (/init, /bin, ...)
+     * hda's partition table is block device 4 on IDE and 12 on AHCI;
+     * partition numbering inside fs_mount() is 1-based. */
     int root_dev = (ahci_disk_count() > 0) ? 12 : 4;
-    if (fs_mount(root_dev, 1, "ext2", "/") != 0) {
+    if (fs_mount(root_dev, 2, "ext2", "/") != 0) {
         printk("[KERNEL] ext2 root mount failed (dev %d), trying minix3...\n",
                root_dev);
-        if (fs_mount(root_dev, 1, "minix3", "/") != 0) {
+        if (fs_mount(root_dev, 2, "minix3", "/") != 0) {
             printk("[KERNEL] Failed to mount root filesystem (dev %d)\n",
                    root_dev);
             sti();

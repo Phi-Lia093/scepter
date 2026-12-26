@@ -1,8 +1,8 @@
 #include "driver/char/mouse.h"
 #include "driver/char/char.h"
-#include "arch/irq.h"
+#include "irq.h"
 #include "fs/devfs.h"
-#include "arch/io.h"
+#include "io.h"
 #include "lib/printk.h"
 #include <stdint.h>
 #include <stddef.h>

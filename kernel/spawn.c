@@ -4,9 +4,9 @@
 
 #include "kernel/exec.h"
 #include "kernel/sched.h"
-#include "arch/cpu.h"
+#include "cpu.h"
 #include "kernel/process.h"
-#include "arch/paging.h"
+#include "paging.h"
 #include "mm/buddy.h"
 #include "mm/mm.h"
 #include "mm/vma.h"
@@ -191,14 +191,14 @@ int spawn_init(const char *path)
     
     /* Set up initial kernel stack for this task.
      *
-     * switch_to() does: popa, popfl, ret  (see arch/i386/context.s and
-     * arch/i386/context.c).  The arch builds the popa/popfl frame + a
+     * switch_to() does: popa, popfl, ret  (see kernel/context.s and
+     * kernel/context.c).  The i386 code builds the popa/popfl frame + a
      * ring-3 IRET frame so first_entry_trampoline() can iret to init.
      */
-    arch_setup_first_stack(task, img.entry, user_esp, NULL);
+    setup_first_stack(task, img.entry, user_esp, NULL);
     
     /* Set the ring-0 stack for ring3→ring0 transitions (TSS.esp0) */
-    arch_set_kernel_stack(task->kernel_stack + KERNEL_STACK_SIZE);
+    set_kernel_stack(task->kernel_stack + KERNEL_STACK_SIZE);
     
     /* Add to scheduler */
     task->state = TASK_READY;

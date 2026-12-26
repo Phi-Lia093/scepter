@@ -1,7 +1,7 @@
 #include "kernel/kmsg.h"
 #include "driver/char/char.h"
 #include "fs/devfs.h"
-#include "arch/cpu.h"
+#include "cpu.h"
 #include "lib/printk.h"
 #include <stdint.h>
 

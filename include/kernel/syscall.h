@@ -3,8 +3,8 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include "arch/abi.h"
-#include "arch/uaccess.h"
+#include "abi.h"
+#include "uaccess.h"
 
 /* =========================================================================
  * System Call Numbers (Linux i386-compatible)
@@ -268,8 +268,8 @@ extern struct utsname sys_utsname;   /* global system identity (mutable) */
  * User Pointer Validation
  *
  * valid_user_pointer() / copy_from_user() / copy_to_user() are declared in
- * arch/uaccess.h (included at the top of this header) and implemented by
- * the active arch.
+ * uaccess.h (included at the top of this header) and implemented by
+ * the i386 implementation in kernel/uaccess.c.
  * ========================================================================= */
 
 /* =========================================================================

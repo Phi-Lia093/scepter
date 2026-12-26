@@ -6,9 +6,9 @@
 #include "kernel/syscall.h"
 #include "kernel/sched.h"
 #include "kernel/exec.h"
-#include "arch/cpu.h"
-#include "arch/paging.h"
-#include "arch/timer.h"
+#include "cpu.h"
+#include "paging.h"
+#include "timer.h"
 #include "mm/mm.h"
 #include "mm/buddy.h"
 #include "mm/slab.h"
@@ -65,13 +65,13 @@ void do_exit(int status)
     /* Note: We keep the kernel stack and task_struct for parent to reap */
     
     /* Switch to kernel CR3 immediately - we'll map page tables as needed */
-    __asm__ volatile("mov %0, %%cr3" : : "r"(arch_kernel_pgdir_phys()));
+    __asm__ volatile("mov %0, %%cr3" : : "r"(kernel_pgdir_phys()));
     
     /* Free all VMAs and their pages */
     list_for_each_safe(pos, tmp, &task->mm.vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
         
-        /* Free all pages mapped in this VMA (arch walks the page tables) */
+        /* Free all pages mapped in this VMA (walk the page tables) */
         arch_mm_free_user_pages(task, vma->vm_start, vma->vm_end);
         
         vma_destroy(vma);  /* vma_destroy handles list_del internally */
@@ -280,7 +280,7 @@ int sys_fork(registers_t *regs)
         vma_insert(child, cvma);
     }
     
-    /* Duplicate page tables + pages (eager copy, arch-specific layout). */
+    /* Duplicate page tables + pages (eager copy, i386 layout). */
     if (arch_mm_copy_user(parent, child) < 0) {
         printk("[PROCESS] Fork failed: out of memory copying pages\n");
         fork_cleanup_failed(child);
@@ -300,11 +300,11 @@ int sys_fork(registers_t *regs)
     /* Set up child's kernel stack for first execution.
      * When fork returns, the child should get EAX=0 (return value for
      * child) and resume at the same user point as the parent.
-     * The arch builds the switch_to() popa/popfl frame + a ring-3 IRET
-     * frame cloned from the parent's trap frame (see arch/i386/context.c),
+     * The i386 code builds the switch_to() popa/popfl frame + a ring-3 IRET
+     * frame cloned from the parent's trap frame (see kernel/context.c),
      * so the child iret's back to user mode at the instruction after
      * the syscall. */
-    arch_setup_first_stack(child, 0, 0, regs);
+    setup_first_stack(child, 0, 0, regs);
     
     /* Add child to scheduler */
     child->state = TASK_READY;
@@ -456,12 +456,12 @@ int sys_nanosleep(timespec_t *user_req, timespec_t *user_rem)
     uint32_t total_ticks = (uint32_t)req.tv_sec * 100UL;
     total_ticks += (uint32_t)((req.tv_nsec + 9999999L) / 10000000L);
     
-    uint32_t target = arch_timer_get_ticks() + total_ticks;
+    uint32_t target = timer_get_ticks() + total_ticks;
     
     /* Sleep until the target tick. The timer IRQ wakes us each tick; we
      * re-check and go back to sleep until the deadline.  A pending signal
      * aborts the sleep with EINTR. */
-    while (arch_timer_get_ticks() < target) {
+    while (timer_get_ticks() < target) {
         sleep_on(&timer_wq);
         if (current->pending)
             return -EINTR;
@@ -565,7 +565,7 @@ int setup_initial_stack(void *stack_pages, uintptr_t stack_vaddr,
     uint32_t str_bytes = argv_len + envp_len;
     /* Slots: argc + argv[0..argc-1] + argv-NULL + envp[0..envc-1] + envp-NULL
      *       = 1 + argc + 1 + envc + 1 = argc + envc + 3 slots.
-     * Each slot is one user-space pointer (arch-sized). */
+     * Each slot is one 32-bit user-space pointer. */
     uint32_t ptr_bytes = (uint32_t)sizeof(uintptr_t) * (argc + envc + 3);
 
     /* Must fit inside the 8KB (2-page) stack mapping */
@@ -585,7 +585,7 @@ int setup_initial_stack(void *stack_pages, uintptr_t stack_vaddr,
         memcpy(direct + (str_va - stack_vaddr) + argv_len,
                envp->data, envp_len);
 
-    /* Build the pointer block (arch-sized slots) */
+    /* Build the pointer block (32-bit slots) */
     uintptr_t *q = (uintptr_t *)(direct + (esp0 - stack_vaddr));
     uint32_t idx = 0;
     q[idx++] = (uintptr_t)argc;
@@ -706,14 +706,14 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     }
     
     /* Switch to kernel page tables before freeing user memory */
-    __asm__ volatile("mov %0, %%cr3" : : "r"(arch_kernel_pgdir_phys()));
+    __asm__ volatile("mov %0, %%cr3" : : "r"(kernel_pgdir_phys()));
     
     /* Free all existing user memory (VMAs and pages) */
     list_head_t *pos, *tmp;
     list_for_each_safe(pos, tmp, &task->mm.vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
         
-        /* Free all pages mapped in this VMA (arch walks the page tables) */
+        /* Free all pages mapped in this VMA (walk the page tables) */
         arch_mm_free_user_pages(task, vma->vm_start, vma->vm_end);
         
         vma_destroy(vma);

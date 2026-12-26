@@ -2,11 +2,11 @@
 #define MM_H
 
 #include <stdint.h>
-#include "arch/paging.h"
+#include "paging.h"
 
 /* =========================================================================
  * Memory layout constants and phys<->virt helpers now live in
- * arch/paging.h (arch-specific).
+ * paging.h.
  * ========================================================================= */
 
 /* Global memory information (set by mm_init) */

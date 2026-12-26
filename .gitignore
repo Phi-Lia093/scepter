@@ -1,14 +1,17 @@
-# Build output directory (objects, binaries)
+# CMake / Ninja build tree (kernel, bootloader, userspace, serial log)
 build/
 build-*/
 crt/build/
-crt/build64/
 .vscode/
-*.sym
-# Disk/CD images
-*.iso
-*.img
+__pycache__/
 
-# Log files
+# Kernel image copied to boot/ by the kernel CMake target
+boot/kernel.elf
+boot/*.bin
+
+# Disk images, logs, symbol maps
+*.img
+*.iso
 *.log
-*.bin
+*.sym
+*.map

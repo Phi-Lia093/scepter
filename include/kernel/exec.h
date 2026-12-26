@@ -20,7 +20,7 @@ typedef struct {
 /* ============================================================================
  * Binary Loader (kernel/elf.c)
  *
- * Primary format:  ELF  (ELF32 on i386, ELF64 on x86_64)
+ * Primary format:  ELF32 (i386)
  * Legacy format:   flat (header-less RWX blob at USER_TEXT_START)
  * ============================================================================ */
 

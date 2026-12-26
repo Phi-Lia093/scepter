@@ -7,7 +7,7 @@
 #include "driver/char/vga.h"
 #include "driver/pci/pci.h"
 #include "mm/vmalloc.h"
-#include "arch/paging.h"
+#include "paging.h"
 #include "lib/printk.h"
 #include <stddef.h>
 

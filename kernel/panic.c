@@ -1,5 +1,5 @@
 #include "kernel/panic.h"
-#include "arch/cpu.h"
+#include "cpu.h"
 #include "lib/printk.h"
 #include <stdint.h>
 
@@ -7,7 +7,7 @@
  * panic – print message, disable interrupts, halt forever
  *
  * The exception entry point (panic_isr + register dump) is implemented
- * by the active arch in arch/<arch>/trap.c.
+ * in kernel/trap.c.
  * ========================================================================= */
 
 void panic(const char *msg)

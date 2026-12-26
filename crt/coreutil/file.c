@@ -8,9 +8,8 @@
 static const char *identify(const unsigned char *b, long n)
 {
     if (n >= 4 && b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F') {
-        int cls = (n > 18) ? b[4] : 0;   /* 1=32-bit, 2=64-bit */
-        (void)cls;
-        return (cls == 2) ? "ELF 64-bit LSB" : "ELF 32-bit LSB";
+        int cls = (n > 18) ? b[4] : 0;   /* ELF class: 1 = 32-bit */
+        return (cls == 1) ? "ELF 32-bit LSB" : "ELF (unknown class)";
     }
     if (n >= 2 && b[0] == 0x1f && b[1] == 0x8b)
         return "gzip compressed data";

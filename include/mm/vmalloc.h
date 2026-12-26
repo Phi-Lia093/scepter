@@ -2,7 +2,7 @@
 #define VMALLOC_H
 
 #include <stdint.h>
-#include "arch/paging.h"
+#include "paging.h"
 
 /* ============================================================================
  * Virtual Memory Allocator (vmalloc/ioremap)

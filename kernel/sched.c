@@ -3,8 +3,8 @@
  * ============================================================================ */
 
 #include "kernel/sched.h"
-#include "arch/cpu.h"
-#include "arch/paging.h"
+#include "cpu.h"
+#include "paging.h"
 #include "mm/vma.h"
 #include "lib/string.h"
 #include "lib/printk.h"
@@ -43,7 +43,7 @@ void init_task_mm(task_struct_t *task)
     /* Clear entire mm structure */
     memset(&task->mm, 0, sizeof(mm_struct_t));
     
-    /* Set up architecture-specific MMU state (zero user half, map kernel
+    /* Set up i386 MMU state (zero user half, map kernel
      * half of the page directory). */
     arch_mm_init(task);
     
@@ -142,7 +142,7 @@ void free_task(task_struct_t *task)
     }
     
     /* Free user data pages mapped in the task's page tables, then free the
-     * user page tables themselves.  (sys_exec keeps the arch_mm state in
+     * user page tables themselves.  (sys_exec keeps the mmu_state state in
      * sync with the active CR3, so this walks the process's real, current
      * mappings.) */
     arch_mm_free_user_pages(task, 0, USER_STACK_TOP);
@@ -409,14 +409,14 @@ void schedule(void)
      * in ring 3, the CPU uses TSS.esp0 as the ring-0 stack pointer.
      * If esp0 points to the wrong stack, the interrupt frame goes to garbage. */
     if (next->pid != 0) {
-        arch_set_kernel_stack(next->kernel_stack + KERNEL_STACK_SIZE);
+        set_kernel_stack(next->kernel_stack + KERNEL_STACK_SIZE);
     }
 
     /* Get CR3 (physical address of page directory) */
     uint32_t new_cr3;
     if (next->pid == 0) {
         /* Kernel task: use stored physical address directly */
-        new_cr3 = arch_kernel_pgdir_phys();
+        new_cr3 = kernel_pgdir_phys();
     } else {
         new_cr3 = arch_mm_get_pgd_phys(next);
     }

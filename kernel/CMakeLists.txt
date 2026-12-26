@@ -1,0 +1,49 @@
+# ============================================================================
+# Scepter i386 kernel
+#
+# The ELF is linked at 0xC0100000 (physical load address 0x00100000).  After
+# a successful build it is copied to <project>/boot/kernel.elf, the path the
+# disk image builder (and therefore the boot loader) uses.
+# ============================================================================
+
+file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/*.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/*.s
+    ${PROJECT_SOURCE_DIR}/mm/*.c
+    ${PROJECT_SOURCE_DIR}/lib/*.c
+    ${PROJECT_SOURCE_DIR}/driver/*/*.c
+    ${PROJECT_SOURCE_DIR}/fs/*.c
+    ${PROJECT_SOURCE_DIR}/fs/ext2/*.c
+    ${PROJECT_SOURCE_DIR}/fs/minix3/*.c
+    ${PROJECT_SOURCE_DIR}/net/*.c
+)
+
+add_executable(kernel ${KERNEL_SOURCES})
+set_target_properties(kernel PROPERTIES
+    OUTPUT_NAME kernel
+    SUFFIX ".elf"
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/kernel
+    LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/linker.ld
+)
+
+target_include_directories(kernel PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/kernel
+)
+
+target_compile_options(kernel PRIVATE -O2 -fno-asynchronous-unwind-tables)
+
+target_link_options(kernel PRIVATE
+    -T ${CMAKE_CURRENT_SOURCE_DIR}/linker.ld
+    -Wl,--gc-sections
+    -Wl,-Map=${CMAKE_BINARY_DIR}/kernel.map
+)
+
+# The boot loader reads <project>/boot/kernel.elf, so publish every build.
+add_custom_command(TARGET kernel POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${PROJECT_SOURCE_DIR}/boot
+    COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:kernel>
+            ${PROJECT_SOURCE_DIR}/boot/kernel.elf
+    COMMENT "Publishing boot/kernel.elf"
+    VERBATIM
+)

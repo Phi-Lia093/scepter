@@ -8,11 +8,11 @@
 #include "kernel/sched.h"
 #include "kernel/process.h"
 #include "mm/vma.h"
-#include "arch/paging.h"
+#include "paging.h"
 #include "mm/slab.h"
 #include "fs/fs.h"
 #include "fs/pipe.h"
-#include "arch/timer.h"
+#include "timer.h"
 #include "driver/char/rtc.h"
 #include "lib/printk.h"
 #include "errno.h"
@@ -527,7 +527,7 @@ static int sys_mprotect(uint32_t addr, size_t length, int prot)
     /* Preserve shared/growsdown attributes. */
     vma->vm_flags = (vma->vm_flags & (VM_SHARED | VM_GROWSDOWN)) | vm_flags;
 
-    /* Update PTEs for already-mapped pages (arch walks the page tables). */
+    /* Update PTEs for already-mapped pages (walk the page tables). */
     for (uint32_t a = start; a < end; a += 0x1000) {
         if (arch_mm_user_present(task, a))
             arch_mm_set_user_writable(task, a, (vm_flags & VM_WRITE) != 0);
@@ -612,7 +612,7 @@ static int sys_gettimeofday(struct timeval *user_tv, void *user_tz)
         return -EFAULT;
 
     struct timeval tv;
-    uint32_t ticks = arch_timer_get_ticks();
+    uint32_t ticks = timer_get_ticks();
 
     tv.tv_sec  = (int32_t)rtc_get_boot_unix_time() + (int32_t)(ticks / 100);
     tv.tv_usec = (int32_t)((ticks % 100) * 10000);   /* 10 ms per tick */
@@ -912,7 +912,7 @@ static int do_poll(struct pollfd_k *fds, int nfds, int timeout)
     if (timeout >= 0) {
         /* 100 Hz tick = 10 ms per tick */
         uint32_t ticks = (uint32_t)((timeout + 9) / 10);
-        deadline = arch_timer_get_ticks() + ticks;
+        deadline = timer_get_ticks() + ticks;
     }
 
     for (;;) {
@@ -937,7 +937,7 @@ static int do_poll(struct pollfd_k *fds, int nfds, int timeout)
 
         if (timeout == 0)
             return 0;
-        if (deadline && (int32_t)(arch_timer_get_ticks() - deadline) >= 0)
+        if (deadline && (int32_t)(timer_get_ticks() - deadline) >= 0)
             return 0;
         if (current->pending)
             return -EINTR;
@@ -1299,7 +1299,7 @@ static int sys_clock_gettime(int clockid, timespec_t *user_ts)
         return -EFAULT;
 
     timespec_t ts;
-    uint32_t ticks = arch_timer_get_ticks();
+    uint32_t ticks = timer_get_ticks();
 
     switch (clockid) {
         case CLOCK_REALTIME: {
@@ -1361,7 +1361,7 @@ static int sys_times(struct tms_k *user_tms)
 
     if (copy_to_user(user_tms, &tms, sizeof(struct tms_k)) < 0)
         return -EFAULT;
-    return (int)arch_timer_get_ticks();   /* return clock ticks since boot */
+    return (int)timer_get_ticks();   /* return clock ticks since boot */
 }
 
 static int sys_alarm(uint32_t seconds)
@@ -1554,7 +1554,7 @@ static int sys_utime(const char *user_path, struct utimbuf_k *user_times)
         atime = (uint32_t)ut.actime;
         mtime = (uint32_t)ut.modtime;
     } else {
-        uint32_t now = rtc_get_boot_unix_time() + arch_timer_get_ticks() / 100;
+        uint32_t now = rtc_get_boot_unix_time() + timer_get_ticks() / 100;
         atime = mtime = now;
     }
 
