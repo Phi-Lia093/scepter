@@ -65,13 +65,18 @@ static int resolve_path(const char *input, char *out, size_t size)
         /* Absolute: prefix with the chroot root. */
         if (rootlen > 1) {
             /* e.g. root="/jail", input="/etc" -> "/jail/etc" */
+            int inlen = (int)strlen(input);
+            /* Bounds check BEFORE copying: the old code concatenated first
+             * and checked afterwards, overflowing tmp[] for long chroot
+             * paths. */
+            if (rootlen + inlen + 1 > MAX_PATH_LEN)
+                return -1;
             if (strcmp(input, "/") == 0) {
-                strcpy(tmp, root);
+                memcpy(tmp, root, (size_t)rootlen + 1);
             } else {
-                strcpy(tmp, root);
-                strcat(tmp, input);
+                memcpy(tmp, root, (size_t)rootlen);
+                memcpy(tmp + rootlen, input, (size_t)inlen + 1);
             }
-            if ((int)strlen(tmp) >= MAX_PATH_LEN) return -1;
         } else {
             tlen = strlen(input);
             if (tlen >= MAX_PATH_LEN) return -1;

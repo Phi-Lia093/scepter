@@ -12,13 +12,16 @@
  *
  * Memory use (all below 1 MiB unless noted):
  *     0x05000  scratch: MBR / volume boot record / directory sector
- *     0x06000  ELF32 header copy
+ *     0x06000  boot_info_t hand-off area (BOOT_INFO_ADDR, see bootinfo.h)
  *     0x07C00  stack top (grows down)
  *     0x07E00  this stage (up to 16 KiB)
  *     0x10000  bounce buffer for cluster reads (64 KiB)
  *     0x20000  cached FAT (64 KiB)
  *     0x100000 kernel load address (physical, above 1 MiB)
  */
+#include <stdint.h>
+#include "bootinfo.h"
+
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -26,7 +29,6 @@ typedef unsigned int u32;
 #define NULL ((void *)0)
 
 #define SCRATCH_ADDR     0x00005000u
-#define ELF_HDR_ADDR     0x00006000u
 #define BOUNCE_ADDR      0x00010000u
 #define FAT_CACHE_ADDR   0x00020000u
 #define FAT_CACHE_MAX    65536u
@@ -81,7 +83,7 @@ typedef struct {
 extern u8 boot_drive;
 extern void unreal_enter(void);
 extern void unreal_leave(void);
-extern void boot_jump(u32 entry) __attribute__((noreturn));
+extern void boot_jump(u32 entry, u32 boot_info_phys) __attribute__((noreturn));
 
 /* ------------------------------------------------------------------------- */
 /* tiny freestanding runtime                                                 */
@@ -219,6 +221,66 @@ static u8 disk_read(u32 lba, u16 count, u16 seg, u16 off)
 }
 
 /* ------------------------------------------------------------------------- */
+/* BIOS E820 memory map                                                      */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * One INT 15h, EAX=E820 call.  The BIOS writes the entry to ES:DI (ES is 0
+ * after unreal_leave(), and buf is below 64 KiB), returns the "SMAP"
+ * signature in EAX, the continuation value in EBX and the entry size in ECX.
+ * CF is returned through *out_cf.  24 bytes are requested so the ACPI 3.0
+ * attribute word is included when the BIOS provides it.
+ */
+static u32 e820_bios(u32 cont, void *buf, u32 *out_ebx, u32 *out_ecx,
+                     u8 *out_cf)
+{
+    u32 eax = 0xE820u;
+    u32 ebx = cont;
+    u32 ecx = 24;
+    u32 edx = 0x534D4150u;      /* "SMAP" */
+    u32 flags;
+
+    unreal_leave();
+    __asm__ volatile(
+        "cld\n\t"
+        "int $0x15\n\t"
+        "pushfl\n\t"
+        "popl %%esi\n\t"
+        : "+a"(eax), "+b"(ebx), "+c"(ecx), "+d"(edx), "=S"(flags)
+        : "D"(buf)
+        : "memory", "cc");
+    unreal_enter();
+
+    *out_ebx = ebx;
+    *out_ecx = ecx;
+    *out_cf = (u8)(flags & 1);
+    return eax;
+}
+
+static void bootinfo_collect_e820(boot_info_t *bi)
+{
+    u32 cont = 0;
+    u32 count = 0;
+
+    while (count < BOOT_INFO_MAX_E820) {
+        u32 ebx = 0, ecx = 0;
+        u8 cf = 0;
+        u32 sig = e820_bios(cont, &bi->e820[count], &ebx, &ecx, &cf);
+
+        if (cf)
+            break;
+        if (sig != 0x534D4150u)
+            break;
+        if (ecx >= 20 && bi->e820[count].length != 0)
+            count++;            /* zero-length entries are ignored */
+        if (ebx == 0)
+            break;
+        cont = ebx;
+    }
+    bi->e820_count = count;
+}
+
+/* ------------------------------------------------------------------------- */
 /* FAT16                                                                     */
 /* ------------------------------------------------------------------------- */
 
@@ -231,6 +293,8 @@ static u32 root_dir_sectors;
 static u32 cluster_bytes;
 static u16 sectors_per_cluster;
 static u16 root_entries;
+static u32 boot_partition_number;   /* 1-based MBR slot of the FAT boot fs */
+static u32 root_partition_number;   /* 1-based MBR slot of the root fs    */
 
 static u16 fat_next(u16 cluster)
 {
@@ -330,12 +394,24 @@ static void fat_init(void)
         if (type == 0x06 || type == 0x0E || type == 0x04 || type == 0x0B ||
             type == 0x0C) {
             part_lba = get32(pe + 8);
+            boot_partition_number = (u32)i + 1;
             found = 1;
             break;
         }
     }
     if (!found || part_lba == 0)
         fatal("no FAT16 boot partition in MBR");
+
+    /* The root filesystem is the first remaining non-empty partition (the
+     * image builder puts ext2 there).  Fall back to partition 2. */
+    root_partition_number = 2;
+    for (i = 0; i < 4; i++) {
+        const u8 *pe = mbr + 446 + i * 16;
+        if (pe[4] != 0 && (u32)i + 1 != boot_partition_number) {
+            root_partition_number = (u32)i + 1;
+            break;
+        }
+    }
 
     if (disk_read(part_lba, 1, 0, SCRATCH_ADDR))
         fatal("boot sector read failed");
@@ -378,6 +454,38 @@ static void fat_init(void)
 /* ELF32 loader                                                              */
 /* ------------------------------------------------------------------------- */
 
+/* Copy the program-header table (which may span several clusters) out of
+ * the kernel file into the low-memory phdrs[] array. */
+static void read_phdrs_from_clusters(u32 first_cluster, u32 phoff, u32 phsize,
+                                     void *dst)
+{
+    u32 cluster = first_cluster;
+    u32 file_off = 0;
+    u32 total = phoff + phsize;
+
+    while (file_off < total) {
+        u32 seg_end = file_off + cluster_bytes;
+        if (seg_end > phoff) {
+            u32 a = file_off > phoff ? file_off : phoff;
+            u32 b = seg_end < total ? seg_end : total;
+            if (disk_read(data_lba + (cluster - 2) * sectors_per_cluster,
+                          sectors_per_cluster, 0x1000, 0))
+                fatal("kernel.elf program header read failed");
+            memcpy((u8 *)dst + (a - phoff),
+                   (const u8 *)BOUNCE_ADDR + (a - file_off), b - a);
+        }
+        file_off = seg_end;
+        if (file_off >= total)
+            break;
+        {
+            u16 next = fat_next((u16)cluster);
+            if (!cluster_in_chain(next))
+                fatal("kernel.elf cluster chain ends early");
+            cluster = next;
+        }
+    }
+}
+
 static void load_elf(u32 first_cluster, u32 file_size)
 {
     elf32_ehdr eh;
@@ -411,12 +519,12 @@ static void load_elf(u32 first_cluster, u32 file_size)
     if (eh.e_phnum == 0 || eh.e_phnum > MAX_PHDRS ||
         eh.e_phentsize != sizeof(elf32_phdr))
         fatal("kernel has an unusable program header table");
-    if (eh.e_phoff + (u32)eh.e_phnum * eh.e_phentsize > cluster_bytes ||
-        eh.e_phoff + (u32)eh.e_phnum * eh.e_phentsize > file_size)
-        fatal("kernel program headers do not fit in the first cluster");
-
-    memcpy(phdrs, (const u8 *)BOUNCE_ADDR + eh.e_phoff,
-           (u32)eh.e_phnum * eh.e_phentsize);
+    {
+        u32 phsize = (u32)eh.e_phnum * eh.e_phentsize;
+        if (eh.e_phoff > file_size || phsize > file_size - eh.e_phoff)
+            fatal("kernel program header table exceeds file size");
+        read_phdrs_from_clusters(first_cluster, eh.e_phoff, phsize, phdrs);
+    }
 
     /* Validate every PT_LOAD segment before touching any memory. */
     for (i = 0; i < eh.e_phnum; i++) {
@@ -498,7 +606,35 @@ static void load_elf(u32 first_cluster, u32 file_size)
     }
 
     serial_puts("stage2: kernel loaded, entering protected mode\n");
-    boot_jump(entry);
+    boot_jump(entry, BOOT_INFO_ADDR);
+}
+
+/* Read up to max bytes of a file (starting at its first cluster) into dst.
+ * Returns the number of bytes copied. */
+static u32 read_file_data(u32 first_cluster, u32 size, void *dst, u32 max)
+{
+    u32 cluster = first_cluster;
+    u32 n = 0;
+    u32 limit = size < max ? size : max;
+
+    while (n < limit && cluster_in_chain((u16)cluster)) {
+        u32 chunk = cluster_bytes;
+        u16 next;
+        if (disk_read(data_lba + (cluster - 2) * sectors_per_cluster,
+                      sectors_per_cluster, 0x1000, 0))
+            fatal("file read failed");
+        if (chunk > limit - n)
+            chunk = limit - n;
+        memcpy((u8 *)dst + n, (const u8 *)BOUNCE_ADDR, chunk);
+        n += chunk;
+        if (n >= limit)
+            break;
+        next = fat_next((u16)cluster);
+        if (!cluster_in_chain(next))
+            break;
+        cluster = next;
+    }
+    return n;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -518,9 +654,46 @@ void stage2_main(u32 drive)
 
     fat_init();
 
+    {
+        boot_info_t *bi = (boot_info_t *)BOOT_INFO_ADDR;
+        memset(bi, 0, sizeof(*bi));
+        bi->magic = BOOT_INFO_MAGIC;
+        bi->version = BOOT_INFO_VERSION;
+        bi->boot_drive = boot_drive;
+        bi->boot_partition = boot_partition_number;
+        bi->root_partition = root_partition_number;
+        bi->cmdline[0] = '\0';
+        bootinfo_collect_e820(bi);
+        if (bi->e820_count == 0)
+            fatal("BIOS E820 memory map unavailable");
+        serial_puts("stage2: E820 entries: ");
+        serial_puthex8((u8)bi->e820_count);
+        serial_puts("\n");
+    }
+
     if (!find_root("BOOT       ", &boot_first, &boot_size, &boot_attr) ||
         !(boot_attr & 0x10))
         fatal("no /boot directory in the FAT16 boot partition");
+
+    /* Optional /boot/cmdline (plain text, no 8.3 extension). */
+    {
+        u32 cmd_first = 0, cmd_size = 0;
+        u8 cmd_attr = 0;
+        if (find_in_dir(boot_first, "CMDLINE    ", &cmd_first, &cmd_size,
+                        &cmd_attr) > 0 &&
+            !(cmd_attr & 0x10) && cmd_size > 0) {
+            boot_info_t *bi = (boot_info_t *)BOOT_INFO_ADDR;
+            u32 n = read_file_data(cmd_first, cmd_size, bi->cmdline,
+                                   BOOT_INFO_CMDLINE_LEN - 1);
+            bi->cmdline[n] = '\0';
+            while (n > 0 && (bi->cmdline[n - 1] == '\n' ||
+                             bi->cmdline[n - 1] == '\r' ||
+                             bi->cmdline[n - 1] == ' ' ||
+                             bi->cmdline[n - 1] == '\t'))
+                bi->cmdline[--n] = '\0';
+        }
+    }
+
     if (!find_in_dir(boot_first, "KERNEL  ELF", &kern_first, &kern_size,
                      &kern_attr) ||
         (kern_attr & 0x10))

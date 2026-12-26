@@ -15,7 +15,7 @@
  * safe to call before buddy/slab are initialised.
  * ========================================================================= */
 
-#define MAX_CHAR_DEVICES 16
+#define MAX_CHAR_DEVICES 32
 
 typedef struct {
     int               prim_id;

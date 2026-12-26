@@ -17,7 +17,7 @@
  *     .text/.rodata pages stay non-writable.
  *   - One VMA per segment preserves the segment's own permissions for the
  *     page-fault handler.  Overlapping VMAs are safe because
- *     arch_mm_free_user_pages clears each PTE after freeing the page.
+ *     mmu_free_user_pages clears each PTE after freeing the page.
  * ============================================================================ */
 
 #include "kernel/elf.h"
@@ -82,7 +82,7 @@ static int load_flat(struct task_struct *task, int fd, uint32_t file_size,
 
         uint32_t vaddr = USER_TEXT_START + (i * PAGE_SIZE);
         uint32_t phys = VIRT_TO_PHYS((uintptr_t)page_virt);
-        if (arch_mm_map_user(task, vaddr, phys, 0x7) < 0) {  /* P|R/W|U/S */
+        if (mmu_map_user(task, vaddr, phys, 0x7) < 0) {  /* P|R/W|U/S */
             page_free(page_virt);
             return -ENOMEM;
         }
@@ -118,7 +118,7 @@ static int load_flat(struct task_struct *task, int fd, uint32_t file_size,
  * VMAs are created per SEGMENT (not per region) so each segment's own
  * permissions are preserved for the page-fault handler.  Segment VMAs may
  * overlap on a shared boundary page; the exec/exit teardown is safe because
- * arch_mm_free_user_pages clears each PTE after freeing the page, so a page
+ * mmu_free_user_pages clears each PTE after freeing the page, so a page
  * is never freed twice.
  * ============================================================================ */
 
@@ -243,7 +243,7 @@ static int elf_load_common(struct task_struct *task, int fd,
                 pte_flags |= 0x2;        /* Read/Write */
 
             uintptr_t phys = VIRT_TO_PHYS((uintptr_t)page_virt);
-            if (arch_mm_map_user(task, cur, phys, pte_flags) < 0) {
+            if (mmu_map_user(task, cur, phys, pte_flags) < 0) {
                 page_free(page_virt);
                 kfree(regions);
                 return -ENOMEM;
@@ -263,7 +263,7 @@ static int elf_load_common(struct task_struct *task, int fd,
 
     /* One VMA per segment, with the segment's own permissions.  Segments may
      * share a page (their VMAs can overlap there); teardown is safe because
-     * arch_mm_free_user_pages clears each PTE after freeing it, so a page is
+     * mmu_free_user_pages clears each PTE after freeing it, so a page is
      * freed at most once even when two overlapping VMAs are walked. */
     for (uint32_t i = 0; i < nsegs; i++) {
         uint32_t vm_flags = VM_READ;

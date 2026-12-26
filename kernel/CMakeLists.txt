@@ -31,7 +31,15 @@ target_include_directories(kernel PRIVATE
     ${PROJECT_SOURCE_DIR}/kernel
 )
 
-target_compile_options(kernel PRIVATE -O2 -fno-asynchronous-unwind-tables)
+target_compile_options(kernel PRIVATE
+    -O2
+    -fno-asynchronous-unwind-tables
+    # Diagnostics and hardening: reliable EBP stack traces, stack protector
+    # with a global canary (no TLS/GS setup needed).
+    -fno-omit-frame-pointer
+    -fstack-protector-strong
+    -mstack-protector-guard=global
+)
 
 target_link_options(kernel PRIVATE
     -T ${CMAKE_CURRENT_SOURCE_DIR}/linker.ld

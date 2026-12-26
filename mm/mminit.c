@@ -8,6 +8,7 @@
 #include "mm/vmalloc.h"
 #include "mem.h"
 #include "lib/printk.h"
+#include "bootinfo.h"
 
 /* External: Linker-provided symbol for end of kernel image */
 extern char kernel_end[];
@@ -25,7 +26,8 @@ void mm_init(void)
 {
     printk("\n[MM] Initializing memory management...\n");
     
-    /* Detect total memory via CMOS */
+    /* Detect total usable memory: E820 from the boot loader (CMOS only as
+     * a fallback when no boot protocol data is available). */
     mem_total_kb = mem_detect_kb();
     uint32_t total_phys = mem_total_kb * 1024;
     printk("[MM] Detected %u KB (%u MB)\n",
@@ -70,6 +72,12 @@ void mm_init(void)
     if (mem_direct_map_size > total_phys) {
         mem_direct_map_size = total_phys;
     }
+    /* The direct map is tracked in whole pages. */
+    mem_direct_map_size &= ~(uintptr_t)0xFFF;
+    if (mem_direct_map_size <= mem_first_free_phys) {
+        printk("[MM] ERROR: not enough RAM for the kernel direct map\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
 
     uint32_t buddy_mem_kb = (mem_direct_map_size - mem_first_free_phys) / 1024;
     uintptr_t direct_map_end_virt = KERNEL_VMA + mem_direct_map_size;
@@ -94,6 +102,27 @@ void mm_init(void)
 
     /* Initialize buddy allocator with direct-mapped region only */
     buddy_init(mem_first_free_phys, buddy_mem_kb);
+
+    /* E820 describes holes/reserved ranges inside the RAM we manage.
+     * Mark every non-usable range that falls into the managed span as
+     * permanently allocated so the page allocator never hands it out. */
+    if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC) {
+        uint32_t i;
+        for (i = 0; i < g_boot_info->e820_count; i++) {
+            boot_e820_entry_t *e = &g_boot_info->e820[i];
+            uint64_t end;
+            if (e->type == BOOT_E820_USABLE || e->length == 0)
+                continue;
+            end = e->base + e->length;
+            if (e->base >= 0x100000000ULL || end > 0x100000000ULL)
+                continue;
+            if (end <= mem_first_free_phys ||
+                e->base >= (uint64_t)mem_first_free_phys +
+                                 (uint64_t)buddy_mem_kb * 1024)
+                continue;
+            buddy_reserve_range((uintptr_t)e->base, (uintptr_t)end);
+        }
+    }
     
     /* CRITICAL: Invalidate page table entries beyond direct-map region
      * boot.s mapped full 1GB (0x0-0x3FFFFFFF → 0xC0000000-0xFFFFFFFF)
@@ -130,7 +159,9 @@ void mm_init(void)
     }
     
     /* Verify page table state */
-    uint32_t mapped = count_mapped_pages(KERNEL_VMA, KERNEL_VMA + 0x40000000);
+    /* End address must not wrap: KERNEL_VMA + 1 GiB is 0 in 32 bits.  Count
+     * up to the last page below 4 GiB (the final page is unmapped above). */
+    uint32_t mapped = count_mapped_pages(KERNEL_VMA, 0xFFFFF000U);
     printk("[MM]   Verified mapped:  %u pages (%u MB)\n",
            mapped, (mapped * PAGE_SIZE) / (1024 * 1024));
     

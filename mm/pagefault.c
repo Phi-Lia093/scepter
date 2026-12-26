@@ -73,7 +73,7 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
         uint32_t dev_phys = vma->vm_phys_base + file_off;
         uint32_t pte_flags = vma_flags_to_pte(vma->vm_flags);
 
-        if (arch_mm_map_user(task, vaddr, dev_phys, pte_flags) < 0) {
+        if (mmu_map_user(task, vaddr, dev_phys, pte_flags) < 0) {
             printk("[PAGEFAULT] Failed to map device page\n");
             return -1;
         }
@@ -108,7 +108,7 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
     /* Map page in the task's page directory (also keeps the mmu_state
      * page-table cache in sync, which check_user_range()/copy_to_user()
      * walk for user-range checks). */
-    if (arch_mm_map_user(task, vaddr, page_phys, pte_flags) < 0) {
+    if (mmu_map_user(task, vaddr, page_phys, pte_flags) < 0) {
         printk("[PAGEFAULT] Failed to map page\n");
         page_free(page_virt);
         return -1;
@@ -133,6 +133,56 @@ static void kill_current(uint32_t fault_addr, uint32_t error_code)
     printk("[SIG] pid %d (%s): SIGSEGV at 0x%08x (error=0x%x)\n",
            task ? task->pid : 0, task ? task->name : "?", fault_addr, error_code);
     do_exit(128 + SIGSEGV);
+}
+
+/* Break a copy-on-write mapping on a write fault.
+ * Returns 1 if the fault was handled, 0 if it is a genuine protection
+ * violation that should terminate the task. */
+static int cow_handle_fault(task_struct_t *task, uint32_t fault_addr)
+{
+    uint32_t vaddr = PAGE_ALIGN_DOWN(fault_addr);
+    uint32_t pdi = vaddr >> 22;
+    uint32_t pti = (vaddr >> 12) & 0x3FF;
+    uint32_t *pt, pte, old_phys, refs;
+    vma_t *vma;
+
+    if (pdi >= 768)
+        return 0;
+    pt = task->mm.mmu.page_tables[pdi];
+    if (!pt)
+        return 0;
+    pte = pt[pti];
+    if (!(pte & 0x1) || (pte & 0x2))        /* not present or already writable */
+        return 0;
+
+    vma = vma_find(task, fault_addr);
+    if (!vma || !(vma->vm_flags & VM_WRITE) ||
+        (vma->vm_flags & VM_IO) || vma->vm_shared)
+        return 0;
+
+    old_phys = pte & ~0xFFFu;
+    refs = page_ref_count(old_phys);
+    if (refs == 0)
+        return 0;
+    if (refs == 1) {
+        /* Last reference: no copy needed, just re-enable writes. */
+        pt[pti] = pte | 0x2u;
+        __asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
+        return 1;
+    }
+
+    {
+        void *new_page = page_alloc(PAGE_SIZE);
+        if (!new_page)
+            return 0;
+        memcpy(new_page, PHYS_TO_VIRT(old_phys), PAGE_SIZE);
+        pt[pti] = VIRT_TO_PHYS((uintptr_t)new_page) | (pte & 0xFFFu) | 0x2u;
+        /* Drop this mapping's reference to the old frame; the other
+         * address spaces keep it alive. */
+        page_free(PHYS_TO_VIRT(old_phys));
+        __asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
+    }
+    return 1;
 }
 
 void page_fault_handler(uint32_t error_code, uint32_t fault_addr)
@@ -189,6 +239,9 @@ void page_fault_handler(uint32_t error_code, uint32_t fault_addr)
         }
     } else {
         /* Protection violation */
+        if ((error_code & PF_WRITE) && (error_code & PF_USER) &&
+            cow_handle_fault(task, fault_addr))
+            return;
         printk("[PAGEFAULT] Protection violation\n");
         kill_current(fault_addr, error_code);
         return;

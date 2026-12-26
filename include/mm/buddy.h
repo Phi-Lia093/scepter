@@ -30,6 +30,14 @@
  * Must be called once during kernel initialization. */
 void buddy_init(uintptr_t base_phys, uint32_t total_kb);
 
+/* Mark [start_phys, end_phys) as permanently reserved (E820 non-usable
+ * ranges, MMIO holes, ...).  Must be called after buddy_init(). */
+void buddy_reserve_range(uintptr_t start_phys, uintptr_t end_phys);
+
+/* Physical-page reference counts (used by copy-on-write mappings). */
+uint32_t page_ref_count(uintptr_t phys_addr);
+void     page_ref_inc(uintptr_t phys_addr);
+
 /* =========================================================================
  * Allocation Flags
  * ========================================================================= */

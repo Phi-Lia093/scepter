@@ -293,8 +293,6 @@ int minix3_list_dir(minix3_fs_info_t *fs, struct minix3_inode *dir_inode)
     
     struct minix3_dirent entries[entries_per_block];
     
-    int total = 0;
-    
     /* Read and display all directory blocks */
     for (uint32_t block = 0; block < num_blocks; block++) {
         int count;
@@ -308,9 +306,6 @@ int minix3_list_dir(minix3_fs_info_t *fs, struct minix3_inode *dir_inode)
             if (entries[i].inode == 0) {
                 continue;
             }
-            
-            /* Just count entries without printing */
-            total++;
         }
     }
     

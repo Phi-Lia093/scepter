@@ -1,6 +1,7 @@
 #include "mm/buddy.h"
 #include "mm/mm.h"
 #include "lib/printk.h"
+#include "lib/string.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -24,6 +25,12 @@ typedef struct {
 } page_allocator_t;
 
 static page_allocator_t allocator;
+
+/* Per-frame reference count (0 = free or permanently reserved, 1 = owned by
+ * one mapping/allocation).  Copy-on-write forks raise the count for pages
+ * shared between address spaces; page_free() only returns a frame to the
+ * bitmap when the last reference is dropped. */
+static uint16_t page_refs[MAX_PAGES];
 
 /* =========================================================================
  * Bitmap Helper Functions
@@ -98,6 +105,7 @@ static int find_free_pages(uint32_t count)
 void buddy_init(uintptr_t base_phys, uint32_t total_kb)
 {
     allocator.base_phys = base_phys;
+    memset(page_refs, 0, sizeof(page_refs));
     
     /* Calculate total pages (convert KB to pages) */
     uint32_t total_bytes = total_kb * 1024;
@@ -121,6 +129,50 @@ void buddy_init(uintptr_t base_phys, uint32_t total_kb)
            allocator.total_pages, 
            (allocator.total_pages * PAGE_SIZE) / (1024 * 1024),
            base_phys);
+}
+
+void buddy_reserve_range(uintptr_t start_phys, uintptr_t end_phys)
+{
+    uintptr_t a = (start_phys + PAGE_SIZE - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
+    uintptr_t managed_end = allocator.base_phys +
+                            (uintptr_t)allocator.total_pages * PAGE_SIZE;
+
+    if (a < allocator.base_phys)
+        a = allocator.base_phys;
+    if (end_phys > managed_end)
+        end_phys = managed_end;
+
+    while (a < end_phys) {
+        uint32_t idx = (uint32_t)((a - allocator.base_phys) >> PAGE_SHIFT);
+        if (!bitmap_test(idx)) {
+            bitmap_set(idx);
+            allocator.free_pages--;
+            page_refs[idx] = 0;     /* reserved: never freed through page_free */
+        }
+        a += PAGE_SIZE;
+    }
+}
+
+uint32_t page_ref_count(uintptr_t phys_addr)
+{
+    if (phys_addr < allocator.base_phys)
+        return 0;
+    uint32_t idx = (uint32_t)((phys_addr - allocator.base_phys) >> PAGE_SHIFT);
+    if (idx >= allocator.total_pages)
+        return 0;
+    return page_refs[idx];
+}
+
+void page_ref_inc(uintptr_t phys_addr)
+{
+    uint32_t idx;
+    if (phys_addr < allocator.base_phys)
+        return;
+    idx = (uint32_t)((phys_addr - allocator.base_phys) >> PAGE_SHIFT);
+    if (idx >= allocator.total_pages)
+        return;
+    if (page_refs[idx] != 0 && page_refs[idx] != 0xFFFF)
+        page_refs[idx]++;
 }
 
 /* =========================================================================
@@ -149,6 +201,7 @@ void *page_alloc_flags(size_t size, uint32_t flags)
     /* Mark pages as allocated */
     for (uint32_t i = 0; i < pages_needed; i++) {
         bitmap_set(start_idx + i);
+        page_refs[start_idx + i] = 1;
     }
     
     allocator.free_pages -= pages_needed;
@@ -211,6 +264,19 @@ void page_free(void *addr)
         return;
     }
     
+    /* Reference-counted release: shared (copy-on-write) frames survive
+     * until their last user drops them. */
+    if (page_refs[page_idx] == 0) {
+        printk("[ALLOCATOR] WARNING: Free of reserved page %u (phys 0x%08lx)\n",
+               page_idx, (unsigned long)phys);
+        return;
+    }
+    if (page_refs[page_idx] > 1) {
+        page_refs[page_idx]--;
+        return;
+    }
+    page_refs[page_idx] = 0;
+
     /* Free the page - we can only free one page at a time since we don't
      * track allocation sizes. This is fine for our use case. */
     bitmap_clear(page_idx);

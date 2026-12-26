@@ -125,8 +125,9 @@ unreal_leave:
     retl
 
 /*
- * boot_jump(u32 physical_entry): enter 32-bit protected mode with flat
- * segments and no paging, set up a physical stack and jump to the kernel.
+ * boot_jump(u32 physical_entry, u32 boot_info_phys): enter 32-bit protected
+ * mode with flat segments and no paging, set up a physical stack and jump to
+ * the kernel.  EAX = boot_info_phys on entry to the kernel (boot protocol).
  */
 .global boot_jump
 boot_jump:
@@ -137,7 +138,8 @@ boot_jump:
     movw %ax, %fs
     movw %ax, %gs
     movw %ax, %ss
-    movl 4(%esp), %eax
+    movl 4(%esp), %esi          /* kernel physical entry */
+    movl 8(%esp), %edi          /* boot_info_t physical address */
     xorl %edx, %edx
 
     lgdtl gdtr
@@ -157,7 +159,8 @@ boot_pm:
     movw %cx, %ss
     xorl %ebp, %ebp
     movl $0x7C00, %esp
-    jmp *%eax
+    movl %edi, %eax
+    jmp *%esi
 
 .section .data
 .align 8

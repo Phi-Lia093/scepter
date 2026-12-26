@@ -51,7 +51,7 @@ def _read_tree(root: Path):
 
 
 def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
-                out: Path) -> None:
+                out: Path, cmdline: str = "") -> None:
     kernel_bytes = kernel.read_bytes()
     if kernel_bytes[:4] != b"\x7fELF" or kernel_bytes[4] != 1:
         raise SystemExit(f"{kernel}: not an ELF32 kernel image")
@@ -72,6 +72,8 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
     fat = Fat16Image(total_sectors=PART1_SECTORS, root_entries=128,
                      sectors_per_cluster=1)
     fat.add_file("boot/kernel.elf", kernel_bytes)
+    if cmdline:
+        fat.add_file("boot/cmdline", cmdline.encode("ascii") + b"\n")
     fat_bytes = fat.build()
     assert len(fat_bytes) == PART1_SECTORS * SECTOR
 
@@ -112,6 +114,8 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
     print(f"  stage2         : {len(stage2_bytes)} bytes")
     print(f"  FAT16 boot     : LBA {PART1_START}..{PART1_START + PART1_SECTORS - 1}, "
           f"/boot/kernel.elf = {len(kernel_bytes)} bytes")
+    if cmdline:
+        print(f"  boot cmdline   : {cmdline!r}")
     print(f"  ext2 root      : LBA {PART2_START}..{DISK_SECTORS - 1}, "
           f"{len(files)} userspace files")
     print(f"  MBR boot flag  : partition 1 (type 0x0E)")
@@ -126,8 +130,12 @@ def main() -> None:
     ap.add_argument("--stage1", type=Path, default=project / "build" / "boot" / "stage1.bin")
     ap.add_argument("--stage2", type=Path, default=project / "build" / "boot" / "stage2.bin")
     ap.add_argument("--output", "-o", type=Path, default=project / "scepter.img")
+    ap.add_argument("--cmdline", default="",
+                    help="kernel command line written to /boot/cmdline "
+                         "(e.g. 'console=ttyS0')")
     args = ap.parse_args()
-    build_image(args.kernel, args.crt_root, args.stage1, args.stage2, args.output)
+    build_image(args.kernel, args.crt_root, args.stage1, args.stage2, args.output,
+                args.cmdline)
 
 
 if __name__ == "__main__":

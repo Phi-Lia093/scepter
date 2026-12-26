@@ -105,6 +105,7 @@ typedef struct task_struct {
     uintptr_t cleartid;      /* set_tid_address pointer (0=none) */
     char          name[32];
     int           priority;        /* nice value; lower = higher priority */
+    uint32_t      wait_ticks;      /* ticks spent READY but not running (aging) */
     task_state_t  state;
     
     /* ---- Scheduler Links ---- */
@@ -124,6 +125,7 @@ typedef struct task_struct {
     /* ---- Memory Management (EMBEDDED!) ---- */
     mm_struct_t   mm;            /* Page directory + tables + regions */
     uintptr_t kernel_stack;  /* Kernel stack base (direct-mapped) */
+    uintptr_t kernel_stack_guard; /* Unmapped page just below kernel_stack */
     
     /* ---- File System ---- */
     list_head_t   files;

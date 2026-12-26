@@ -6,6 +6,7 @@
 #include "abi.h"
 #include "kernel/sched.h"
 #include "mm/buddy.h"
+#include "mm/vma.h"
 #include "lib/printk.h"
 #include "lib/string.h"
 #include <stdint.h>
@@ -128,8 +129,16 @@ void unmap_page(uint32_t virt_addr)
  */
 void unmap_range(uint32_t virt_start, uint32_t virt_end)
 {
-    /* Page-align addresses */
-    virt_start &= ~0xFFF;
+    /* Round the start UP and the end UP: a page is only unmapped when the
+     * whole page lies inside [virt_start, virt_end).  Rounding the start
+     * down (the old behaviour) could clear a PTE belonging to the page
+     * just below the requested range. */
+    if (virt_start & 0xFFF) {
+        uint32_t aligned = (virt_start + 0xFFF) & ~0xFFF;
+        if (aligned < virt_start)
+            return;                 /* wrapped around the address space */
+        virt_start = aligned;
+    }
     virt_end = (virt_end + 0xFFF) & ~0xFFF;
     
     /* Handle wrap-around case (when virt_end is near 0xFFFFFFFF) */
@@ -172,7 +181,7 @@ void flush_tlb(void)
  */
 /* The i386 page directory is embedded in mm_struct_t (pgdir[1024]), so
  * there is no separate page-directory allocation to free. */
-void arch_mm_free_pgd(struct task_struct *task)
+void mmu_free_pgd(struct task_struct *task)
 {
     (void)task;
 }
@@ -239,7 +248,7 @@ uint32_t count_mapped_pages(uint32_t virt_start, uint32_t virt_end)
  * Implements the mmu_* contract for i386 two-level paging.
  * ============================================================================ */
 
-void arch_mm_init(struct task_struct *task)
+void mmu_init(struct task_struct *task)
 {
     /* Zero the whole MMU state, then copy the kernel half of the page
      * directory (entries 768-1023) from the boot page directory. */
@@ -248,13 +257,13 @@ void arch_mm_init(struct task_struct *task)
            256 * sizeof(uint32_t));
 }
 
-int arch_mm_map_user(struct task_struct *task, uintptr_t vaddr, uintptr_t phys, uint32_t flags)
+int mmu_map_user(struct task_struct *task, uintptr_t vaddr, uintptr_t phys, uint32_t flags)
 {
     uint32_t pdi = (uint32_t)vaddr >> 22;
     uint32_t pti = ((uint32_t)vaddr >> 12) & 0x3FF;
 
     if (pdi >= 768) {
-        printk("[MM] ERROR: arch_mm_map_user on kernel address 0x%08x\n",
+        printk("[MM] ERROR: mmu_map_user on kernel address 0x%08x\n",
                (uint32_t)vaddr);
         return -1;
     }
@@ -263,7 +272,7 @@ int arch_mm_map_user(struct task_struct *task, uintptr_t vaddr, uintptr_t phys, 
     if (!task->mm.mmu.page_tables[pdi]) {
         uint32_t *pt = (uint32_t *)page_alloc(PAGE_SIZE);
         if (!pt) {
-            printk("[MM] arch_mm_map_user: cannot allocate page table\n");
+            printk("[MM] mmu_map_user: cannot allocate page table\n");
             return -1;
         }
         memset(pt, 0, PAGE_SIZE);
@@ -275,12 +284,12 @@ int arch_mm_map_user(struct task_struct *task, uintptr_t vaddr, uintptr_t phys, 
     return 0;
 }
 
-uint32_t arch_mm_get_pgd_phys(struct task_struct *task)
+uint32_t mmu_get_pgd_phys(struct task_struct *task)
 {
     return VIRT_TO_PHYS((uint32_t)&task->mm.mmu.pgdir[0]);
 }
 
-int arch_mm_user_present(struct task_struct *task, uintptr_t vaddr)
+int mmu_user_present(struct task_struct *task, uintptr_t vaddr)
 {
     uint32_t pdi = (uint32_t)vaddr >> 22;
     uint32_t pti = ((uint32_t)vaddr >> 12) & 0x3FF;
@@ -293,7 +302,7 @@ int arch_mm_user_present(struct task_struct *task, uintptr_t vaddr)
     return (pt[pti] & 0x1) ? 1 : 0;
 }
 
-void arch_mm_free_user_pages(struct task_struct *task, uintptr_t start, uintptr_t end)
+void mmu_free_user_pages(struct task_struct *task, uintptr_t start, uintptr_t end)
 {
     uint32_t a = (uint32_t)start & ~0xFFF;
     uint32_t e = (uint32_t)end;
@@ -306,13 +315,14 @@ void arch_mm_free_user_pages(struct task_struct *task, uintptr_t start, uintptr_
         if (pt && (pt[pti] & 0x1)) {
             uint32_t phys = pt[pti] & ~0xFFF;
             pt[pti] = 0;                       /* clear the PTE */
+            __asm__ volatile("invlpg (%0)" :: "r"(a) : "memory");
             page_free(PHYS_TO_VIRT(phys));
         }
         a += PAGE_SIZE;
     }
 }
 
-void arch_mm_free_user_tables(struct task_struct *task)
+void mmu_free_user_tables(struct task_struct *task)
 {
     for (int i = 0; i < 768; i++) {
         if (task->mm.mmu.page_tables[i]) {
@@ -323,8 +333,10 @@ void arch_mm_free_user_tables(struct task_struct *task)
     }
 }
 
-int arch_mm_copy_user(struct task_struct *parent, struct task_struct *child)
+int mmu_copy_user(struct task_struct *parent, struct task_struct *child)
 {
+    int parent_dirty = 0;
+
     for (int pdi = 0; pdi < 768; pdi++) {
         uint32_t *parent_pt = parent->mm.mmu.page_tables[pdi];
         if (!parent_pt)
@@ -332,6 +344,8 @@ int arch_mm_copy_user(struct task_struct *parent, struct task_struct *child)
 
         for (int pti = 0; pti < 1024; pti++) {
             uint32_t parent_pte = parent_pt[pti];
+            uint32_t vaddr = ((uint32_t)pdi << 22) | ((uint32_t)pti << 12);
+            vma_t *vma;
             if (!(parent_pte & 0x1))   /* not present */
                 continue;
 
@@ -345,22 +359,43 @@ int arch_mm_copy_user(struct task_struct *parent, struct task_struct *child)
                 child->mm.mmu.pgdir[pdi] = VIRT_TO_PHYS((uint32_t)pt) | 0x7;
             }
 
-            /* Copy the page content (eager copy; no COW). */
-            void *child_page = page_alloc(PAGE_SIZE);
-            if (!child_page)
-                return -1;
+            vma = vma_find(parent, vaddr);
 
-            memcpy(child_page, PHYS_TO_VIRT(parent_pte & ~0xFFF), PAGE_SIZE);
+            /* Device and MAP_SHARED mappings cannot be copy-on-written.
+             * Keep the previous eager-copy behaviour for them (the child
+             * gets an independent RAM page). */
+            if (!vma || (vma->vm_flags & VM_IO) || vma->vm_shared) {
+                void *child_page = page_alloc(PAGE_SIZE);
+                uint32_t flags, child_phys;
+                if (!child_page)
+                    return -1;
+                memcpy(child_page, PHYS_TO_VIRT(parent_pte & ~0xFFF), PAGE_SIZE);
+                flags = parent_pte & 0xFFF;
+                child_phys = VIRT_TO_PHYS((uint32_t)child_page);
+                child->mm.mmu.page_tables[pdi][pti] = child_phys | flags;
+                continue;
+            }
 
-            uint32_t flags = parent_pte & 0xFFF;   /* copy page flags */
-            uint32_t child_phys = VIRT_TO_PHYS((uint32_t)child_page);
-            child->mm.mmu.page_tables[pdi][pti] = child_phys | flags;
+            /* Private mapping: share the physical frame read-only in both
+             * address spaces.  The first write fault calls
+             * cow_handle_fault() (mm/pagefault.c), which makes a private
+             * copy for the faulting task. */
+            {
+                uint32_t phys = parent_pte & ~0xFFF;
+                uint32_t flags = (parent_pte & 0xFFF) & ~0x2u; /* read-only */
+                page_ref_inc(phys);
+                parent_pt[pti] = phys | flags;
+                child->mm.mmu.page_tables[pdi][pti] = phys | flags;
+                parent_dirty = 1;
+            }
         }
     }
+    if (parent_dirty)
+        flush_tlb();
     return 0;
 }
 
-void arch_mm_set_user_writable(struct task_struct *task, uintptr_t vaddr, int writable)
+void mmu_set_user_writable(struct task_struct *task, uintptr_t vaddr, int writable)
 {
     uint32_t pdi = (uint32_t)vaddr >> 22;
     uint32_t pti = ((uint32_t)vaddr >> 12) & 0x3FF;
@@ -369,15 +404,21 @@ void arch_mm_set_user_writable(struct task_struct *task, uintptr_t vaddr, int wr
     if (!pt)
         return;
 
-    if (writable)
-        pt[pti] |= 0x2;
-    else
+    if (writable) {
+        /* A COW-shared frame stays read-only even after mprotect(PROT_WRITE);
+         * the first write fault breaks the sharing. */
+        if (page_ref_count(pt[pti] & ~0xFFF) > 1)
+            pt[pti] &= ~0x2u;
+        else
+            pt[pti] |= 0x2;
+    } else {
         pt[pti] &= ~0x2;
+    }
 
     __asm__ volatile("invlpg (%0)" :: "r"((uint32_t)vaddr) : "memory");
 }
 
-void arch_mm_unmap_user_range(struct task_struct *task, uintptr_t start, uintptr_t end)
+void mmu_unmap_user_range(struct task_struct *task, uintptr_t start, uintptr_t end)
 {
     uint32_t a = (uint32_t)start & ~0xFFF;
     uint32_t e = (uint32_t)end;

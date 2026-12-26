@@ -60,6 +60,16 @@ void serial_write_char(char c);
 int serial_get_port_count(void);
 
 /**
+ * Non-blocking receive check for a port (0 = serial0/COM1).
+ * Returns the character, or -1 when no byte is waiting.
+ */
+int serial_try_read(int port_id);
+
+/* /dev/ttyS0 line-discipline front end (driver/char/serial_tty.c). */
+void serial_tty_init(void);
+void serial_tty_tick(void);     /* called from the PIT tick */
+
+/**
  * Get serial port descriptor
  * @param port_id Port ID (0-3)
  * @return Pointer to port descriptor, or NULL if invalid

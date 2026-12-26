@@ -13,6 +13,7 @@
 #include "fs/fs.h"
 #include "lib/printk.h"
 #include "lib/string.h"
+#include "bootinfo.h"
 
 /* ============================================================================
  * Helper: Map user page
@@ -28,7 +29,7 @@ static int map_user_page(task_struct_t *task, uint32_t vaddr, uint32_t phys, uin
         return -1;
     }
     
-    return arch_mm_map_user(task, vaddr, phys, flags);
+    return mmu_map_user(task, vaddr, phys, flags);
 }
 
 /* ============================================================================
@@ -169,6 +170,16 @@ int spawn_init(const char *path)
     envp.ptrs[1] = envp.data + envp.data_len;
     envp.count = 2;
     envp.data_len += 7;
+
+    /* CONSOLE=<console device chosen on the boot command line>. */
+    {
+        char *p = envp.data + envp.data_len;
+        strcpy(p, "CONSOLE=");
+        strcpy(p + 8, boot_console);
+        envp.ptrs[2] = p;
+        envp.count = 3;
+        envp.data_len += (uint32_t)strlen(p) + 1;
+    }
     
     uintptr_t user_esp = USER_STACK_TOP - 4;
     if (setup_initial_stack(stack_pages, stack_vaddr, &argv, &envp,
@@ -205,7 +216,7 @@ int spawn_init(const char *path)
     add_task(task);
     
     printk("[SPAWN] Init process created: PID %u, entry=0x%08x, CR3=0x%08x\n\n",
-           task->pid, (uint32_t)img.entry, (uint32_t)arch_mm_get_pgd_phys(task));
+           task->pid, (uint32_t)img.entry, (uint32_t)mmu_get_pgd_phys(task));
     
     return 0;
 }

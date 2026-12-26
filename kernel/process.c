@@ -72,15 +72,15 @@ void do_exit(int status)
         vma_t *vma = list_entry(pos, vma_t, list);
         
         /* Free all pages mapped in this VMA (walk the page tables) */
-        arch_mm_free_user_pages(task, vma->vm_start, vma->vm_end);
+        mmu_free_user_pages(task, vma->vm_start, vma->vm_end);
         
         vma_destroy(vma);  /* vma_destroy handles list_del internally */
     }
     
     /* Free the user page tables (also clears the user half of pgdir) */
-    arch_mm_free_user_tables(task);
+    mmu_free_user_tables(task);
     /* Free the page-directory itself (task teardown). */
-    arch_mm_free_pgd(task);
+    mmu_free_pgd(task);
     
     /* Reparent children to init (PID 1) or auto-reap them */
     if (!list_empty(&task->children)) {
@@ -281,7 +281,7 @@ int sys_fork(registers_t *regs)
     }
     
     /* Duplicate page tables + pages (eager copy, i386 layout). */
-    if (arch_mm_copy_user(parent, child) < 0) {
+    if (mmu_copy_user(parent, child) < 0) {
         printk("[PROCESS] Fork failed: out of memory copying pages\n");
         fork_cleanup_failed(child);
         return -1;
@@ -714,13 +714,13 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
         vma_t *vma = list_entry(pos, vma_t, list);
         
         /* Free all pages mapped in this VMA (walk the page tables) */
-        arch_mm_free_user_pages(task, vma->vm_start, vma->vm_end);
+        mmu_free_user_pages(task, vma->vm_start, vma->vm_end);
         
         vma_destroy(vma);
     }
     
     /* Free all user page tables (also clears the user half of pgdir) */
-    arch_mm_free_user_tables(task);
+    mmu_free_user_tables(task);
     
     /* exec resets signal state (POSIX): handlers back to default, no
      * pending signals, no handler in flight.  Credentials, process group
@@ -763,8 +763,8 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     uint32_t stack_vaddr = USER_STACK_TOP - 2 * PAGE_SIZE;
     uint32_t stack_phys = VIRT_TO_PHYS((uintptr_t)stack_pages);
     
-    arch_mm_map_user(task, stack_vaddr, stack_phys, 0x7);
-    arch_mm_map_user(task, stack_vaddr + PAGE_SIZE, stack_phys + PAGE_SIZE, 0x7);
+    mmu_map_user(task, stack_vaddr, stack_phys, 0x7);
+    mmu_map_user(task, stack_vaddr + PAGE_SIZE, stack_phys + PAGE_SIZE, 0x7);
     
     /* Create stack VMA */
     vma_t *stack_vma = vma_create(task->mm.stack_start, task->mm.stack_end,
@@ -785,7 +785,7 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     fs_close_on_exec();
 
     /* Switch to the task's page directory */
-    uint32_t cr3 = arch_mm_get_pgd_phys(task);
+    uint32_t cr3 = mmu_get_pgd_phys(task);
     printk("[EXEC] pid %d: %s\n", (int)task->pid, task->name);
     
     /* This will never return - it directly jumps to userspace */

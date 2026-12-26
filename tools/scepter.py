@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -177,20 +178,22 @@ def build() -> None:
     print(f"[scepter] kernel ready: {KERNEL}")
 
 
-def image() -> None:
-    subprocess.run([
-        sys.executable, str(ROOT / "tools" / "mkimage.py"),
-    ], check=True)
+def image(cmdline: str = "") -> None:
+    cmd = [sys.executable, str(ROOT / "tools" / "mkimage.py")]
+    if cmdline:
+        cmd += ["--cmdline", cmdline]
+    subprocess.run(cmd, check=True)
 
 
 # --------------------------------------------------------------------------
 # run
 # --------------------------------------------------------------------------
 
-def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool) -> int:
+def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool,
+        cmdline: str = "") -> int:
     if not no_build:
         build()
-        image()
+        image(cmdline)
     elif not IMAGE.exists():
         raise SystemExit("error: no scepter.img (run without --no-build first)")
 
@@ -198,6 +201,17 @@ def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool) -> int
                     "Install QEMU or set SCEPTER_QEMU=/path/to/qemu-system-i386.")
     SERIAL_LOG.parent.mkdir(parents=True, exist_ok=True)
     SERIAL_LOG.unlink(missing_ok=True)
+
+    # Headless runs stop QEMU through a TCP monitor ("quit") so that the
+    # serial file is flushed; TerminateProcess would lose the buffered tail.
+    monitor_port = None
+    monitor_arg = "none"
+    if headless:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        monitor_port = probe.getsockname()[1]
+        probe.close()
+        monitor_arg = f"tcp:127.0.0.1:{monitor_port},server,nowait"
 
     cmd = [
         str(qemu), "-m", "128",
@@ -207,7 +221,7 @@ def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool) -> int
         "-device", "rtl8139,netdev=net0",
         "-no-reboot",
         "-serial", f"file:{SERIAL_LOG}",
-        "-monitor", "none",
+        "-monitor", monitor_arg,
     ]
     if headless:
         cmd += ["-display", "none"]
@@ -229,6 +243,35 @@ def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool) -> int
 
     proc = subprocess.Popen(cmd)
     start = time.monotonic()
+
+    def graceful_quit(wait_seconds: float = 6.0) -> bool:
+        """Ask QEMU to exit through its monitor; True if it stopped."""
+        if monitor_port is None:
+            return False
+        deadline = time.monotonic() + 2.0
+        sock = None
+        while time.monotonic() < deadline:
+            try:
+                sock = socket.create_connection(("127.0.0.1", monitor_port),
+                                                timeout=1.0)
+                break
+            except OSError:
+                time.sleep(0.1)
+        if sock is None:
+            return False
+        try:
+            sock.sendall(b"quit\n")
+            time.sleep(0.2)
+        except OSError:
+            pass
+        finally:
+            sock.close()
+        try:
+            proc.wait(timeout=wait_seconds)
+            return True
+        except subprocess.TimeoutExpired:
+            return False
+
     try:
         if timeout is None:
             while proc.poll() is None:
@@ -237,13 +280,15 @@ def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool) -> int
             try:
                 proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                if not graceful_quit():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
     except KeyboardInterrupt:
-        proc.terminate()
+        if not graceful_quit():
+            proc.terminate()
     finally:
         if proc.poll() is None:
             proc.kill()
@@ -283,7 +328,6 @@ def main() -> int:
     sub = ap.add_subparsers(dest="command")
 
     sub.add_parser("build", help="configure with CMake and build everything")
-    sub.add_parser("image", help="build scepter.img from the current build")
     p_run = sub.add_parser("run", help="build, make the disk and boot in QEMU")
     p_run.add_argument("--headless", action="store_true",
                        help="no QEMU window; serial output goes to build/serial.log")
@@ -293,8 +337,16 @@ def main() -> int:
                        help="start QEMU paused with a GDB stub on tcp::1234")
     p_run.add_argument("--no-build", action="store_true",
                        help="boot the existing scepter.img without rebuilding")
+    p_run.add_argument("--cmdline", default="",
+                       help="kernel command line for /boot/cmdline")
+    p_run.add_argument("--serial-console", action="store_true",
+                       help="set cmdline 'console=ttyS0' (shell on the serial port; "
+                            "output goes to build/serial.log)")
     sub.add_parser("clean", help="remove build/, boot/kernel.elf and scepter.img")
     sub.add_parser("all", help="build + image (same as no command)")
+    p_image = sub.add_parser("image", help="build scepter.img from the current build")
+    p_image.add_argument("--cmdline", default="",
+                         help="kernel command line written to /boot/cmdline")
 
     args = ap.parse_args()
     cmd = args.command or "all"
@@ -305,9 +357,13 @@ def main() -> int:
             build()
             image()
         elif cmd == "image":
-            image()
+            image(getattr(args, "cmdline", ""))
         elif cmd == "run":
-            return run(args.headless, args.timeout, args.gdb, args.no_build)
+            boot_cmdline = args.cmdline
+            if args.serial_console:
+                boot_cmdline = ("console=ttyS0 " + boot_cmdline).strip()
+            return run(args.headless, args.timeout, args.gdb, args.no_build,
+                       boot_cmdline)
         elif cmd == "clean":
             clean()
     except subprocess.CalledProcessError as exc:

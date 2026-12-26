@@ -14,7 +14,8 @@ typedef int (*ioctl_fn)(int prim_id, int scnd_id, unsigned int command, uint32_t
 /* =========================================================================
  * Character device IDs
  *   0 = VGA, 1 = PIT, 2 = TTY, 3 = KBD, 4 = RTC, 5 = null, 6 = zero,
- *   10-13 = serial.
+ *   7/8 = random, 9 = pcspk, 10-13 = serial, 14 = fbdev, 15 = mouse,
+ *   16 = kmsg, 17 = ttyS0.
  * ========================================================================= */
 #define CHAR_DEV_VGA    0
 #define CHAR_DEV_PIT    1
@@ -26,9 +27,10 @@ typedef int (*ioctl_fn)(int prim_id, int scnd_id, unsigned int command, uint32_t
 #define CHAR_DEV_RANDOM 7
 #define CHAR_DEV_URANDOM 8
 #define CHAR_DEV_PCSPK  9
-#define CHAR_DEV_KMSG   10
+#define CHAR_DEV_KMSG   16
 #define CHAR_DEV_FBDEV  14
 #define CHAR_DEV_MOUSE  15
+#define CHAR_DEV_TTYS0  17
 
 /* =========================================================================
  * Character device callback types

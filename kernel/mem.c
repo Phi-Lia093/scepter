@@ -1,13 +1,44 @@
 /* ============================================================================
- * Physical Memory Detection (i386 CMOS)
+ * Physical Memory Detection
+ *
+ * Primary source: the E820 map collected by the stage-2 boot loader and
+ * handed over in boot_info_t.  The old CMOS probe is kept only as a fallback
+ * for a loader that does not provide boot protocol data; on QEMU/SeaBIOS it
+ * over-reports memory, so it must not be the normal path.
  * ============================================================================ */
 
 #include "mem.h"
 #include "io.h"
+#include "bootinfo.h"
 
 uint32_t mem_detect_kb(void)
 {
-    /* Extended memory (1 MB – 16 MB) from CMOS registers 0x17-0x18 */
+    if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC &&
+        g_boot_info->e820_count > 0) {
+        uint64_t usable = 0;
+        uint32_t i;
+
+        for (i = 0; i < g_boot_info->e820_count; i++) {
+            boot_e820_entry_t *e = &g_boot_info->e820[i];
+            if (e->type != BOOT_E820_USABLE || e->length == 0)
+                continue;
+            /* The kernel's 32-bit direct map can only use the first 4 GiB. */
+            if (e->base >= 0x100000000ULL)
+                continue;
+            uint64_t end = e->base + e->length;
+            if (end > 0x100000000ULL)
+                end = 0x100000000ULL;
+            usable += end - e->base;
+        }
+        {
+            uint64_t kb = usable >> 10;
+            if (kb > 0xFFFFFFFFULL)
+                kb = 0xFFFFFFFFULL;
+            return (uint32_t)kb;
+        }
+    }
+
+    /* ---- legacy CMOS fallback (loader without boot info) ---- */
     outb(0x70, 0x17);
     uint32_t low = inb(0x71);
     outb(0x70, 0x18);

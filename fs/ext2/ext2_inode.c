@@ -115,13 +115,6 @@ static inline uint32_t ext2_bit_of_block(ext2_fs_info_t *fs, uint32_t group,
     return block - group * fs->blocks_per_group - fs->sb.s_first_data_block;
 }
 
-/* Disk block represented by bit p in group g's block bitmap. */
-static inline uint32_t ext2_block_of_bit(ext2_fs_info_t *fs, uint32_t group,
-                                         uint32_t p)
-{
-    return group * fs->blocks_per_group + fs->sb.s_first_data_block + p;
-}
-
 /**
  * Map a file block to a disk block.  A result of 0 means "sparse hole"
  * (block not allocated); reads return zeros, writes allocate.
@@ -788,4 +781,3 @@ int ext2_truncate_blocks(ext2_fs_info_t *fs, struct ext2_inode *inode,
 
     return 0;
 }
-
