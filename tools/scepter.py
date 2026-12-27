@@ -349,7 +349,7 @@ def main() -> int:
     p_run.add_argument("--no-build", action="store_true",
                        help="boot the existing scepter.img without rebuilding")
     p_run.add_argument("--cmdline", default="",
-                       help="kernel command line for /boot/cmdline")
+                       help="kernel command line for the boot control block")
     p_run.add_argument("--serial-console", action="store_true",
                        help="set cmdline 'console=ttyS0' (shell on the serial port; "
                             "output goes to build/serial.log)")
@@ -357,7 +357,7 @@ def main() -> int:
     sub.add_parser("all", help="build + image (same as no command)")
     p_image = sub.add_parser("image", help="build scepter.img from the current build")
     p_image.add_argument("--cmdline", default="",
-                         help="kernel command line written to /boot/cmdline")
+                         help="kernel command line written to the boot control block")
 
     args = ap.parse_args()
     cmd = args.command or "all"

@@ -56,7 +56,8 @@ win.
      Control Block and A/B kernel slots.
    - Keep the root filesystem separate from the kernel slots. The root remains
      ext2 for now; later root/media filesystems are separate work.
-   - The current FAT16 stage 2 remains only until the raw path replaces it.
+   - The raw boot volume, Boot Control Block and A/B slots replace the FAT16
+     stage 2 path; the temporary FAT16 fallback partition has been removed.
 
 7. **FPU/SSE context is required before POSIX/FP validation.**
    - Add per-task x87 state and SSE state where the CPU supports it.
@@ -198,6 +199,16 @@ win.
   returned 42 for `foo(21)` on QEMU 486. This exercises file-backed mmap
   lifetime, the interpreter's loader, `MAP_FIXED`/`mprotect` and `dlclose`
   beyond the interpreter/libc itself.
+- The FAT16 boot path is gone. The disk now has a raw type-`0xDA` boot volume
+  at LBA 2048 with a 4 KiB primary and backup Boot Control Block, CRC32, and
+  two 4 MiB kernel slots at `+0x10000`/`+0x410000`; the ext2 root is partition
+  2. Stage 2 reads the MBR, validates the primary or backup BCB, checks the
+  selected slot's kernel CRC32, loads the ELF32 image and jumps to it. A
+  corrupt active slot falls back to the previous-good slot. The default image
+  boots to the shell with boot-info v1. The raw path, primary/backup BCB
+  fallback and active-slot-to-B fallback were tested on QEMU 486; the
+  temporary FAT16 fallback was tested before removal and is no longer in the
+  image or stage 2.
 
 ### 2.2 Not done yet
 
@@ -220,7 +231,9 @@ win.
   shell job-group setup work.
 - Additional shared-library coverage is still narrow: one `dlopen`/`dlsym`
   test has been run; broader library and dlclose/reload coverage remains.
-- The boot loader still uses FAT16 and stage 2 still reads a file.
+- The raw boot path works, but CHS disk fallback, E820/E801 memory fallback,
+  real VBE mode setting, boot-info protocol v2, initramfs loading and
+  boot-result/attempt-counter bookkeeping are still missing.
 - x87 use on a no-FPU machine faults, but user `#NM`/`#UD` exceptions are still
   routed through the kernel panic path rather than delivered as signals. Full
   user exception delivery is part of the remaining signal work.
@@ -233,7 +246,7 @@ win.
 
 | Subsystem | Present | Material gap |
 | --- | --- | --- |
-| Boot | BIOS MBR, LBA INT 13h, FAT16, ELF32 stage 2, E820 | No CHS fallback, raw slots, initramfs, El Torito, floppy/USB boot, or UEFI |
+| Boot | BIOS MBR, LBA INT 13h, raw boot volume BCB/A-B slots, ELF32 stage 2, E820 | No CHS/E820 fallback, real VBE setup, initramfs, El Torito, floppy/USB boot, or UEFI |
 | CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/FXSR context | No SMP, no PAE/highmem; 486+ only |
 | Memory | E820, 4 KiB paging, buddy/slab, COW, 3 GiB/1 GiB split | Only a quarter of RAM is managed; no DMA zone or highmem |
 | Timers | PIT at 100 Hz, RTC, APIC timer infrastructure | No calibrated TSC/LAPIC/HPET clocksource, no POSIX timers |
@@ -497,7 +510,7 @@ current `init`/coreutils.
   32-bit CPU may be added as an extra. Do not add a 386 target.
 - **Machines:** `isapc`, i440fx/`pc`, optionally `q35` for later 32-bit systems.
 - **RAM:** 32 MiB, 64 MiB, 128 MiB, 512 MiB and 1 GiB as the memory work permits.
-- **Disk/boot:** IDE and AHCI; after the redesign, raw boot volume + ext2 root;
+- **Disk/boot:** IDE and AHCI; raw boot volume + ext2 root;
   later ATAPI/floppy/USB.
 - **Devices:** VGA text, QEMU VBE/real VBE path, RTL8139, PS/2 and serial.
 - **Explicitly outside the automated matrix:** true 386, CPUID-less early 486,
@@ -539,8 +552,9 @@ current `init`/coreutils.
   testing.** Testing on a kernel that corrupts FP state or ignores most RAM
   produces misleading results.
 - **The boot redesign is part of Milestone 1 but is separable from the kernel
-  ABI work.** Keep the FAT16 path until the raw path and image tools are tested,
-  then remove FAT16; do not leave two permanent boot designs.
+  ABI work.** The FAT16 boot path has been removed; do not reintroduce two
+  permanent boot designs.  The remaining work is the BIOS fallbacks, VBE
+  handoff, boot-info v2/initramfs and boot-result bookkeeping.
 - **Highmem/PAE touches memory, DMA and user ABI.** Decide it in the correctness
   phase, before many drivers exist.
 - **Do not build sockets on the current raw `SYS_NET_*` API.** They need a proper
@@ -560,8 +574,8 @@ current `init`/coreutils.
    including partial `munmap` and `MAP_FIXED` interactions.
 3. Remove the legacy private syscall numbers from the kernel dispatcher now
    that the default userland uses only the Linux i386 ABI.
-4. Start the raw boot redesign in parallel: control-block format, image-builder
-   changes, stage 2 without FAT16, A/B slots and the boot manager.
+4. Finish the boot redesign: CHS/E820 fallbacks, real VBE mode setup,
+   boot-info v2, initramfs and boot-result/attempt bookkeeping.
 5. Turn user x87/SSE exceptions (`#NM`, `#UD`, `#FPE`) into signals instead
    of the current kernel panic path.
 6. Keep the 386 rejection guard and CPU detection; test only the 486-and-later

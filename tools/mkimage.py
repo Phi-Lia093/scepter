@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """Build the Scepter bootable disk image without any Linux-only tooling.
 
-The disk image is an MBR disk with two primary partitions:
+Disk layout (MBR):
 
     LBA 0               stage1 (MBR boot sector)
     LBA 1..32           stage2 (raw, 16 KiB)
-    LBA 2048..22527     FAT16 boot partition: /boot/kernel.elf
-    LBA 22528..end      ext2 root filesystem: /init, /bin/*
+    partition 1         raw boot volume, type 0xDA:
+                          +0x0000  primary Boot Control Block (4 KiB)
+                          +0x1000  backup Boot Control Block (4 KiB)
+                          +0x10000 slot A (4 MiB)
+                          +0x410000 slot B (4 MiB)
+    partition 2         ext2 root filesystem
 
-The kernel comes from <project>/boot/kernel.elf; the userspace tree is the
-Musl userland output directory (build/musl-root by default).
+The kernel is an ELF32 image stored in both raw slots.  Stage 2 validates the
+Control Block and kernel CRC, selects the active or previous-good slot, and
+loads the ELF.  There is no FAT16 boot path anymore.
 """
 
 from __future__ import annotations
@@ -17,24 +22,39 @@ from __future__ import annotations
 import argparse
 import struct
 import sys
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ext2 import Ext2Image  # noqa: E402
-from fat16 import Fat16Image  # noqa: E402
 
 SECTOR = 512
 DISK_SIZE_MIB = 128
 DISK_SECTORS = DISK_SIZE_MIB * 1024 * 1024 // SECTOR
 
 PART1_START = 2048
-PART1_SECTORS = 10 * 1024 * 1024 // SECTOR       # 10 MiB FAT16 boot partition
+PART1_SECTORS = 10 * 1024 * 1024 // SECTOR        # raw boot volume
 PART2_START = PART1_START + PART1_SECTORS
-PART2_SECTORS = DISK_SECTORS - PART2_START
+PART2_SECTORS = DISK_SECTORS - PART2_START        # ext2 root
 
 STAGE2_SECTORS = 32                              # must match boot/stage1.S
 MAX_STAGE1_BYTES = 446                           # before the partition table
+
+# Raw boot volume / Boot Control Block constants.
+BOOT_CONTROL_BLOCK_SIZE = 4096
+BOOT_CONTROL_BLOCK_BACKUP = 0x1000
+BOOT_SLOT_SIZE = 4 * 1024 * 1024
+BOOT_SLOT_OFFSETS = (0x010000, 0x410000)
+BOOT_CONTROL_BLOCK_MAGIC = 0x53434243           # "SCBC"
+BOOT_CONTROL_BLOCK_VERSION = 1
+BOOT_SLOT_VALID = 1
+BOOT_SLOT_TYPE_ELF = 1
+
+# offsets in boot_control_block_t
+BCB_SLOT_STRUCT_SIZE = 296
+BCB_SLOTS_OFFSET = 40
+BCB_CRC_OFFSET = 632
 
 
 def _part_entry(status: int, ptype: int, start_lba: int, sectors: int) -> bytes:
@@ -48,6 +68,52 @@ def _read_tree(root: Path):
     for p in sorted(root.rglob("*")):
         if p.is_file():
             yield p.relative_to(root).as_posix(), p.read_bytes()
+
+
+def _build_control_block(kernel_bytes: bytes, cmdline: bytes) -> bytes:
+    """Build the 4 KiB Boot Control Block and its CRC32."""
+    bcb = bytearray(BOOT_CONTROL_BLOCK_SIZE)
+    struct.pack_into("<8I", bcb, 0,
+                     BOOT_CONTROL_BLOCK_MAGIC,
+                     BOOT_CONTROL_BLOCK_VERSION,
+                     BOOT_CONTROL_BLOCK_SIZE,
+                     1,                    # generation
+                     0,                    # active slot: A
+                     1,                    # previous good slot: B
+                     2,                    # ext2 root partition
+                     BOOT_SLOT_SIZE)
+    struct.pack_into("<2I", bcb, 32, *BOOT_SLOT_OFFSETS)
+
+    for i in range(2):
+        off = BCB_SLOTS_OFFSET + i * BCB_SLOT_STRUCT_SIZE
+        struct.pack_into("<8I", bcb, off,
+                         BOOT_SLOT_VALID,
+                         BOOT_SLOT_TYPE_ELF,
+                         0,                # kernel offset within slot
+                         len(kernel_bytes),
+                         zlib.crc32(kernel_bytes) & 0xFFFFFFFF,
+                         0, 0, 0)          # no initramfs yet
+        cmd = cmdline[:255]
+        bcb[off + 32:off + 32 + len(cmd)] = cmd
+        # boot_result and attempt_counter remain zero.
+
+    struct.pack_into("<I", bcb, BCB_CRC_OFFSET, 0)
+    crc = zlib.crc32(bcb) & 0xFFFFFFFF
+    struct.pack_into("<I", bcb, BCB_CRC_OFFSET, crc)
+    return bytes(bcb)
+
+
+def _build_boot_volume(kernel_bytes: bytes, cmdline: bytes) -> bytes:
+    raw = bytearray(PART1_SECTORS * SECTOR)
+    bcb = _build_control_block(kernel_bytes, cmdline)
+    raw[0:BOOT_CONTROL_BLOCK_SIZE] = bcb
+    raw[BOOT_CONTROL_BLOCK_BACKUP:
+        BOOT_CONTROL_BLOCK_BACKUP + BOOT_CONTROL_BLOCK_SIZE] = bcb
+    for off in BOOT_SLOT_OFFSETS:
+        if off + len(kernel_bytes) > PART1_SECTORS * SECTOR:
+            raise SystemExit("kernel does not fit in the raw boot slot")
+        raw[off:off + len(kernel_bytes)] = kernel_bytes
+    return bytes(raw)
 
 
 def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
@@ -68,14 +134,8 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
     if len(stage2_bytes) > STAGE2_SECTORS * SECTOR:
         raise SystemExit(f"stage2 is too large ({len(stage2_bytes)} bytes)")
 
-    # ---- boot partition (FAT16) ----
-    fat = Fat16Image(total_sectors=PART1_SECTORS, root_entries=128,
-                     sectors_per_cluster=1)
-    fat.add_file("boot/kernel.elf", kernel_bytes)
-    if cmdline:
-        fat.add_file("boot/cmdline", cmdline.encode("ascii") + b"\n")
-    fat_bytes = fat.build()
-    assert len(fat_bytes) == PART1_SECTORS * SECTOR
+    cmdline_bytes = cmdline.encode("ascii")
+    raw_boot = _build_boot_volume(kernel_bytes, cmdline_bytes)
 
     # ---- root partition (ext2) ----
     root_size = PART2_SECTORS * SECTOR
@@ -83,10 +143,7 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
     for d in ("bin", "dev", "proc", "tmp", "etc", "boot", "root", "mnt"):
         ext2.mkdir(d, 0o755 if d not in ("tmp",) else 0o1777)
     for rel, data in _read_tree(crt_root):
-        if rel == "init":
-            ext2.add_file(rel, data, 0o755)
-        else:
-            ext2.add_file(rel, data, 0o755)
+        ext2.add_file(rel, data, 0o755)
     ext2_bytes = ext2.finalize()
     assert len(ext2_bytes) == root_size
 
@@ -95,13 +152,12 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
     disk[0:len(stage1_bytes)] = stage1_bytes
     disk[510:512] = b"\x55\xAA"
     disk[SECTOR:SECTOR + len(stage2_bytes)] = stage2_bytes
-    # zero-fill the rest of the stage2 reservation (disk is already zeroed)
 
-    disk[446:462] = _part_entry(0x80, 0x0E, PART1_START, PART1_SECTORS)  # FAT16 LBA
-    disk[462:478] = _part_entry(0x00, 0x83, PART2_START, PART2_SECTORS)  # Linux ext2
+    disk[446:462] = _part_entry(0x80, 0xDA, PART1_START, PART1_SECTORS)
+    disk[462:478] = _part_entry(0x00, 0x83, PART2_START, PART2_SECTORS)
 
     p1 = PART1_START * SECTOR
-    disk[p1:p1 + len(fat_bytes)] = fat_bytes
+    disk[p1:p1 + len(raw_boot)] = raw_boot
     p2 = PART2_START * SECTOR
     disk[p2:p2 + len(ext2_bytes)] = ext2_bytes
 
@@ -112,13 +168,14 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
     print(f"disk image       : {out} ({len(disk) // (1024 * 1024)} MiB)")
     print(f"  stage1         : {len(stage1_bytes)} bytes")
     print(f"  stage2         : {len(stage2_bytes)} bytes")
-    print(f"  FAT16 boot     : LBA {PART1_START}..{PART1_START + PART1_SECTORS - 1}, "
-          f"/boot/kernel.elf = {len(kernel_bytes)} bytes")
+    print(f"  raw boot       : LBA {PART1_START}..{PART1_START + PART1_SECTORS - 1}, "
+          f"slots A/B at +0x{BOOT_SLOT_OFFSETS[0]:x}/+0x{BOOT_SLOT_OFFSETS[1]:x}, "
+          f"kernel = {len(kernel_bytes)} bytes")
     if cmdline:
         print(f"  boot cmdline   : {cmdline!r}")
     print(f"  ext2 root      : LBA {PART2_START}..{DISK_SECTORS - 1}, "
           f"{len(files)} userspace files")
-    print(f"  MBR boot flag  : partition 1 (type 0x0E)")
+    print(f"  MBR boot flag  : partition 1 (type 0xDA)")
 
 
 def main() -> None:
@@ -131,7 +188,7 @@ def main() -> None:
     ap.add_argument("--stage2", type=Path, default=project / "build" / "boot" / "stage2.bin")
     ap.add_argument("--output", "-o", type=Path, default=project / "scepter.img")
     ap.add_argument("--cmdline", default="",
-                    help="kernel command line written to /boot/cmdline "
+                    help="kernel command line stored in the control block "
                          "(e.g. 'console=ttyS0')")
     args = ap.parse_args()
     build_image(args.kernel, args.crt_root, args.stage1, args.stage2, args.output,

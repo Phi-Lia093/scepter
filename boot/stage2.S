@@ -6,7 +6,7 @@
  * and the C ABI are 32-bit, which matches the "unreal mode" flat data
  * segments set up below.
  *
- * The FAT16 / ELF32 loader is written in C (stage2.c).  It runs with
+ * The raw BCB / ELF32 loader is written in C (stage2.c).  It runs with
  * interrupts disabled.  Before every BIOS disk call it drops back to plain
  * real mode (unreal_leave) and afterwards re-installs the flat 4 GiB data
  * segments (unreal_enter), because the BIOS reloads DS/ES on return.

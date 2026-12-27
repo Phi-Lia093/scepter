@@ -1,26 +1,27 @@
 /*
- * Scepter boot loader - stage 2: FAT16 filesystem reader + ELF32 loader.
+ * Scepter boot loader - stage 2: raw Boot Control Block + ELF32 loader.
  *
  * Runs as 16-bit code (clang -m16) in "unreal mode" so that 32-bit C
  * pointers can reach memory above 1 MiB.  stage2.S switches in and out of
  * unreal mode around every BIOS disk call; this file only sees the flat
  * data segments.
  *
- * On-disk layout of the boot partition (created by tools/mkimage.py):
- *
- *     /boot/kernel.elf      ELF32, PT_LOAD segments at physical 0x100000+
+ * The boot volume is an MBR partition of type 0xDA created by
+ * tools/mkimage.py.  Its first 4 KiB is the Boot Control Block, followed by
+ * a backup, two 4 MiB slots, and the kernel ELF32 image inside each slot.
  *
  * Memory use (all below 1 MiB unless noted):
- *     0x05000  scratch: MBR / volume boot record / directory sector
+ *     0x05000  Boot Control Block (4 KiB)
  *     0x06000  boot_info_t hand-off area (BOOT_INFO_ADDR, see bootinfo.h)
  *     0x07C00  stack top (grows down)
  *     0x07E00  this stage (up to 16 KiB)
- *     0x10000  bounce buffer for cluster reads (64 KiB)
- *     0x20000  cached FAT (64 KiB)
+ *     0x10000  sector bounce buffer (64 KiB)
+ *     0x20000  CRC/file buffer (64 KiB)
  *     0x100000 kernel load address (physical, above 1 MiB)
  */
 #include <stdint.h>
 #include "bootinfo.h"
+#include "boot_control_block.h"
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -30,13 +31,10 @@ typedef unsigned int u32;
 
 #define SCRATCH_ADDR     0x00005000u
 #define BOUNCE_ADDR      0x00010000u
-#define FAT_CACHE_ADDR   0x00020000u
-#define FAT_CACHE_MAX    65536u
+#define FILE_BUF_ADDR    0x00020000u
 
 #define MAX_PHDRS        16
 #define PT_LOAD          1
-#define SECTOR_SIZE      512u
-#define MAX_CLUSTER_SIZE 65536u
 #define MIN_KERNEL_PHYS  0x00100000u
 
 /* 32-bit ELF structures (the only format the i386 target loads). */
@@ -104,11 +102,6 @@ void *memcpy(void *dst, const void *src, u32 n)
     while (n--)
         *d++ = *s++;
     return dst;
-}
-
-static u16 get16(const u8 *p)
-{
-    return (u16)(p[0] | ((u16)p[1] << 8));
 }
 
 static u32 get32(const u8 *p)
@@ -281,265 +274,106 @@ static void bootinfo_collect_e820(boot_info_t *bi)
 }
 
 /* ------------------------------------------------------------------------- */
-/* FAT16                                                                     */
+/* Raw boot volume / Boot Control Block                                     */
 /* ------------------------------------------------------------------------- */
 
-static u32 part_lba;
-static u32 fat_lba;
-static u32 root_lba;
-static u32 data_lba;
-static u32 sectors_per_fat;
-static u32 root_dir_sectors;
-static u32 cluster_bytes;
-static u16 sectors_per_cluster;
-static u16 root_entries;
-static u32 boot_partition_number;   /* 1-based MBR slot of the FAT boot fs */
-static u32 root_partition_number;   /* 1-based MBR slot of the root fs    */
-
-static u16 fat_next(u16 cluster)
+static u32 crc32_update(u32 crc, const u8 *p, u32 n)
 {
-    return ((const u16 *)FAT_CACHE_ADDR)[cluster];
+    while (n--) {
+        crc ^= *p++;
+        for (int i = 0; i < 8; i++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (u32)(-(int)(crc & 1)));
+    }
+    return crc;
 }
 
-static int cluster_in_chain(u16 c)
+static u32 crc32_buf(const void *p, u32 n)
 {
-    return c >= 2 && c < 0xFFF8;
+    return crc32_update(0xFFFFFFFFu, (const u8 *)p, n) ^ 0xFFFFFFFFu;
 }
 
-static int name_eq(const u8 *entry, const char *name)
+static int raw_read_file(u32 part_lba, u32 file_byte, u32 off,
+                         void *dst, u32 len)
 {
-    int i;
-    for (i = 0; i < 11; i++) {
-        u8 c = entry[i];
-        if (c >= 'a' && c <= 'z')
-            c = (u8)(c - 'a' + 'A');
-        if (c != (u8)name[i])
+    u32 done = 0;
+    while (done < len) {
+        u32 chunk = len - done;
+        if (chunk > 32768u)
+            chunk = 32768u;
+        u32 abs = file_byte + off + done;
+        u32 lba = part_lba + abs / 512u;
+        u32 skip = abs & 511u;
+        u32 sectors = (skip + chunk + 511u) / 512u;
+        if (disk_read(lba, (u16)sectors, 0x1000, 0))
+            return -1;
+        memcpy((u8 *)dst + done, (const u8 *)BOUNCE_ADDR + skip, chunk);
+        done += chunk;
+    }
+    return 0;
+}
+
+static u32 raw_file_crc(u32 part_lba, u32 file_byte, u32 size)
+{
+    u32 crc = 0xFFFFFFFFu;
+    u32 off = 0;
+    while (off < size) {
+        u32 chunk = size - off;
+        if (chunk > 32768u)
+            chunk = 32768u;
+        if (raw_read_file(part_lba, file_byte, off,
+                          (void *)FILE_BUF_ADDR, chunk) < 0)
             return 0;
+        crc = crc32_update(crc, (const u8 *)FILE_BUF_ADDR, chunk);
+        off += chunk;
     }
-    return 1;
+    return crc ^ 0xFFFFFFFFu;
 }
 
-/* Check one 512-byte directory sector; returns 1 on match, 0 otherwise. */
-static int scan_dir_sector(const u8 *sec, const char *name, u32 *first,
-                           u32 *size, u8 *attr)
-{
-    int i;
-    for (i = 0; i < 16; i++) {
-        const u8 *e = sec + i * 32;
-        if (e[0] == 0x00)
-            return 0;                       /* end of directory */
-        if (e[0] == 0xE5)
-            continue;                       /* deleted entry */
-        if ((e[11] & 0x0F) == 0x0F)
-            continue;                       /* long file name */
-        if (name_eq(e, name)) {
-            *attr = e[11];
-            *first = (u32)get16(e + 26) | ((u32)get16(e + 20) << 16);
-            *size = get32(e + 28);
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* Look up a name in the fixed FAT16 root directory. 1=found, 0=not found. */
-static int find_root(const char *name, u32 *first, u32 *size, u8 *attr)
-{
-    u32 s;
-    for (s = 0; s < root_dir_sectors; s++) {
-        if (disk_read(root_lba + s, 1, 0, SCRATCH_ADDR))
-            fatal("root directory read failed");
-        if (scan_dir_sector((const u8 *)SCRATCH_ADDR, name, first, size, attr))
-            return 1;
-    }
-    return 0;
-}
-
-/* Look up a name inside a subdirectory given by its first cluster. */
-static int find_in_dir(u32 dir_cluster, const char *name, u32 *first,
-                       u32 *size, u8 *attr)
-{
-    u16 c = (u16)dir_cluster;
-    while (cluster_in_chain(c)) {
-        u32 s;
-        u32 lba = data_lba + (u32)(c - 2) * sectors_per_cluster;
-        for (s = 0; s < sectors_per_cluster; s++) {
-            if (disk_read(lba + s, 1, 0, SCRATCH_ADDR))
-                fatal("directory read failed");
-            if (scan_dir_sector((const u8 *)SCRATCH_ADDR, name, first, size,
-                                attr))
-                return 1;
-        }
-        c = fat_next(c);
-    }
-    return 0;
-}
-
-static void fat_init(void)
-{
-    const u8 *mbr = (const u8 *)SCRATCH_ADDR;
-    const u8 *vbr;
-    int i, found = 0;
-    u16 reserved;
-
-    if (disk_read(0, 1, 0, SCRATCH_ADDR))
-        fatal("MBR read failed");
-    if (mbr[510] != 0x55 || mbr[511] != 0xAA)
-        fatal("no MBR signature");
-
-    /* Find the first FAT16 partition in the MBR partition table. */
-    for (i = 0; i < 4; i++) {
-        const u8 *pe = mbr + 446 + i * 16;
-        u8 type = pe[4];
-        if (type == 0x06 || type == 0x0E || type == 0x04 || type == 0x0B ||
-            type == 0x0C) {
-            part_lba = get32(pe + 8);
-            boot_partition_number = (u32)i + 1;
-            found = 1;
-            break;
-        }
-    }
-    if (!found || part_lba == 0)
-        fatal("no FAT16 boot partition in MBR");
-
-    /* The root filesystem is the first remaining non-empty partition (the
-     * image builder puts ext2 there).  Fall back to partition 2. */
-    root_partition_number = 2;
-    for (i = 0; i < 4; i++) {
-        const u8 *pe = mbr + 446 + i * 16;
-        if (pe[4] != 0 && (u32)i + 1 != boot_partition_number) {
-            root_partition_number = (u32)i + 1;
-            break;
-        }
-    }
-
-    if (disk_read(part_lba, 1, 0, SCRATCH_ADDR))
-        fatal("boot sector read failed");
-    vbr = (const u8 *)SCRATCH_ADDR;
-    if (vbr[510] != 0x55 || vbr[511] != 0xAA)
-        fatal("no FAT boot sector signature");
-    if (get16(vbr + 11) != SECTOR_SIZE)
-        fatal("unsupported FAT sector size");
-    sectors_per_cluster = vbr[13];
-    reserved = get16(vbr + 14);
-    root_entries = get16(vbr + 17);
-    sectors_per_fat = get16(vbr + 22);
-
-    if (sectors_per_cluster == 0 ||
-        (sectors_per_cluster & (sectors_per_cluster - 1)) != 0)
-        fatal("bad FAT sectors-per-cluster");
-    if (vbr[16] == 0 || sectors_per_fat == 0)
-        fatal("not a FAT16 filesystem (missing BPB fields)");
-    if (root_entries == 0)
-        fatal("FAT16 root directory is empty-sized");
-
-    fat_lba = part_lba + reserved;
-    root_lba = fat_lba + (u32)vbr[16] * sectors_per_fat;
-    root_dir_sectors =
-        ((u32)root_entries * 32u + (SECTOR_SIZE - 1)) / SECTOR_SIZE;
-    data_lba = root_lba + root_dir_sectors;
-    cluster_bytes = (u32)sectors_per_cluster * SECTOR_SIZE;
-
-    if (cluster_bytes > MAX_CLUSTER_SIZE)
-        fatal("FAT cluster too large for the bounce buffer");
-    if (sectors_per_fat * SECTOR_SIZE > FAT_CACHE_MAX)
-        fatal("FAT is too large for the FAT cache");
-
-    /* Cache the first FAT copy so cluster-chain walking is just memory. */
-    if (disk_read(fat_lba, (u16)sectors_per_fat, 0x2000, 0))
-        fatal("FAT read failed");
-}
-
-/* ------------------------------------------------------------------------- */
-/* ELF32 loader                                                              */
-/* ------------------------------------------------------------------------- */
-
-/* Copy the program-header table (which may span several clusters) out of
- * the kernel file into the low-memory phdrs[] array. */
-static void read_phdrs_from_clusters(u32 first_cluster, u32 phoff, u32 phsize,
-                                     void *dst)
-{
-    u32 cluster = first_cluster;
-    u32 file_off = 0;
-    u32 total = phoff + phsize;
-
-    while (file_off < total) {
-        u32 seg_end = file_off + cluster_bytes;
-        if (seg_end > phoff) {
-            u32 a = file_off > phoff ? file_off : phoff;
-            u32 b = seg_end < total ? seg_end : total;
-            if (disk_read(data_lba + (cluster - 2) * sectors_per_cluster,
-                          sectors_per_cluster, 0x1000, 0))
-                fatal("kernel.elf program header read failed");
-            memcpy((u8 *)dst + (a - phoff),
-                   (const u8 *)BOUNCE_ADDR + (a - file_off), b - a);
-        }
-        file_off = seg_end;
-        if (file_off >= total)
-            break;
-        {
-            u16 next = fat_next((u16)cluster);
-            if (!cluster_in_chain(next))
-                fatal("kernel.elf cluster chain ends early");
-            cluster = next;
-        }
-    }
-}
-
-static void load_elf(u32 first_cluster, u32 file_size)
+static void load_elf_raw(u32 part_lba, u32 file_byte, u32 file_size)
 {
     elf32_ehdr eh;
     elf32_phdr phdrs[MAX_PHDRS];
-    u32 i, nload = 0;
-    u32 bias = 0;
-    u32 entry = 0;
-    u32 cluster, file_off;
+    u32 i, nload = 0, bias = 0, entry = 0;
     int have_entry = 0;
 
-    if (first_cluster < 2 || first_cluster >= 0xFFF8)
-        fatal("kernel.elf has an invalid first cluster");
-    if (file_size < sizeof(elf32_ehdr))
-        fatal("kernel.elf is too small");
-
-    /* Read the first cluster and validate the ELF32 header. */
-    if (disk_read(data_lba + (first_cluster - 2) * sectors_per_cluster,
-                  sectors_per_cluster, 0x1000, 0))
-        fatal("kernel.elf header read failed");
-    memcpy(&eh, (const void *)BOUNCE_ADDR, sizeof(eh));
+    if (file_size < sizeof(eh))
+        fatal("raw kernel.elf is too small");
+    if (raw_read_file(part_lba, file_byte, 0, &eh, sizeof(eh)) < 0)
+        fatal("raw kernel.elf header read failed");
 
     if (eh.e_ident[0] != 0x7F || eh.e_ident[1] != 'E' ||
         eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F')
-        fatal("kernel is not an ELF file");
-    if (eh.e_ident[4] != 1)                 /* ELFCLASS32 */
-        fatal("kernel is not ELF32");
-    if (eh.e_ident[5] != 1)                 /* ELFDATA2LSB */
-        fatal("kernel is not little-endian");
+        fatal("raw kernel is not an ELF file");
+    if (eh.e_ident[4] != 1)
+        fatal("raw kernel is not ELF32");
+    if (eh.e_ident[5] != 1)
+        fatal("raw kernel is not little-endian");
     if (eh.e_type != 2 || eh.e_machine != 3)
-        fatal("kernel is not an i386 ET_EXEC");
+        fatal("raw kernel is not an i386 ET_EXEC");
     if (eh.e_phnum == 0 || eh.e_phnum > MAX_PHDRS ||
         eh.e_phentsize != sizeof(elf32_phdr))
-        fatal("kernel has an unusable program header table");
+        fatal("raw kernel has an unusable program header table");
     {
         u32 phsize = (u32)eh.e_phnum * eh.e_phentsize;
         if (eh.e_phoff > file_size || phsize > file_size - eh.e_phoff)
-            fatal("kernel program header table exceeds file size");
-        read_phdrs_from_clusters(first_cluster, eh.e_phoff, phsize, phdrs);
+            fatal("raw kernel program header table exceeds file size");
+        if (raw_read_file(part_lba, file_byte, eh.e_phoff, phdrs, phsize) < 0)
+            fatal("raw kernel program headers read failed");
     }
 
-    /* Validate every PT_LOAD segment before touching any memory. */
     for (i = 0; i < eh.e_phnum; i++) {
         elf32_phdr *ph = &phdrs[i];
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0)
             continue;
         if (ph->p_filesz > ph->p_memsz)
-            fatal("kernel segment has filesz > memsz");
+            fatal("raw kernel segment has filesz > memsz");
         if (ph->p_paddr < MIN_KERNEL_PHYS)
-            fatal("kernel segment would load below 1 MiB");
+            fatal("raw kernel segment would load below 1 MiB");
         if (ph->p_offset > file_size ||
             ph->p_filesz > file_size - ph->p_offset)
-            fatal("kernel segment exceeds file size");
+            fatal("raw kernel segment exceeds file size");
         if (ph->p_paddr + ph->p_memsz < ph->p_paddr)
-            fatal("kernel segment address overflow");
+            fatal("raw kernel segment address overflow");
         if (!have_entry && eh.e_entry >= ph->p_vaddr &&
             eh.e_entry < ph->p_vaddr + ph->p_memsz) {
             entry = ph->p_paddr + (eh.e_entry - ph->p_vaddr);
@@ -549,7 +383,7 @@ static void load_elf(u32 first_cluster, u32 file_size)
         nload++;
     }
     if (nload == 0 || !have_entry)
-        fatal("kernel has no loadable entry segment");
+        fatal("raw kernel has no loadable entry segment");
 
     serial_puts("stage2: ELF32 load bias 0x");
     {
@@ -562,42 +396,15 @@ static void load_elf(u32 first_cluster, u32 file_size)
         serial_puts("\n");
     }
 
-    /* Walk the cluster chain once, scattering file data into PT_LOADs. */
-    cluster = first_cluster;
-    file_off = 0;
-    while (cluster_in_chain((u16)cluster)) {
-        u32 lba = data_lba + (cluster - 2) * sectors_per_cluster;
-        if (disk_read(lba, sectors_per_cluster, 0x1000, 0))
-            fatal("kernel.elf data read failed");
-
-        for (i = 0; i < eh.e_phnum; i++) {
-            elf32_phdr *ph = &phdrs[i];
-            u32 seg_begin = ph->p_offset;
-            u32 seg_end = ph->p_offset + ph->p_filesz;
-            u32 a = file_off > seg_begin ? file_off : seg_begin;
-            u32 b = (file_off + cluster_bytes) < seg_end
-                        ? (file_off + cluster_bytes)
-                        : seg_end;
-            if (ph->p_type != PT_LOAD || a >= b)
-                continue;
-            memcpy((void *)(ph->p_paddr + (a - ph->p_offset)),
-                   (const u8 *)BOUNCE_ADDR + (a - file_off), b - a);
-        }
-
-        file_off += cluster_bytes;
-        if (file_off >= file_size)
-            break;
-        {
-            u16 next = fat_next((u16)cluster);
-            if (!cluster_in_chain(next))
-                fatal("kernel.elf cluster chain ends early");
-            cluster = next;
-        }
+    for (i = 0; i < eh.e_phnum; i++) {
+        elf32_phdr *ph = &phdrs[i];
+        if (ph->p_type != PT_LOAD || ph->p_filesz == 0)
+            continue;
+        if (raw_read_file(part_lba, file_byte, ph->p_offset,
+                          (void *)ph->p_paddr, ph->p_filesz) < 0)
+            fatal("raw kernel segment read failed");
     }
-    if (file_off < file_size)
-        fatal("kernel.elf is truncated");
 
-    /* Zero the .bss tail of every loadable segment. */
     for (i = 0; i < eh.e_phnum; i++) {
         elf32_phdr *ph = &phdrs[i];
         if (ph->p_type == PT_LOAD && ph->p_memsz > ph->p_filesz)
@@ -605,36 +412,101 @@ static void load_elf(u32 first_cluster, u32 file_size)
                    ph->p_memsz - ph->p_filesz);
     }
 
-    serial_puts("stage2: kernel loaded, entering protected mode\n");
+    serial_puts("stage2: kernel loaded from raw slot, entering protected mode\n");
     boot_jump(entry, BOOT_INFO_ADDR);
 }
 
-/* Read up to max bytes of a file (starting at its first cluster) into dst.
- * Returns the number of bytes copied. */
-static u32 read_file_data(u32 first_cluster, u32 size, void *dst, u32 max)
+/* Returns 0 when there is no usable raw boot path; on success this loads
+ * and jumps to the kernel and never returns. */
+static int raw_try_boot(boot_info_t *bi)
 {
-    u32 cluster = first_cluster;
-    u32 n = 0;
-    u32 limit = size < max ? size : max;
+    const u8 *mbr = (const u8 *)BOUNCE_ADDR;
+    boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
+    u32 part_lba = 0, part_sectors = 0, part_num = 0;
+    int i, part_found = 0, bcb_found = 0;
 
-    while (n < limit && cluster_in_chain((u16)cluster)) {
-        u32 chunk = cluster_bytes;
-        u16 next;
-        if (disk_read(data_lba + (cluster - 2) * sectors_per_cluster,
-                      sectors_per_cluster, 0x1000, 0))
-            fatal("file read failed");
-        if (chunk > limit - n)
-            chunk = limit - n;
-        memcpy((u8 *)dst + n, (const u8 *)BOUNCE_ADDR, chunk);
-        n += chunk;
-        if (n >= limit)
+    if (disk_read(0, 1, 0x1000, 0))
+        return 0;
+    if (mbr[510] != 0x55 || mbr[511] != 0xAA)
+        return 0;
+    for (i = 0; i < 4; i++) {
+        const u8 *pe = mbr + 446 + i * 16;
+        if (pe[4] == 0xDA) {
+            part_lba = get32(pe + 8);
+            part_sectors = get32(pe + 12);
+            part_num = (u32)i + 1;
+            part_found = 1;
             break;
-        next = fat_next((u16)cluster);
-        if (!cluster_in_chain(next))
-            break;
-        cluster = next;
+        }
     }
-    return n;
+    if (!part_found || part_lba == 0) {
+        serial_puts("stage2: no raw 0xDA boot partition\n");
+        return 0;
+    }
+
+    for (i = 0; i < 2; i++) {
+        u32 lba = part_lba + (i ? BOOT_CONTROL_BLOCK_BACKUP / 512u : 0);
+        if (disk_read(lba, BOOT_CONTROL_BLOCK_SIZE / 512u, 0, SCRATCH_ADDR))
+            continue;
+        if (bcb->magic != BOOT_CONTROL_BLOCK_MAGIC ||
+            bcb->version != BOOT_CONTROL_BLOCK_VERSION ||
+            bcb->header_size != BOOT_CONTROL_BLOCK_SIZE)
+            continue;
+        u32 saved = bcb->crc32;
+        bcb->crc32 = 0;
+        u32 crc = crc32_buf(bcb, BOOT_CONTROL_BLOCK_SIZE);
+        bcb->crc32 = saved;
+        if (crc == saved) {
+            bcb_found = 1;
+            break;
+        }
+    }
+    if (!bcb_found) {
+        serial_puts("stage2: no valid raw control block\n");
+        return 0;
+    }
+
+    serial_puts("stage2: raw BCB valid, active slot ");
+    serial_puthex8((u8)bcb->active_slot);
+    serial_puts("\n");
+
+    bi->boot_partition = part_num;
+    bi->root_partition = bcb->root_partition;
+
+    u8 tried[2] = { 0, 0 };
+    for (i = 0; i < 2; i++) {
+        u32 slot = (i == 0) ? bcb->active_slot : bcb->previous_good_slot;
+        if (slot >= BOOT_CONTROL_BLOCK_SLOTS || tried[slot])
+            continue;
+        tried[slot] = 1;
+        boot_slot_t *s = &bcb->slots[slot];
+        if (s->state != BOOT_SLOT_VALID || s->type != BOOT_SLOT_TYPE_ELF)
+            continue;
+        if (s->kernel_offset > bcb->slot_size ||
+            s->kernel_size > bcb->slot_size - s->kernel_offset)
+            continue;
+        if (bcb->slot_offset[slot] + bcb->slot_size >
+            part_sectors * 512u)
+            continue;
+        u32 file_byte = bcb->slot_offset[slot] + s->kernel_offset;
+        if (raw_file_crc(part_lba, file_byte, s->kernel_size) !=
+            s->kernel_crc32) {
+            serial_puts("stage2: slot CRC mismatch\n");
+            continue;
+        }
+
+        u32 ncmd = 0;
+        while (ncmd + 1 < BOOT_KERNEL_CMDLINE_LEN && s->cmdline[ncmd])
+            ncmd++;
+        memcpy(bi->cmdline, s->cmdline, ncmd);
+        bi->cmdline[ncmd] = '\0';
+
+        serial_puts("stage2: loading kernel from raw slot\n");
+        load_elf_raw(part_lba, file_byte, s->kernel_size);
+    }
+
+    serial_puts("stage2: no valid raw slot\n");
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -643,64 +515,25 @@ static u32 read_file_data(u32 first_cluster, u32 size, void *dst, u32 max)
 
 void stage2_main(u32 drive)
 {
-    u32 boot_first = 0, boot_size = 0;
-    u32 kern_first = 0, kern_size = 0;
-    u8 boot_attr = 0, kern_attr = 0;
-
+    boot_info_t *bi = (boot_info_t *)BOOT_INFO_ADDR;
     (void)drive;                            /* boot_drive lives in stage2.S */
 
     serial_init();
-    serial_puts("\nScepter stage2 (16-bit, FAT16 + ELF32)\n");
+    serial_puts("\nScepter stage2 (16-bit, raw BCB + ELF32)\n");
 
-    fat_init();
+    memset(bi, 0, sizeof(*bi));
+    bi->magic = BOOT_INFO_MAGIC;
+    bi->version = BOOT_INFO_VERSION;
+    bi->boot_drive = boot_drive;
+    bi->root_partition = 2;
+    bi->cmdline[0] = '\0';
+    bootinfo_collect_e820(bi);
+    if (bi->e820_count == 0)
+        fatal("BIOS E820 memory map unavailable");
+    serial_puts("stage2: E820 entries: ");
+    serial_puthex8((u8)bi->e820_count);
+    serial_puts("\n");
 
-    {
-        boot_info_t *bi = (boot_info_t *)BOOT_INFO_ADDR;
-        memset(bi, 0, sizeof(*bi));
-        bi->magic = BOOT_INFO_MAGIC;
-        bi->version = BOOT_INFO_VERSION;
-        bi->boot_drive = boot_drive;
-        bi->boot_partition = boot_partition_number;
-        bi->root_partition = root_partition_number;
-        bi->cmdline[0] = '\0';
-        bootinfo_collect_e820(bi);
-        if (bi->e820_count == 0)
-            fatal("BIOS E820 memory map unavailable");
-        serial_puts("stage2: E820 entries: ");
-        serial_puthex8((u8)bi->e820_count);
-        serial_puts("\n");
-    }
-
-    if (!find_root("BOOT       ", &boot_first, &boot_size, &boot_attr) ||
-        !(boot_attr & 0x10))
-        fatal("no /boot directory in the FAT16 boot partition");
-
-    /* Optional /boot/cmdline (plain text, no 8.3 extension). */
-    {
-        u32 cmd_first = 0, cmd_size = 0;
-        u8 cmd_attr = 0;
-        if (find_in_dir(boot_first, "CMDLINE    ", &cmd_first, &cmd_size,
-                        &cmd_attr) > 0 &&
-            !(cmd_attr & 0x10) && cmd_size > 0) {
-            boot_info_t *bi = (boot_info_t *)BOOT_INFO_ADDR;
-            u32 n = read_file_data(cmd_first, cmd_size, bi->cmdline,
-                                   BOOT_INFO_CMDLINE_LEN - 1);
-            bi->cmdline[n] = '\0';
-            while (n > 0 && (bi->cmdline[n - 1] == '\n' ||
-                             bi->cmdline[n - 1] == '\r' ||
-                             bi->cmdline[n - 1] == ' ' ||
-                             bi->cmdline[n - 1] == '\t'))
-                bi->cmdline[--n] = '\0';
-        }
-    }
-
-    if (!find_in_dir(boot_first, "KERNEL  ELF", &kern_first, &kern_size,
-                     &kern_attr) ||
-        (kern_attr & 0x10))
-        fatal("no /boot/kernel.elf in the FAT16 boot partition");
-
-    serial_puts("stage2: loading /boot/kernel.elf\n");
-    load_elf(kern_first, kern_size);
-
-    fatal("ELF loader returned");
+    raw_try_boot(bi);
+    fatal("no valid raw boot volume or slot");
 }
