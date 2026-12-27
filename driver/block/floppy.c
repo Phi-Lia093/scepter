@@ -1,9 +1,10 @@
 /* ============================================================================
- * PC 3.5" 1.44 MB floppy driver
+ * PC 3.5" 1.44 MB floppy driver (drives A and B)
  *
  * 80 cylinders, 2 heads, 18 sectors/track, 512-byte sectors (2880 sectors).
  * Uses DMA channel 2 with a bounce buffer below 16 MiB and polls the FDC
- * instead of requiring an IRQ6 handler.
+ * instead of requiring an IRQ6 handler.  The controller is initialised on
+ * first use; media presence is probed lazily per drive.
  * ============================================================================ */
 
 #include "driver/block/floppy.h"
@@ -30,15 +31,21 @@
 #define FLOPPY_CYLINDERS         80
 #define FLOPPY_TOTAL_SECTORS     (FLOPPY_CYLINDERS * FLOPPY_HEADS * \
                                   FLOPPY_SECTORS_PER_TRACK)
+#define FLOPPY_DRIVES            2
+#define FLOPPY_BLOCK_BASE        17
 
-#define FDC_DOR_DRIVE0_MOTOR 0x1C   /* drive 0, reset normal, DMA/IRQ, motor A */
 #define FDC_DOR_RESET        0x00
 #define FDC_DOR_NORMAL       0x0C
+#define FDC_DOR_BOTH_MOTORS  0x3C   /* reset normal + DMA + motors A and B */
 
 static uint8_t *floppy_buf;         /* 512-byte DMA bounce buffer */
 static uint32_t floppy_buf_phys;
 static int floppy_present;
-static int current_cyl = -1;
+static int controller_ready;
+static int current_drive = -1;
+static int current_cyl[FLOPPY_DRIVES] = { -1, -1 };
+static int media_known[FLOPPY_DRIVES];
+static int media_present[FLOPPY_DRIVES];
 
 /* ------------------------------------------------------------------------- */
 /* Timing / port helpers                                                     */
@@ -102,6 +109,19 @@ static void fdc_sense_interrupt(uint8_t result[2])
     }
 }
 
+static void fdc_select_drive(int drive)
+{
+    if (drive < 0 || drive >= FLOPPY_DRIVES)
+        return;
+    outb(FDC_DOR, (uint8_t)(FDC_DOR_BOTH_MOTORS | (drive & 3)));
+    if (current_drive != drive) {
+        /* The controller's current-cylinder state is shared between drives;
+         * force a seek on the next access. */
+        current_drive = drive;
+        current_cyl[drive] = -1;
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* DMA channel 2                                                             */
 /* ------------------------------------------------------------------------- */
@@ -132,36 +152,39 @@ static void dma2_program(uint32_t phys, uint16_t count, int to_disk)
 /* FDC commands                                                              */
 /* ------------------------------------------------------------------------- */
 
-static int fdc_recalibrate(void)
+static int fdc_recalibrate(int drive)
 {
-    uint8_t r[2];
+    uint8_t r[2] = { 0, 0 };
+    fdc_select_drive(drive);
     fdc_send(0x07);
-    fdc_send(0x00);
+    fdc_send((uint8_t)drive);
     floppy_delay_ms(25);
     fdc_sense_interrupt(r);
-    current_cyl = 0;
+    current_cyl[drive] = 0;
     return (r[0] & 0xC0) == 0 ? 0 : -1;
 }
 
-static int fdc_seek(int cylinder)
+static int fdc_seek(int drive, int cylinder)
 {
-    uint8_t r[2];
-    if (cylinder == current_cyl)
+    uint8_t r[2] = { 0, 0 };
+    if (current_cyl[drive] == cylinder)
         return 0;
+    fdc_select_drive(drive);
     if (fdc_send(0x0F) != 0 ||
-        fdc_send(0x00) != 0 ||              /* drive 0, head 0 */
+        fdc_send((uint8_t)(drive | 0)) != 0 ||
         fdc_send((uint8_t)cylinder) != 0)
         return -1;
     floppy_delay_ms(25);
     fdc_sense_interrupt(r);
-    current_cyl = cylinder;
+    current_cyl[drive] = cylinder;
     return (r[0] & 0xC0) == 0 ? 0 : -1;
 }
 
-static int fdc_read_id(uint8_t *st0)
+static int fdc_read_id(int drive, uint8_t *st0)
 {
     uint8_t r[7];
-    if (fdc_send(0x4A) != 0 || fdc_send(0x00) != 0)
+    fdc_select_drive(drive);
+    if (fdc_send(0x4A) != 0 || fdc_send((uint8_t)(drive | 0)) != 0)
         return -1;
     if (fdc_read_result(r, 7) != 0)
         return -1;
@@ -172,15 +195,31 @@ static int fdc_read_id(uint8_t *st0)
     return 0;
 }
 
-static int fdc_reset(void)
+static int fdc_probe_drive(int drive)
+{
+    uint8_t st0 = 0;
+    media_known[drive] = 1;
+    media_present[drive] = 0;
+    if (fdc_recalibrate(drive) == 0 && fdc_read_id(drive, &st0) == 0) {
+        media_present[drive] = 1;
+        current_cyl[drive] = 0;
+        return 0;
+    }
+    return -1;
+}
+
+static int fdc_controller_init(void)
 {
     uint8_t r[2];
+
+    if (controller_ready)
+        return 0;
 
     outb(FDC_DOR, FDC_DOR_RESET);
     floppy_delay_ms(5);
     outb(FDC_DOR, FDC_DOR_NORMAL);
     floppy_delay_ms(5);
-    outb(FDC_DOR, FDC_DOR_DRIVE0_MOTOR);
+    outb(FDC_DOR, FDC_DOR_BOTH_MOTORS);
     floppy_delay_ms(100);
 
     /* After reset the controller reports up to four pending sense
@@ -192,26 +231,40 @@ static int fdc_reset(void)
     if (fdc_send(0x03) != 0 || fdc_send(0xDF) != 0 || fdc_send(0x02) != 0)
         return -1;
 
-    fdc_recalibrate();
-    return fdc_read_id(NULL);
+    controller_ready = 1;
+    current_drive = -1;
+    for (int i = 0; i < FLOPPY_DRIVES; i++) {
+        current_cyl[i] = -1;
+        media_known[i] = 0;
+        media_present[i] = 0;
+    }
+    return 0;
 }
 
 /* Read/write one sector.  Returns 0 on success. */
-static int floppy_xfer(uint32_t lba, void *buf, int is_write)
+static int floppy_xfer(int drive, uint32_t lba, void *buf, int is_write)
 {
     uint32_t cyl, head, sector;
     uint8_t cmd[9];
     uint8_t r[7];
     uint8_t st0;
 
-    if (!floppy_present || lba >= FLOPPY_TOTAL_SECTORS)
+    if (!floppy_present || drive < 0 || drive >= FLOPPY_DRIVES ||
+        lba >= FLOPPY_TOTAL_SECTORS)
         return -1;
+    if (fdc_controller_init() != 0)
+        return -1;
+    if (!media_known[drive] || !media_present[drive]) {
+        if (fdc_probe_drive(drive) != 0)
+            return -1;
+    }
+
     cyl = lba / (FLOPPY_SECTORS_PER_TRACK * FLOPPY_HEADS);
     head = (lba / FLOPPY_SECTORS_PER_TRACK) % FLOPPY_HEADS;
     sector = (lba % FLOPPY_SECTORS_PER_TRACK) + 1;
 
-    if ((int)cyl != current_cyl) {
-        if (fdc_seek((int)cyl) != 0)
+    if ((int)cyl != current_cyl[drive]) {
+        if (fdc_seek(drive, (int)cyl) != 0)
             return -1;
     }
 
@@ -219,12 +272,12 @@ static int floppy_xfer(uint32_t lba, void *buf, int is_write)
         memcpy(floppy_buf, buf, 512);
     dma2_program(floppy_buf_phys, 512, is_write);
 
-    outb(FDC_DOR, FDC_DOR_DRIVE0_MOTOR);
+    fdc_select_drive(drive);
     if (!is_write)
         cmd[0] = 0x46;                  /* READ DATA, MFM */
     else
         cmd[0] = 0x45;                  /* WRITE DATA, MFM */
-    cmd[1] = (uint8_t)(head << 2);      /* drive 0 + head */
+    cmd[1] = (uint8_t)((drive & 3) | (head << 2));
     cmd[2] = (uint8_t)cyl;
     cmd[3] = (uint8_t)head;
     cmd[4] = (uint8_t)sector;
@@ -249,8 +302,9 @@ static int floppy_xfer(uint32_t lba, void *buf, int is_write)
 
     st0 = r[0];
     if ((st0 & 0xC0) != 0 || (r[1] & 0xC0) != 0) {
-        /* Recalibrate so a later access starts from a known state. */
-        fdc_recalibrate();
+        media_present[drive] = 0;
+        media_known[drive] = 0;
+        fdc_recalibrate(drive);
         return -1;
     }
     if (is_write)
@@ -267,12 +321,13 @@ static int floppy_xfer(uint32_t lba, void *buf, int is_write)
 static int floppy_block_read(int prim_id, int scnd_id, void *buf,
                              uint32_t offset, size_t count)
 {
+    int drive = prim_id - FLOPPY_BLOCK_BASE;
     uint8_t *out = (uint8_t *)buf;
     (void)scnd_id;
-    if (prim_id != 17 || !floppy_present)
+    if (drive < 0 || drive >= FLOPPY_DRIVES || !floppy_present)
         return -1;
     for (size_t i = 0; i < count; i++) {
-        if (floppy_xfer(offset + (uint32_t)i, out + i * 512u, 0) != 0)
+        if (floppy_xfer(drive, offset + (uint32_t)i, out + i * 512u, 0) != 0)
             return -1;
     }
     return (int)(count * 512u);
@@ -281,12 +336,14 @@ static int floppy_block_read(int prim_id, int scnd_id, void *buf,
 static int floppy_block_write(int prim_id, int scnd_id, const void *buf,
                               uint32_t offset, size_t count)
 {
+    int drive = prim_id - FLOPPY_BLOCK_BASE;
     const uint8_t *in = (const uint8_t *)buf;
     (void)scnd_id;
-    if (prim_id != 17 || !floppy_present)
+    if (drive < 0 || drive >= FLOPPY_DRIVES || !floppy_present)
         return -1;
     for (size_t i = 0; i < count; i++) {
-        if (floppy_xfer(offset + (uint32_t)i, (void *)(in + i * 512u), 1) != 0)
+        if (floppy_xfer(drive, offset + (uint32_t)i,
+                        (void *)(in + i * 512u), 1) != 0)
             return -1;
     }
     return (int)(count * 512u);
@@ -299,7 +356,6 @@ static int floppy_block_write(int prim_id, int scnd_id, const void *buf,
 void floppy_init(void)
 {
     uint8_t msr;
-    uint8_t st0 = 0;
 
     printk("[FDC] Initializing floppy controller...\n");
     msr = inb(FDC_MSR);
@@ -314,20 +370,17 @@ void floppy_init(void)
         return;
     }
     floppy_buf_phys = dma_bounce_phys(floppy_buf);
-
     floppy_present = 1;
-    if (fdc_reset() == 0) {
-        printk("[FDC] 1.44 MB floppy present (DMA channel 2)\n");
-    } else {
-        printk("[FDC] floppy drive/media not detected; reads will fail\n");
-        (void)st0;
-    }
 
     block_ops_t ops = { .read = floppy_block_read, .write = floppy_block_write,
                         .ioctl = NULL, .mmap = NULL };
-    if (register_block_device(17, &ops) == 0)
-        printk("[FDC] Registered fd0 as block device 17\n");
-    else
-        printk("[FDC] Failed to register fd0\n");
-    devfs_register_device("fd0", DT_BLKDEV, 17, 0);
+    for (int drive = 0; drive < FLOPPY_DRIVES; drive++) {
+        int id = FLOPPY_BLOCK_BASE + drive;
+        char name[8] = { 'f', 'd', (char)('0' + drive), '\0' };
+        if (register_block_device(id, &ops) == 0)
+            printk("[FDC] Registered %s as block device %d\n", name, id);
+        else
+            printk("[FDC] Failed to register %s\n", name);
+        devfs_register_device(name, DT_BLKDEV, id, 0);
+    }
 }

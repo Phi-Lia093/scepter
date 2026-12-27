@@ -66,20 +66,26 @@ media/installer work is deferred as requested.**
 
 - IDE/ATA is the default test and boot disk.  The ATA driver now supports
   LBA48 and bus-master DMA (with PIO fallback), and detects ATAPI CD-ROM
-  devices; the CD is exposed as block device 16 and `/dev/cd0`, with 2048-byte
-  logical sectors translated to 512-byte block-layer sectors.  A PC 3.5"
-  1.44 MB floppy driver (drive A, DMA channel 2) exposes `/dev/fd0` as block
-  device 17.  AHCI is left in the tree unmodified and is not part of the
-  default test/boot disk path.
-- `fat` is a read-only FAT12/FAT16/FAT32 driver (fixed root or cluster-chain
-  root, 8.3 names, VFAT LFN, case-insensitive lookup, FAT12 packed entries,
-  exFAT rejected).  `iso9660` is a read-only basic ISO9660/PVD driver (no
-  Joliet/Rock Ridge, multi-extent or interleaved files).
+  devices; ATAPI reads use bus-master DMA (PIO fallback) and the CD is exposed
+  as block device 16 and `/dev/cd0`, with 2048-byte logical sectors translated
+  to 512-byte block-layer sectors.  A PC 3.5" 1.44 MB floppy driver (drives A
+  and B, DMA channel 2) exposes `/dev/fd0` and `/dev/fd1` as block devices 17
+  and 18.  AHCI is left in the tree unmodified and is not part of the default
+  test/boot disk path.
+- `fat` is a read/write FAT12/FAT16/FAT32 driver (fixed root or cluster-chain
+  root, 8.3 names, VFAT LFN creation and lookup, case-insensitive lookup,
+  FAT12 packed entries, exFAT rejected).  It supports create/write/append/
+  truncate, mkdir/rmdir, unlink and rename (including cross-directory renames
+  and directory `..` updates), with cluster and directory allocation.
+  `iso9660` is a read-only basic ISO9660/PVD driver (no Joliet/Rock Ridge,
+  multi-extent or interleaved files).
 - Root discovery supports `root=UUID=...` and `root=LABEL=...` for ext2, FAT
   and ISO9660 (and `root=/dev/...` for an explicit device); the BCB
   `root_partition` remains the fallback.  Partitions are probed before raw
   disks; ext2 UUIDs are canonical 16-byte UUID strings and FAT uses its
-  8-hex-digit volume serial formatted `XXXX-XXXX`.
+  8-hex-digit volume serial formatted `XXXX-XXXX`.  The userland `mount`
+  command can probe the type automatically (`mount /dev/hda1 /mnt`), and the
+  mount syscall accepts an empty/`auto` filesystem type for the same probe.
 - The boot volume is a small filesystem (`bootfs`, type 0xDA) with exactly two
   files, `bcb` and `kernel.img` (8 MiB fixed-size kernel image).  It is
   mountable as `bootvol`; existing files can be overwritten in place for
@@ -92,9 +98,9 @@ media/installer work is deferred as requested.**
   a new `kernel.img` (updating the BCB generation/CRC) or validates the boot
   volume.  The hidden initramfs hand-off area is preserved but is not exposed
   as a bootfs file.
-- Deferred (as requested): FAT write support, USB mass storage, El Torito,
-  floppy/CD install boot media, installer/rescue media, and a userland
-  self-update command.  ATA DMA is implemented for disks; ATAPI uses PIO.
+- Deferred (as requested): USB mass storage, El Torito, floppy/CD install
+  boot media, installer/rescue media, and a userland self-update command.
+  FAT write support, multi-floppy drives and ATAPI DMA are implemented.
 
 ### 5.3 POSIX sockets and networking
 

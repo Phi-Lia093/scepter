@@ -31,8 +31,8 @@ Milestone 1, the correctness foundation (5.1), and the storage/filesystem
 portion of 5.2 are complete.  The next roadmap phase is 5.3 POSIX sockets and
 networking in
 [After Milestone 1](after-milestone-1.md#53-posix-sockets-and-networking).
-Remaining 5.2 boot-media/installer work and FAT write support are deferred as
-requested.  Known non-blocking follow-ups:
+Remaining 5.2 boot-media/installer work is deferred as requested.  FAT write
+support is now implemented.  Known non-blocking follow-ups:
 
 1. libc-test triage: the x87 excess-precision math failures (test-vendor
    version) and `strptime` (musl 1.2.6 vs newer test expectations).  Add the
@@ -42,8 +42,8 @@ requested.  Known non-blocking follow-ups:
 3. Correctness-foundation deferrals: LAPIC timer as a clocksource (SMP phase),
    full AML `_PRT` evaluation beyond the PIIX/ICH PIRQ fallback, and shared
    PCI INTx-line handlers.
-4. Deferred 5.2 items: FAT write support, USB storage, El Torito/floppy/CD
-   install media, installer/rescue media and a userland self-update command.
+4. Deferred 5.2 items: USB storage, El Torito/floppy/CD install media,
+   installer/rescue media and a userland self-update command.
 5. Re-run the wider QEMU matrix (isapc, other RAM sizes, AHCI, VGA text) on
    the current revision.
 6. Keep the 386 rejection guard and CPU detection; test only the 486-and-later

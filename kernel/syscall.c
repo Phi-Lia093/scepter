@@ -1377,6 +1377,20 @@ static int sys_ftruncate(int fd, uint32_t length)
     return 0;
 }
 
+static int sys_ftruncate64(int fd, uint32_t lo, uint32_t hi)
+{
+    if (hi != 0)
+        return -EFBIG;
+    return sys_ftruncate(fd, lo);
+}
+
+static int sys_truncate64(const char *user_path, uint32_t lo, uint32_t hi)
+{
+    if (hi != 0)
+        return -EFBIG;
+    return sys_truncate(user_path, lo);
+}
+
 static int sys_fsync(int fd)
 {
     /* minix3 writes are synchronous; nothing to flush. */
@@ -1700,9 +1714,22 @@ static int sys_mount(const char *user_source, const char *user_target,
     if (fs_is_mounted(target))
         return -EBUSY;
 
-    int pseudo = fs_is_pseudo_fs(fstype);
-    if (pseudo < 0)
-        return -ENODEV;   /* unknown filesystem type */
+    /* An empty type or "auto" asks the kernel to probe the volume. */
+    int auto_type = (fstype[0] == '\0' || strcmp(fstype, "auto") == 0);
+    int pseudo;
+    if (auto_type) {
+        if (strcmp(source, "devfs") == 0 || strcmp(source, "none") == 0 ||
+            strcmp(source, "/dev") == 0) {
+            strcpy(fstype, "devfs");
+            pseudo = 1;
+        } else {
+            pseudo = 0;
+        }
+    } else {
+        pseudo = fs_is_pseudo_fs(fstype);
+        if (pseudo < 0)
+            return -ENODEV;   /* unknown filesystem type */
+    }
 
     int dev_id = -1, minor = -1;
     if (!pseudo) {
@@ -1721,6 +1748,14 @@ static int sys_mount(const char *user_source, const char *user_target,
         if (devfs_resolve(devname, &dtype, &dev_id, &minor) < 0 ||
             dtype != DT_BLKDEV)
             return -ENODEV;
+    }
+
+    if (auto_type && !pseudo) {
+        fs_volume_info_t info;
+        if (fs_probe_volume(dev_id, minor, &info) < 0)
+            return -ENODEV;
+        strncpy(fstype, info.fstype, sizeof(fstype) - 1);
+        fstype[sizeof(fstype) - 1] = '\0';
     }
 
     if (fs_mount(dev_id, minor, fstype, target) < 0)
@@ -2402,8 +2437,16 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_TRUNCATE:
             return sys_truncate((const char *)arg1, (uint32_t)arg2);
 
+        case SYS_TRUNCATE64:
+            return sys_truncate64((const char *)arg1, (uint32_t)arg2,
+                                  (uint32_t)arg3);
+
         case SYS_FTRUNCATE:
             return sys_ftruncate((int)arg1, arg2);
+
+        case SYS_FTRUNCATE64:
+            return sys_ftruncate64((int)arg1, (uint32_t)arg2,
+                                   (uint32_t)arg3);
 
         case SYS_FCHMOD:
             return sys_fchmod((int)arg1, arg2);

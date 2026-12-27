@@ -8,8 +8,8 @@
   32-bit CPU may be added as an extra. Do not add a 386 target.
 - **Machines:** `isapc`, i440fx/`pc`, optionally `q35` for later 32-bit systems.
 - **RAM:** 32 MiB, 64 MiB, 128 MiB, 512 MiB and 1 GiB as the memory work permits.
-- **Disk/boot:** IDE and AHCI; raw boot volume + ext2 root;
-  later ATAPI/floppy/USB.
+- **Disk/boot:** IDE (default test/boot) and AHCI; bootfs volume + ext2 root;
+  ATAPI CD-ROM and floppy drives A/B; USB storage is still later.
 - **Devices:** VGA text, QEMU VBE/real VBE path, RTL8139, PS/2 and serial.
 - **Explicitly outside the automated matrix:** true 386, CPUID-less early 486,
   Bochs and 86Box. The 386 rejection guard remains in code.
@@ -67,9 +67,16 @@ buffer and into a never-touched page, and the 32-bit identity syscall set
 Storage checks on this revision: the bootfs boot path was verified with
 `bootctl --install` (generation bump) and a corrupted `kernel.img` produced
 `BOOT ERROR: boot failure: kernel.img checksum mismatch`.  A storage run with
-a FAT12 floppy, FAT16 and FAT32 disks and an ISO9660 CD attached to IDE passed
-FAT12/16/32 and ISO9660 reads, bootvol mount/denial checks and in-place
-bootvol writes.  Root discovery was verified with `root=LABEL=ScepterRoot`
-and a canonical ext2 UUID, plus FAT label/serial and ISO label matching.
+a FAT12 floppy (drives A and B), FAT16 and FAT32 disks and an ISO9660 CD
+attached to IDE passed FAT12/16/32 reads, fd0/fd1 reads, ISO9660 reads over
+ATAPI DMA, bootvol mount/denial checks and in-place bootvol writes.  The ATAPI
+CD path logged `ATAPI DMA read active` with no PIO fallback.  A dedicated FAT
+write test (FAT12 on fd0, FAT16/FAT32 on IDE) created, wrote, appended,
+truncated, renamed (including across directories and with LFN), mkdir/rmdir,
+unlink and remounted successfully on all three variants.  `ftruncate` through
+musl's `ftruncate64` syscall was fixed and exercised by that test.  Root
+discovery was verified with `root=LABEL=ScepterRoot` and a canonical ext2
+UUID, plus FAT label/serial and ISO label matching.  The userland
+`mount /dev/hda1 /mnt` auto-probe was verified for bootfs, FAT and ISO9660.
 The IDE path exercised LBA48 and bus-master DMA reads/writes (no PIO fallback
 was logged).

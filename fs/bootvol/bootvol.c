@@ -53,6 +53,26 @@ static int bootvol_name_eq(const char *a, const char *b)
     return 1;
 }
 
+static int bootvol_probe(int dev_id, int part_id, fs_volume_info_t *info)
+{
+    uint8_t sector[BOOTFS_BLOCK_SIZE];
+    bootfs_super_t *sup = (bootfs_super_t *)sector;
+
+    if (!info)
+        return -1;
+    if (bread(dev_id, part_id, sector, 0, 1) < 0)
+        return -1;
+    if (sup->magic != BOOTFS_MAGIC || sup->version != BOOTFS_VERSION ||
+        sup->block_size != BOOTFS_BLOCK_SIZE ||
+        sup->file_count != BOOTFS_MAX_FILES ||
+        sup->total_sectors == 0)
+        return -1;
+    info->label[0] = '\0';
+    info->uuid[0] = '\0';
+    info->has_uuid = 0;
+    return 0;
+}
+
 static int bootvol_mount(int dev_id, int part_id, void **out)
 {
     uint8_t sector[BOOTFS_BLOCK_SIZE];
@@ -432,6 +452,7 @@ static fs_ops_t bootvol_ops = {
     .fstat   = bootvol_vfs_fstat,
     .statfs  = bootvol_vfs_statfs,
     .getpath = bootvol_vfs_getpath,
+    .probe   = bootvol_probe,
     /* No truncate/mkdir/rmdir/unlink/rename/link/symlink/mknod/chmod/
      * chown/utime ops: all of those are denied by the VFS. */
 };

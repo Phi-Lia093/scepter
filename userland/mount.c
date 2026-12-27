@@ -24,7 +24,7 @@ int main(int argc, char *argv[])
         return 0;
     }
 
-    /* mount [ -t fstype ] DEVICE DIR  or  mount DEVICE DIR */
+    /* mount [ -t fstype ] DEVICE DIR [fstype]  or  mount DEVICE DIR */
     int a = 1;
     const char *fstype = NULL;
     while (a < argc && argv[a][0] == '-') {
@@ -37,17 +37,19 @@ int main(int argc, char *argv[])
         }
     }
     if (argc - a < 2) {
-        fprintf(stderr, "usage: mount [-t TYPE] DEVICE DIR\n");
+        fprintf(stderr, "usage: mount [-t TYPE] DEVICE DIR [TYPE]\n");
         return 1;
     }
+    if (!fstype && argc - a >= 3)
+        fstype = argv[a + 2];
 
-    /* Without -t, guess from the device (devfs -> devfs, else ext2). */
+    /* Without -t, ask the kernel to probe (except for the pseudo devfs). */
     if (!fstype) {
         if (strstr(argv[a], "devfs") || strcmp(argv[a], "/dev") == 0 ||
             strcmp(argv[a], "none") == 0)
             fstype = "devfs";
         else
-            fstype = "ext2";
+            fstype = "auto";
     }
 
     if (mount(argv[a], argv[a + 1], fstype, 0, NULL) < 0) {

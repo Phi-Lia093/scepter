@@ -171,6 +171,23 @@ RAM is summed for sizing and E820-reserved holes inside the managed span are
 marked permanently allocated.  The old CMOS probe is only a fallback for a
 loader that supplies no boot info.
 
+## Storage and filesystems
+
+- IDE/ATA is the default boot and test disk.  The driver uses LBA48 and
+  bus-master DMA with PIO fallback.  AHCI remains in the tree but is not the
+  default disk and is not modified.
+- ATAPI CD-ROMs are exposed as `/dev/cd0` and use bus-master DMA with PIO
+  fallback.  The 3.5" 1.44 MB floppy driver exposes `/dev/fd0` and `/dev/fd1`
+  (drives A/B) and probes media lazily on first access.
+- `fat` supports read/write FAT12/FAT16/FAT32, including 8.3 and VFAT long
+  names, create/write/append/truncate, mkdir/rmdir, unlink and rename.
+  `iso9660` is read-only (basic PVD, no Joliet/Rock Ridge).
+- `mount` without `-t` probes the filesystem type, so
+  `mount /dev/hda1 /mnt` mounts the bootfs volume as `bootvol`.  The mount
+  syscall also accepts an empty or `auto` type.
+- Root discovery, `root=UUID=...`/`root=LABEL=...` probing and the boot volume
+  are described above.
+
 ## Kernel hardening and diagnostics
 
 * `fork()` uses copy-on-write: private pages are shared read-only with

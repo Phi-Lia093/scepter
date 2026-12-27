@@ -204,6 +204,7 @@ static int ide_detect_device(uint16_t base_port, uint16_t ctrl_port,
         atapi->ctrl_port = ctrl_port;
         atapi->drive = drive;
         atapi->channel = channel;
+        atapi->bmide_base = bmide_base;
         ide_fill_atapi_ident(atapi, id);
         return 2;
     }
@@ -362,15 +363,16 @@ static int ide_dma_transfer(ide_disk_t *disk, uint32_t lba, uint8_t count,
  * ATAPI CD-ROM
  * ========================================================================= */
 
-static int ide_atapi_packet(ide_atapi_t *dev, const uint8_t *pkt,
-                            uint8_t *data, uint32_t len)
+/* Select the ATAPI drive, set up the byte-count limit and send the 12-byte
+ * packet.  dma=1 sets the PACKET Features.DMA bit for bus-master transfers. */
+static int ide_atapi_send_packet(ide_atapi_t *dev, const uint8_t *pkt, int dma)
 {
     uint16_t base = dev->base_port;
 
     ide_select_drive(base, dev->ctrl_port, dev->drive);
     if (ide_wait_bsy(base) != 0)
         return -1;
-    outb(base + IDE_REG_FEATURES, 0);
+    outb(base + IDE_REG_FEATURES, dma ? 0x01 : 0x00);
     outb(base + IDE_REG_SECCOUNT, 0);
     outb(base + IDE_REG_LBA_LOW, 0);
     outb(base + IDE_REG_LBA_MID, 0xFF);
@@ -384,8 +386,17 @@ static int ide_atapi_packet(ide_atapi_t *dev, const uint8_t *pkt,
                      ((uint16_t)pkt[i * 2 + 1] << 8);
         outw(base + IDE_REG_DATA, w);
     }
+    return 0;
+}
 
+static int ide_atapi_packet(ide_atapi_t *dev, const uint8_t *pkt,
+                            uint8_t *data, uint32_t len)
+{
+    uint16_t base = dev->base_port;
     uint32_t got = 0;
+
+    if (ide_atapi_send_packet(dev, pkt, 0) != 0)
+        return -1;
     int timeout;
     while (got < len) {
         uint8_t st;
@@ -458,10 +469,93 @@ static int ide_atapi_read_capacity(ide_atapi_t *dev)
     return 0;
 }
 
+static void ide_atapi_read10_pkt(uint8_t *pkt, uint32_t lba, uint32_t count)
+{
+    memset(pkt, 0, 12);
+    pkt[0] = 0x28;              /* READ(10) */
+    pkt[2] = (uint8_t)(lba >> 24);
+    pkt[3] = (uint8_t)(lba >> 16);
+    pkt[4] = (uint8_t)(lba >> 8);
+    pkt[5] = (uint8_t)lba;
+    pkt[7] = (uint8_t)(count >> 8);
+    pkt[8] = (uint8_t)count;
+}
+
+static int ide_atapi_read_pio_chunk(ide_atapi_t *dev, uint32_t lba,
+                                    uint32_t count, void *buffer)
+{
+    uint8_t pkt[12];
+    ide_atapi_read10_pkt(pkt, lba, count);
+    return ide_atapi_packet(dev, pkt, (uint8_t *)buffer, count * 2048u);
+}
+
+static int ide_atapi_read_dma_chunk(ide_atapi_t *dev, uint32_t lba,
+                                    uint32_t count, void *buffer)
+{
+    uint16_t bm = dev->bmide_base;
+    uint16_t base = dev->base_port;
+    uint32_t bytes = count * 2048u;
+    uint8_t pkt[12];
+    uint8_t bst = 0;
+    int timeout;
+
+    if (!bm || !ide_dma_buf || bytes == 0 || bytes > 32768u)
+        return -1;
+
+    ide_prdt.base = VIRT_TO_PHYS((uintptr_t)ide_dma_buf);
+    ide_prdt.count = (uint16_t)bytes;
+    ide_prdt.flags = 0x8000;    /* end of table */
+
+    /* Start the bus-master channel before issuing the ATAPI packet. */
+    outb(bm + 0, 0x00);
+    outb(bm + 2, IDE_BM_STATUS_ERROR | IDE_BM_STATUS_IRQ);
+    outl(bm + 4, VIRT_TO_PHYS((uintptr_t)&ide_prdt));
+    outb(bm + 0, IDE_BM_CMD_START | IDE_BM_CMD_READ);
+
+    ide_atapi_read10_pkt(pkt, lba, count);
+    if (ide_atapi_send_packet(dev, pkt, 1) != 0) {
+        outb(bm + 0, 0x00);
+        outb(bm + 2, IDE_BM_STATUS_ERROR | IDE_BM_STATUS_IRQ);
+        return -1;
+    }
+
+    timeout = 2000000;
+    while (timeout-- > 0) {
+        bst = inb(bm + 2);
+        if (bst & (IDE_BM_STATUS_ERROR | IDE_BM_STATUS_IRQ))
+            break;
+    }
+    if (timeout <= 0) {
+        outb(bm + 0, 0x00);
+        outb(bm + 2, IDE_BM_STATUS_ERROR | IDE_BM_STATUS_IRQ);
+        return -1;
+    }
+    outb(bm + 2, IDE_BM_STATUS_ERROR | IDE_BM_STATUS_IRQ);
+    outb(bm + 0, 0x00);
+    if (bst & IDE_BM_STATUS_ERROR)
+        return -1;
+    if (ide_wait_bsy(base) != 0)
+        return -1;
+    {
+        uint8_t st = inb(base + IDE_REG_STATUS);
+        if (st & (IDE_STATUS_ERR | IDE_STATUS_DF))
+            return -1;
+    }
+    memcpy(buffer, ide_dma_buf, bytes);
+
+    static int reported;
+    if (!reported) {
+        printk("[IDE] cd0: ATAPI DMA read active (%u bytes)\n", bytes);
+        reported = 1;
+    }
+    return 0;
+}
+
 int ide_atapi_read(int atapi_id, uint32_t lba, uint32_t count, void *buffer)
 {
     ide_atapi_t *dev;
-    uint8_t pkt[12] = { 0 };
+    uint8_t *out = (uint8_t *)buffer;
+    uint32_t done = 0;
 
     if (atapi_id < 0 || atapi_id >= IDE_MAX_DISKS)
         return -1;
@@ -470,15 +564,25 @@ int ide_atapi_read(int atapi_id, uint32_t lba, uint32_t count, void *buffer)
         count > dev->sectors - lba)
         return -1;
 
-    pkt[0] = 0x28;              /* READ(10) */
-    pkt[2] = (uint8_t)(lba >> 24);
-    pkt[3] = (uint8_t)(lba >> 16);
-    pkt[4] = (uint8_t)(lba >> 8);
-    pkt[5] = (uint8_t)lba;
-    pkt[7] = (uint8_t)(count >> 8);
-    pkt[8] = (uint8_t)count;
+    while (done < count) {
+        uint32_t chunk = count - done;
+        if (chunk > 16)
+            chunk = 16;         /* 16 * 2048 = 32 KiB DMA staging limit */
+        uint8_t *dst = out + done * 2048u;
+        int rc = -1;
 
-    return ide_atapi_packet(dev, pkt, (uint8_t *)buffer, count * 2048u);
+        if (dev->bmide_base && ide_dma_buf) {
+            rc = ide_atapi_read_dma_chunk(dev, lba + done, chunk, dst);
+            if (rc != 0)
+                printk("[IDE] ATAPI DMA read failed; falling back to PIO\n");
+        }
+        if (rc != 0)
+            rc = ide_atapi_read_pio_chunk(dev, lba + done, chunk, dst);
+        if (rc != 0)
+            return -1;
+        done += chunk;
+    }
+    return 0;
 }
 
 static uint8_t cd_cache[2048];

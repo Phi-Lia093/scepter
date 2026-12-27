@@ -111,6 +111,8 @@
 #define SYS_MUNMAP   91
 #define SYS_TRUNCATE 92     /* Truncate a file by path */
 #define SYS_FTRUNCATE 93    /* Truncate an open file */
+#define SYS_TRUNCATE64 193  /* Truncate a file by path (64-bit length) */
+#define SYS_FTRUNCATE64 194 /* Truncate an open file (64-bit length) */
 #define SYS_FCHMOD   94     /* Change permissions of an open fd */
 #define SYS_GETPRIORITY 96  /* Get scheduling priority (nice) */
 #define SYS_SETPRIORITY 97  /* Set scheduling priority (nice) */

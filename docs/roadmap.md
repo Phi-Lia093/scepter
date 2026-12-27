@@ -53,17 +53,18 @@ IRQ/DMA ownership exist; and kernel write-to-user faults break COW and fault
 in missing pages.  The legacy 16-bit uid/gid syscalls are removed.
 
 **Storage/filesystems (5.2) implemented:** IDE/ATA is the default disk with
-LBA48 and bus-master DMA (PIO fallback), ATAPI CD-ROM (`/dev/cd0`), and a
-1.44 MB floppy driver (`/dev/fd0`); read-only FAT12/FAT16/FAT32 and basic
-ISO9660 drivers; root discovery by UUID/label (ext2/FAT/ISO) and `/dev/...`;
-the two-file `bootfs`/`bootvol` boot volume and single-kernel boot sequence.
-FAT write, USB/El Torito/installer/rescue media and floppy/CD boot remain
-deferred.
+LBA48 and bus-master DMA (PIO fallback), ATAPI CD-ROM over DMA (`/dev/cd0`),
+and a 1.44 MB floppy driver for drives A/B (`/dev/fd0`, `/dev/fd1`);
+read/write FAT12/FAT16/FAT32 and basic read-only ISO9660 drivers; root
+discovery by UUID/label (ext2/FAT/ISO) and `/dev/...`; userland mount
+auto-probing (including `/dev/hda1` as `bootvol`); the two-file
+`bootfs`/`bootvol` boot volume and single-kernel boot sequence.  USB/El
+Torito/installer/rescue media and floppy/CD boot remain deferred.
 
 ## Next actions
 
-1. Start phase 5.3 (POSIX sockets and networking); remaining 5.2 boot-media,
-   installer and FAT-write work stays deferred unless prioritized.
+1. Start phase 5.3 (POSIX sockets and networking); remaining 5.2 boot-media
+   and installer work stays deferred unless prioritized.
 2. Triage the libc-test math failures (x87 excess precision in the test
    vendor build) and the `strptime` musl 1.2.6/test-suite version mismatch.
 3. Add the Open POSIX Test Suite and LTP subsets to the test matrix.

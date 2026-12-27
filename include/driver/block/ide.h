@@ -86,6 +86,7 @@ typedef struct {
     uint16_t ctrl_port;
     uint8_t  drive;
     uint8_t  channel;
+    uint16_t bmide_base;            /* bus-master IDE registers (0 = PIO) */
     uint32_t sectors;               /* 2048-byte sectors */
     char     model[41];
 } ide_atapi_t;
