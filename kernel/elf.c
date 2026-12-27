@@ -89,6 +89,9 @@ static int load_flat(struct task_struct *task, int fd, uint32_t file_size,
     }
 
     img->entry      = USER_TEXT_START;
+    img->main_entry = USER_TEXT_START;
+    img->interp_base = 0;
+    img->load_base  = 0;
     img->code_start = USER_TEXT_START;
     img->code_end   = USER_TEXT_START + file_size;
     img->brk_start  = PAGE_ALIGN_UP(img->code_end);
@@ -299,14 +302,20 @@ static int elf_load_common(struct task_struct *task, int fd,
     return 0;
 }
 
-static int elf32_load(struct task_struct *task, int fd, uint32_t file_size,
-                      exec_image_t *img)
+/* Load one ELF image.  For ET_DYN, dyn_base is the chosen load bias.  When
+ * interp_path is non-NULL, a PT_INTERP path is copied out for the caller. */
+static int elf32_load_at(struct task_struct *task, int fd, uint32_t file_size,
+                         exec_image_t *img, uintptr_t dyn_base,
+                         char *interp_path, size_t interp_path_size)
 {
     Elf32_Ehdr ehdr;
 
+    if (interp_path && interp_path_size)
+        interp_path[0] = '\0';
+
     if (fs_pread(fd, &ehdr, sizeof(ehdr), 0) != (int)sizeof(ehdr))
         return -ENOEXEC;
-    if (ehdr.e_type != ET_EXEC)
+    if (ehdr.e_type != ET_EXEC && ehdr.e_type != ET_DYN)
         return -ENOEXEC;
     if (ehdr.e_ehsize < sizeof(ehdr))
         return -ENOEXEC;
@@ -317,6 +326,13 @@ static int elf32_load(struct task_struct *task, int fd, uint32_t file_size,
     if ((uint64_t)ehdr.e_phoff + (uint64_t)ehdr.e_phnum * ehdr.e_phentsize >
         file_size)
         return -ENOEXEC;
+
+    uintptr_t load_bias = 0;
+    if (ehdr.e_type == ET_DYN) {
+        if (dyn_base & (PAGE_SIZE - 1))
+            return -EINVAL;
+        load_bias = dyn_base;
+    }
 
     elf_seg_t *segs = (elf_seg_t *)kalloc(ehdr.e_phnum * sizeof(elf_seg_t));
     if (!segs)
@@ -332,21 +348,42 @@ static int elf32_load(struct task_struct *task, int fd, uint32_t file_size,
             return -ENOEXEC;
         }
 
+        if (ph.p_type == PT_INTERP && interp_path &&
+            interp_path_size > 0) {
+            if (ph.p_filesz == 0 || ph.p_filesz >= interp_path_size ||
+                (uint64_t)ph.p_offset + ph.p_filesz > file_size) {
+                kfree(segs);
+                return -ENOEXEC;
+            }
+            if (fs_pread(fd, interp_path, ph.p_filesz, ph.p_offset) !=
+                (int)ph.p_filesz) {
+                kfree(segs);
+                return -ENOEXEC;
+            }
+            interp_path[ph.p_filesz] = '\0';
+            continue;
+        }
+
         if (ph.p_type != PT_LOAD || ph.p_memsz == 0)
             continue;
 
-        /* Range sanity: the segment must fit in user space (clear of the
-         * kernel half and the reserved user-stack region) and its file
-         * image must lie inside the executable. */
+        uintptr_t vaddr = load_bias + (uintptr_t)ph.p_vaddr;
+        if (vaddr < load_bias) {
+            kfree(segs);
+            return -ENOEXEC;
+        }
+
+        /* Range sanity: the biased segment must fit in user space and its
+         * file image must lie inside the executable. */
         if (ph.p_filesz > ph.p_memsz ||
-            (uint64_t)ph.p_vaddr + ph.p_memsz >
+            (uint64_t)vaddr + ph.p_memsz >
                 (uint64_t)(USER_STACK_TOP - USER_STACK_SIZE) ||
             (uint64_t)ph.p_offset + ph.p_filesz > file_size) {
             kfree(segs);
             return -ENOEXEC;
         }
 
-        segs[nsegs].vaddr  = ph.p_vaddr;
+        segs[nsegs].vaddr  = vaddr;
         segs[nsegs].filesz = ph.p_filesz;
         segs[nsegs].memsz  = ph.p_memsz;
         segs[nsegs].offset = ph.p_offset;
@@ -360,7 +397,10 @@ static int elf32_load(struct task_struct *task, int fd, uint32_t file_size,
         uint32_t ph_end = ehdr.e_phoff +
                           (uint32_t)ehdr.e_phnum * ehdr.e_phentsize;
 
-        img->entry = ehdr.e_entry;
+        img->entry = ehdr.e_entry + load_bias;
+        img->main_entry = img->entry;
+        img->interp_base = 0;
+        img->load_base = (ehdr.e_type == ET_DYN) ? load_bias : 0;
         img->phent = ehdr.e_phentsize;
         img->phnum = ehdr.e_phnum;
         img->phdr  = 0;
@@ -409,7 +449,7 @@ static int elf_check_header(int fd, uint32_t file_size)
     Elf32_Ehdr ehdr;
     if (fs_pread(fd, &ehdr, sizeof(ehdr), 0) != (int)sizeof(ehdr))
         return -ENOEXEC;
-    if (ehdr.e_type != ET_EXEC)
+    if (ehdr.e_type != ET_EXEC && ehdr.e_type != ET_DYN)
         return -ENOEXEC;
     if (ehdr.e_ehsize < sizeof(ehdr))
         return -ENOEXEC;
@@ -429,7 +469,43 @@ static int load_elf(struct task_struct *task, int fd, uint32_t file_size,
     if (ret < 0)
         return ret;
 
-    return elf32_load(task, fd, file_size, img);
+    char interp[MAX_PATH_LEN];
+    exec_image_t main_img;
+    ret = elf32_load_at(task, fd, file_size, &main_img, USER_TEXT_START,
+                        interp, sizeof(interp));
+    if (ret < 0)
+        return ret;
+
+    if (interp[0]) {
+        if (interp[0] != '/')
+            return -ENOEXEC;
+
+        int ifd = fs_open(interp, O_RDONLY, 0);
+        if (ifd < 0)
+            return -ENOENT;
+
+        int isize = fs_seek(ifd, 0, SEEK_END);
+        if (isize <= 0) {
+            fs_close(ifd);
+            return -ENOEXEC;
+        }
+        fs_seek(ifd, 0, SEEK_SET);
+
+        exec_image_t interp_img;
+        ret = elf32_load_at(task, ifd, (uint32_t)isize, &interp_img,
+                            USER_INTERP_START, NULL, 0);
+        fs_close(ifd);
+        if (ret < 0)
+            return ret;
+
+        main_img.entry = interp_img.entry;
+        main_img.interp_base = interp_img.load_base;
+        printk("[EXEC] interpreter %s base=0x%08x entry=0x%08x\n",
+               interp, main_img.interp_base, main_img.entry);
+    }
+
+    *img = main_img;
+    return 0;
 }
 
 /* ============================================================================

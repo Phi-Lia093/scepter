@@ -67,7 +67,8 @@ typedef struct mmu_state {
  * User Space Memory Layout
  * ========================================================================= */
 
-#define USER_TEXT_START  0x08000000U  /* User code starts at 128MB */
+#define USER_TEXT_START  0x08000000U  /* Default ET_DYN/static user text base */
+#define USER_INTERP_START 0xB0000000U /* ELF interpreter (ET_DYN) load base */
 #define USER_HEAP_START  0x08100000U  /* Heap starts 1MB after code */
 #define USER_STACK_TOP   0xC0000000U  /* Stack grows down from kernel base */
 #define USER_STACK_SIZE  0x00100000U  /* 1MB stack */

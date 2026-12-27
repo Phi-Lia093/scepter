@@ -36,9 +36,11 @@
 
 /* e_type */
 #define ET_EXEC        2
+#define ET_DYN         3
 
 /* p_type */
 #define PT_LOAD        1
+#define PT_INTERP      3
 
 /* p_flags */
 #define PF_X           1

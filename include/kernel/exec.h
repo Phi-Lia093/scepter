@@ -11,13 +11,16 @@ struct task_struct;
  * ============================================================================ */
 
 typedef struct {
-    uintptr_t entry;        /* user-space entry point (EIP/RIP)      */
-    uintptr_t code_start;   /* lowest loaded address                 */
-    uintptr_t code_end;     /* highest loaded address (page-aligned) */
-    uintptr_t brk_start;    /* heap start (>= code_end)              */
-    uintptr_t phdr;         /* in-memory program-header table, or 0  */
-    uint32_t  phent;        /* program-header entry size             */
-    uint32_t  phnum;        /* program-header count                  */
+    uintptr_t entry;        /* final user entry point (interp or main) */
+    uintptr_t main_entry;   /* main executable entry for AT_ENTRY      */
+    uintptr_t interp_base;  /* interpreter load base for AT_BASE       */
+    uintptr_t load_base;    /* load bias used for this image           */
+    uintptr_t code_start;   /* lowest loaded address                   */
+    uintptr_t code_end;     /* highest loaded address (page-aligned)   */
+    uintptr_t brk_start;    /* heap start (>= code_end)                */
+    uintptr_t phdr;         /* main program-header table, or 0         */
+    uint32_t  phent;        /* main program-header entry size          */
+    uint32_t  phnum;        /* main program-header count               */
 } exec_image_t;
 
 /* ============================================================================

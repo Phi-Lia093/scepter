@@ -630,9 +630,9 @@ int setup_initial_stack(void *stack_pages, uintptr_t stack_vaddr,
     AUX_PUT(AT_PHENT,  img ? img->phent : 0);
     AUX_PUT(AT_PHNUM,  img ? img->phnum : 0);
     AUX_PUT(AT_PAGESZ, 4096);
-    AUX_PUT(AT_BASE,   0);
+    AUX_PUT(AT_BASE,   img ? img->interp_base : 0);
     AUX_PUT(AT_FLAGS,  0);
-    AUX_PUT(AT_ENTRY,  img ? img->entry : 0);
+    AUX_PUT(AT_ENTRY,  img ? img->main_entry : 0);
     AUX_PUT(AT_UID,    task ? task->uid : 0);
     AUX_PUT(AT_EUID,   task ? task->euid : 0);
     AUX_PUT(AT_GID,    task ? task->gid : 0);
