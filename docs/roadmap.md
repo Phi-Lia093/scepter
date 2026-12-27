@@ -193,6 +193,11 @@ win.
   old mapping; the page still came from the original file. fd allocation also
   now chooses the lowest free descriptor, matching Linux and exercising the
   reuse case.
+- A real additional musl shared library (`libfoo.so`) loaded through
+  `dlopen("/lib/libfoo.so", RTLD_NOW)`, resolved `dlsym(handle, "foo")` and
+  returned 42 for `foo(21)` on QEMU 486. This exercises file-backed mmap
+  lifetime, the interpreter's loader, `MAP_FIXED`/`mprotect` and `dlclose`
+  beyond the interpreter/libc itself.
 
 ### 2.2 Not done yet
 
@@ -213,8 +218,8 @@ win.
   per-process controlling terminal, `TIOCSCTTY`, `SIGTTIN`/`SIGTTOU` or
   background-read/write enforcement. Foreground group signaling and basic
   shell job-group setup work.
-- Dynamic loading has only been exercised with the interpreter/libc itself;
-  loading additional file-backed shared libraries is not yet tested.
+- Additional shared-library coverage is still narrow: one `dlopen`/`dlsym`
+  test has been run; broader library and dlclose/reload coverage remains.
 - The boot loader still uses FAT16 and stage 2 still reads a file.
 - x87 use on a no-FPU machine faults, but user `#NM`/`#UD` exceptions are still
   routed through the kernel panic path rather than delivered as signals. Full
@@ -551,8 +556,8 @@ current `init`/coreutils.
 1. Finish the remaining Linux ABI: `rt_sigtimedwait`, relative `*at` through a
    directory fd, and controlling-terminal/session semantics
    (`TIOCSCTTY`/`SIGTTIN`/`SIGTTOU`).
-2. Test additional shared libraries beyond the interpreter/libc. Verify
-   `MAP_FIXED` and partial `munmap` under that use.
+2. Expand shared-library coverage beyond the single `dlopen`/`dlsym` test,
+   including partial `munmap` and `MAP_FIXED` interactions.
 3. Remove the legacy private syscall numbers from the kernel dispatcher now
    that the default userland uses only the Linux i386 ABI.
 4. Start the raw boot redesign in parallel: control-block format, image-builder
