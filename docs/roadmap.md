@@ -209,6 +209,14 @@ win.
   fallback and active-slot-to-B fallback were tested on QEMU 486; the
   temporary FAT16 fallback was tested before removal and is no longer in the
   image or stage 2.
+- User-mode CPU exceptions are converted to Linux signals instead of killing
+  the kernel. `#UD` maps to `SIGILL`, `#DE`/`#NM`/`#MF`/`#XF` to `SIGFPE`,
+  `#DB`/`#BP` to `SIGTRAP`, `#AC` to `SIGBUS`, and `#GP`/`#SS`/`#NP`/`#TS` and
+  related faults to `SIGSEGV`. The exception frame is translated to the
+  syscall/IRQ frame shape for `do_signal`, then the rewritten user context is
+  copied back before `iret`. A dynamic musl test confirmed `ud2` delivers
+  `SIGILL`, division by zero delivers `SIGFPE`, and an x87 instruction on
+  QEMU `486,-fpu` delivers `SIGFPE` instead of panicking the kernel.
 
 ### 2.2 Not done yet
 
@@ -234,9 +242,6 @@ win.
 - The raw boot path works, but CHS disk fallback, E820/E801 memory fallback,
   real VBE mode setting, boot-info protocol v2, initramfs loading and
   boot-result/attempt-counter bookkeeping are still missing.
-- x87 use on a no-FPU machine faults, but user `#NM`/`#UD` exceptions are still
-  routed through the kernel panic path rather than delivered as signals. Full
-  user exception delivery is part of the remaining signal work.
 - The buddy allocator manages at most `min(RAM/4, 896 MiB)`.
 - There are no Linux sockets, no threads/futex and no SMP; advanced
   controlling-terminal/session checking is also still missing.
@@ -576,8 +581,6 @@ current `init`/coreutils.
    that the default userland uses only the Linux i386 ABI.
 4. Finish the boot redesign: CHS/E820 fallbacks, real VBE mode setup,
    boot-info v2, initramfs and boot-result/attempt bookkeeping.
-5. Turn user x87/SSE exceptions (`#NM`, `#UD`, `#FPE`) into signals instead
-   of the current kernel panic path.
-6. Keep the 386 rejection guard and CPU detection; test only the 486-and-later
+5. Keep the 386 rejection guard and CPU detection; test only the 486-and-later
    QEMU matrix.
-7. After Milestone 1, begin the correctness foundation in section 5.1.
+6. After Milestone 1, begin the correctness foundation in section 5.1.

@@ -111,8 +111,90 @@ static inline uint32_t read_cr4(void)
  * panic_isr – called from isr.s with the saved register frame
  * ========================================================================= */
 
+static int exception_to_signal(int int_no)
+{
+    switch (int_no) {
+        case 0:   /* #DE */
+        case 7:   /* #NM: no-FPU / device not available */
+        case 16:  /* #MF x87 */
+        case 19:  /* #XF SIMD FP */
+            return SIGFPE;
+        case 1:   /* #DB */
+        case 3:   /* #BP */
+            return SIGTRAP;
+        case 6:   /* #UD */
+            return SIGILL;
+        case 4:   /* #OF */
+        case 5:   /* #BR */
+        case 10:  /* #TS */
+        case 11:  /* #NP */
+        case 12:  /* #SS */
+        case 13:  /* #GP */
+        case 20:  /* #VE */
+        case 21:  /* #CP */
+        case 29:  /* #VC */
+        case 30:  /* #SX */
+            return SIGSEGV;
+        case 17:  /* #AC */
+            return SIGBUS;
+        default:
+            return 0;
+    }
+}
+
+/* Translate the exception frame into the syscall/IRQ registers_t shape,
+ * invoke do_signal(), then copy the (possibly rewritten) user context back.
+ * The exception frame has int_no/err_code between the GPRs and the IRET
+ * frame, so it cannot be passed to do_signal() directly. */
+static void deliver_user_exception(regs_t *r, int sig)
+{
+    registers_t f;
+
+    f.edi = r->edi;
+    f.esi = r->esi;
+    f.ebp = r->ebp;
+    f.esp_dummy = r->esp_dummy;
+    f.ebx = r->ebx;
+    f.edx = r->edx;
+    f.ecx = r->ecx;
+    f.eax = r->eax;
+    f.gs = r->gs;
+    f.fs = r->fs;
+    f.es = r->es;
+    f.ds = r->ds;
+    f.cr3 = r->cr3_saved;
+    f.eip = r->eip;
+    f.cs = r->cs;
+    f.eflags = r->eflags;
+    f.user_esp = r->useresp;
+    f.ss = r->ss;
+
+    current->pending |= (1u << sig);
+    do_signal(&f);
+
+    r->edi = f.edi;
+    r->esi = f.esi;
+    r->ebp = f.ebp;
+    r->esp_dummy = f.esp_dummy;
+    r->ebx = f.ebx;
+    r->edx = f.edx;
+    r->ecx = f.ecx;
+    r->eax = f.eax;
+    r->gs = f.gs;
+    r->fs = f.fs;
+    r->es = f.es;
+    r->ds = f.ds;
+    r->eip = f.eip;
+    r->cs = f.cs;
+    r->eflags = f.eflags;
+    r->useresp = f.user_esp;
+    r->ss = f.ss;
+}
+
 void panic_isr(regs_t *r)
 {
+    int from_userspace = (r->cs & 0x3) == 3;
+
     /* Special handling for page faults (exception 14) */
     if (r->int_no == 14) {
         uint32_t fault_addr = read_cr2();
@@ -142,6 +224,17 @@ void panic_isr(regs_t *r)
         return;
     }
 
+    /* User-mode hardware exceptions become signals.  The default action
+     * (for #UD/#FPE/#GP/...) terminates the task; an installed handler runs
+     * and the saved faulting context is restored on return. */
+    if (from_userspace) {
+        int sig = exception_to_signal((int)r->int_no);
+        if (sig != 0) {
+            deliver_user_exception(r, sig);
+            return;
+        }
+    }
+
     const char *name = (r->int_no < 32)
                        ? exception_names[r->int_no]
                        : "Unknown Exception";
@@ -162,7 +255,6 @@ void panic_isr(regs_t *r)
     /* Segment registers
      * SS and user ESP are only pushed by the CPU on a ring-3 -> ring-0 transition.
      * If CS DPL == 0 (kernel exception), those stack slots don't exist. */
-    int from_userspace = (r->cs & 0x3) == 3;
     if (from_userspace) {
         printk("CS=%04x  DS=%04x  ES=%04x  FS=%04x  GS=%04x  SS=%04x\n",
                r->cs, r->ds, r->es, r->fs, r->gs, r->ss);
