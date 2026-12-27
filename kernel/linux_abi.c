@@ -8,7 +8,9 @@
 
 #include "kernel/linux_abi.h"
 #include "linux/fcntl.h"
+#include "linux/dirent.h"
 #include "fs/fs.h"
+#include "lib/string.h"
 #include "errno.h"
 
 int linux_open_flags_to_kernel(int flags)
@@ -43,15 +45,64 @@ int linux_open_flags_to_kernel(int flags)
         kflags |= O_CLOEXEC;
 
     /* Flag semantics that the VFS cannot currently provide.  Reject rather
-     * than silently changing the program's requested behavior. */
-    if (flags & (LINUX_O_PATH | LINUX_O_TMPFILE | LINUX_O_DIRECT |
-                 LINUX_O_NOFOLLOW))
+     * than silently changing the program's requested behavior.  O_TMPFILE
+     * contains the O_DIRECTORY bit, so test the complete TMPFILE value. */
+    if (flags & (LINUX_O_PATH | LINUX_O_DIRECT | LINUX_O_NOFOLLOW) ||
+        (flags & LINUX_O_TMPFILE) == LINUX_O_TMPFILE)
         return -EINVAL;
 
     /* O_LARGEFILE, O_NOCTTY, O_NOATIME, O_SYNC and O_DSYNC are accepted as
      * hints; the current 32-bit VFS has no separate behavior for them. */
 
     return kflags;
+}
+
+void linux_stat64_from_stat(struct linux_stat64 *dst, const stat_t *src)
+{
+    if (!dst || !src)
+        return;
+
+    memset(dst, 0, sizeof(*dst));
+
+    dst->st_dev = 0;
+    dst->st_ino = src->inode;
+    dst->st_nlink = (src->type == DT_DIR) ? 2 : 1;
+    dst->st_uid = src->uid;
+    dst->st_gid = src->gid;
+    dst->st_rdev = 0;
+    dst->st_size = (int64_t)src->size;
+    dst->st_blksize = 4096;
+    dst->st_blocks = ((uint64_t)src->size + 511u) / 512u;
+
+    switch (src->type) {
+        case DT_REG:    dst->st_mode = LINUX_S_IFREG; break;
+        case DT_DIR:    dst->st_mode = LINUX_S_IFDIR; break;
+        case DT_CHRDEV: dst->st_mode = LINUX_S_IFCHR; break;
+        case DT_BLKDEV: dst->st_mode = LINUX_S_IFBLK; break;
+        case DT_SYMLINK:dst->st_mode = LINUX_S_IFLNK; break;
+        case DT_FIFO:   dst->st_mode = LINUX_S_IFIFO; break;
+        default:        dst->st_mode = 0; break;
+    }
+    dst->st_mode |= (src->mode & 07777u);
+
+    /* The VFS currently exposes mtime/ctime only; use mtime as the atime
+     * placeholder until per-file access times are tracked. */
+    dst->st_atime_sec = src->mtime;
+    dst->st_mtime_sec = src->mtime;
+    dst->st_ctime_sec = src->ctime;
+}
+
+int linux_dtype_from_vfs(int vfs_type)
+{
+    switch (vfs_type) {
+        case DT_REG:     return LINUX_DT_REG;
+        case DT_DIR:     return LINUX_DT_DIR;
+        case DT_CHRDEV:  return LINUX_DT_CHR;
+        case DT_BLKDEV:  return LINUX_DT_BLK;
+        case DT_SYMLINK: return LINUX_DT_LNK;
+        case DT_FIFO:    return LINUX_DT_FIFO;
+        default:         return LINUX_DT_UNKNOWN;
+    }
 }
 
 int kernel_open_flags_to_linux(int flags)

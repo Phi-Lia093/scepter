@@ -19,6 +19,8 @@
 #include "errno.h"
 #include "lib/string.h"
 #include "linux/auxvec.h"
+#include "linux/dirent.h"
+#include "kernel/linux_abi.h"
 #include "driver/char/random.h"
 
 /* ============================================================================
@@ -927,6 +929,55 @@ int sys_getdents(int fd, dirent_t *user_buf, unsigned int count)
         n++;
     }
     return (int)n;
+}
+
+/* Linux getdents64(2): packed records, byte-counted buffer. */
+int sys_getdents64(int fd, void *user_buf, unsigned int count)
+{
+    if (!user_buf || count == 0)
+        return -EINVAL;
+    if (!valid_user_pointer(user_buf, count))
+        return -EFAULT;
+
+    unsigned int total = 0;
+
+    while (total < count) {
+        dirent_t de;
+        int r = fs_readdir(fd, &de);
+        if (r == 0)
+            break;
+        if (r < 0)
+            return (total > 0) ? (int)total : -EBADF;
+
+        size_t namelen = strlen(de.name);
+        if (namelen > 255)
+            namelen = 255;
+
+        size_t reclen = sizeof(struct linux_dirent64) + namelen + 1;
+        reclen = (reclen + 3) & ~(size_t)3;
+        if (reclen > (size_t)(count - total)) {
+            if (total == 0)
+                return -EINVAL;
+            break;
+        }
+
+        uint8_t record[sizeof(struct linux_dirent64) + 256 + 4];
+        memset(record, 0, sizeof(record));
+
+        struct linux_dirent64 *ld = (struct linux_dirent64 *)record;
+        ld->d_ino = de.inode;
+        ld->d_off = 0;
+        ld->d_reclen = (uint16_t)reclen;
+        ld->d_type = (uint8_t)linux_dtype_from_vfs(de.type);
+        memcpy(ld->d_name, de.name, namelen);
+        ld->d_name[namelen] = '\0';
+
+        if (copy_to_user((char *)user_buf + total, record, reclen) < 0)
+            return -EFAULT;
+        total += (unsigned int)reclen;
+    }
+
+    return (int)total;
 }
 
 /* ============================================================================

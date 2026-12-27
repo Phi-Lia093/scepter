@@ -113,9 +113,9 @@
 /* ---- Timers / stat (104..108) ---- */
 #define SYS_SETITIMER 104   /* Set an interval timer */
 #define SYS_GETITIMER 105   /* Get an interval timer */
-#define SYS_STAT     106    /* Get file status by path */
+#define SYS_STAT     106    /* Get file status by path (private legacy) */
 #define SYS_LSTAT    107    /* Stat without following symlinks */
-#define SYS_FSTAT    108    /* Get file status by fd */
+#define SYS_FSTAT    108    /* Get file status by fd (private legacy) */
 
 /* ---- wait4 / sync (114..126) ---- */
 #define SYS_WAIT4    114    /* Wait with rusage (4 args) */
@@ -142,7 +142,7 @@
 #define SYS_SETFSGID 139    /* Set filesystem group id */
 
 /* ---- getdents / readv (141..148) ---- */
-#define SYS_GETDENTS 141    /* Read directory entries */
+#define SYS_GETDENTS 141    /* Read directory entries (private legacy) */
 #define SYS_READV    145    /* Vector read */
 #define SYS_WRITEV   146    /* Vector write */
 #define SYS_GETSID   147    /* Get session id */
@@ -174,6 +174,19 @@
 
 /* ---- mmap2 (192): mmap with page-granular offset (Linux i386 ABI) ---- */
 #define SYS_MMAP2    192
+
+/* ---- Linux i386 stat64 / getdents64 (Linux i386 ABI 195..220) ---- */
+#define SYS_STAT64    195
+#define SYS_LSTAT64   196
+#define SYS_FSTAT64   197
+#define SYS_GETDENTS64 220
+
+/* ---- Linux i386 *at family ---- */
+#define SYS_OPENAT    295
+#define SYS_FSTATAT64 300
+
+/* ---- statx (Linux i386 ABI 383); currently falls back to stat64 ---- */
+#define SYS_STATX     383
 
 /* ---- sendfile (187) ---- */
 #define SYS_SENDFILE 187    /* Copy data between file descriptors */

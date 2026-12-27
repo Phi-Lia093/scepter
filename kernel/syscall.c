@@ -10,6 +10,7 @@
 #include "kernel/tls.h"
 #include "kernel/linux_abi.h"
 #include "linux/fcntl.h"
+#include "linux/stat.h"
 #include "mm/vma.h"
 #include "paging.h"
 #include "mm/slab.h"
@@ -377,6 +378,91 @@ static int sys_fstat(int fd, stat_t *user_stat)
     if (copy_to_user(user_stat, &st, sizeof(st)) < 0)
         return -EFAULT;
     return 0;
+}
+
+/* Copy a NUL-terminated path from userspace into a kernel buffer, returning
+ * an errno rather than the legacy helper's -1. */
+static int copy_path_from_user_errno(const char *user_path, char *out,
+                                     size_t outsz)
+{
+    if (!user_path || !valid_user_pointer(user_path, 1) || outsz == 0)
+        return -EFAULT;
+
+    for (size_t len = 0; len < outsz - 1; len++) {
+        if (copy_from_user(&out[len], &user_path[len], 1) < 0)
+            return -EFAULT;
+        if (out[len] == '\0')
+            return 0;
+    }
+    out[outsz - 1] = '\0';
+    return -ENAMETOOLONG;
+}
+
+/* Linux i386 stat64(2)/lstat64(2).  The VFS currently has no symlink-follow
+ * distinction for these paths, so both use the same lookup. */
+static int sys_stat64(const char *user_path, struct linux_stat64 *user_stat)
+{
+    char kernel_path[256];
+    stat_t st;
+    struct linux_stat64 lst;
+
+    if (!user_stat || !valid_user_pointer(user_stat, sizeof(*user_stat)))
+        return -EFAULT;
+
+    int r = copy_path_from_user_errno(user_path, kernel_path,
+                                      sizeof(kernel_path));
+    if (r < 0)
+        return r;
+
+    if (fs_stat(kernel_path, &st) < 0)
+        return -ENOENT;
+
+    linux_stat64_from_stat(&lst, &st);
+    if (copy_to_user(user_stat, &lst, sizeof(lst)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+static int sys_fstat64(int fd, struct linux_stat64 *user_stat)
+{
+    stat_t st;
+    struct linux_stat64 lst;
+
+    if (!user_stat || !valid_user_pointer(user_stat, sizeof(*user_stat)))
+        return -EFAULT;
+    if (fs_fstat(fd, &st) < 0)
+        return -EBADF;
+
+    linux_stat64_from_stat(&lst, &st);
+    if (copy_to_user(user_stat, &lst, sizeof(lst)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+static int sys_fstatat64(int dirfd, const char *user_path,
+                         struct linux_stat64 *user_stat, int flags)
+{
+    char kernel_path[256];
+
+    if (!user_stat || !valid_user_pointer(user_stat, sizeof(*user_stat)))
+        return -EFAULT;
+
+    int r = copy_path_from_user_errno(user_path, kernel_path,
+                                      sizeof(kernel_path));
+    if (r < 0)
+        return r;
+
+    if (kernel_path[0] == '\0') {
+        if (flags & LINUX_AT_EMPTY_PATH)
+            return sys_fstat64(dirfd, user_stat);
+        return -ENOENT;
+    }
+
+    /* Relative paths through an fd are not wired into the current VFS yet. */
+    if (kernel_path[0] != '/' && dirfd != LINUX_AT_FDCWD)
+        return -ENOSYS;
+
+    return sys_stat64(user_path, user_stat);
 }
 
 /**
@@ -1871,6 +1957,25 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_FSTAT:
             return sys_fstat((int)arg1, (stat_t *)arg2);
 
+        case SYS_STAT64:
+            return sys_stat64((const char *)arg1,
+                              (struct linux_stat64 *)arg2);
+
+        case SYS_LSTAT64:
+            return sys_stat64((const char *)arg1,
+                              (struct linux_stat64 *)arg2);
+
+        case SYS_FSTAT64:
+            return sys_fstat64((int)arg1, (struct linux_stat64 *)arg2);
+
+        case SYS_FSTATAT64:
+            return sys_fstatat64((int)arg1, (const char *)arg2,
+                                 (struct linux_stat64 *)arg3, (int)arg4);
+
+        /* musl uses statx first and falls back to the stat64 calls above. */
+        case SYS_STATX:
+            return -ENOSYS;
+
         case SYS_WAIT4:
             return sys_wait4((int)arg1, (int *)arg2, (int)arg3, (void *)arg4);
 
@@ -1917,6 +2022,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_GETDENTS:
             return sys_getdents((int)arg1, (dirent_t *)arg2, (unsigned int)arg3);
+
+        case SYS_GETDENTS64:
+            return sys_getdents64((int)arg1, (void *)arg2, (unsigned int)arg3);
 
         case SYS_READV:
             return sys_readv((int)arg1, (struct iovec_k *)arg2, (int)arg3);

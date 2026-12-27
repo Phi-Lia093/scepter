@@ -138,6 +138,15 @@ int sys_chdir(const char *path);
 int sys_getdents(int fd, dirent_t *buf, unsigned int count);
 
 /**
+ * sys_getdents64 - Read directory entries in Linux getdents64(2) format.
+ * @param fd     Directory file descriptor
+ * @param buf    User destination buffer
+ * @param count  Buffer size in bytes
+ * @return Bytes written, 0 at end of directory, or -errno
+ */
+int sys_getdents64(int fd, void *buf, unsigned int count);
+
+/**
  * sys_nanosleep - Sleep for a specified duration
  * @param req User pointer to timespec (seconds + nanoseconds)
  * @param rem User pointer to store remaining time (can be NULL)
