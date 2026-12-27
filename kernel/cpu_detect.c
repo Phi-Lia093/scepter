@@ -127,7 +127,11 @@ bool cpu_detect(void)
         g_cpu_info.has_cpuid = false;
     }
 
-    g_cpu_info.features |= CPU_FEAT_CR4 | CPU_FEAT_INVLPG;
+    /* INVLPG is a 486 feature.  CR4 was introduced with the Pentium, so a
+     * real 486 must never have code attempt to access it. */
+    g_cpu_info.features |= CPU_FEAT_INVLPG;
+    if (g_cpu_info.family >= 5)
+        g_cpu_info.features |= CPU_FEAT_CR4;
 
     /*
      * For CPUID-capable CPUs the hardware FPU bit is authoritative.  Early

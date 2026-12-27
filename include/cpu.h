@@ -35,7 +35,7 @@ typedef enum {
 #define CPU_FEAT_FXSR    (1u << 9)
 #define CPU_FEAT_SSE     (1u << 10)
 #define CPU_FEAT_SSE2    (1u << 11)
-#define CPU_FEAT_CR4     (1u << 12)  /* CR4 exists: 486 and later */
+#define CPU_FEAT_CR4     (1u << 12)  /* CR4 exists: Pentium and later */
 #define CPU_FEAT_INVLPG  (1u << 13)  /* INVLPG exists: 486 and later */
 
 typedef struct {

@@ -143,6 +143,14 @@ win.
   `fstatfs64` (268/269), time64 `clock_gettime`/`clock_getres` (403/406),
   `getuid32`/`getgid32`/`geteuid32`/`getegid32` (199..202), Linux `nanosleep`
   (162), `utimensat` (320) and `_llseek` (140).
+- Per-task x87/FXSR state is switched at every context switch. CPUs without
+  FXSR use `FNSAVE`/`FRSTOR`; FXSR/SSE CPUs use `FXSAVE`/`FXRSTOR` after
+  enabling `CR4.OSFXSR` and, when SSE exists, `CR4.OSXMMEXCPT`. The CR4 feature
+  itself is now gated to family 5 and later, not 486. `fork` inherits the live
+  x87/FXSR state, `exec` resets it, and `schedule` swaps it eagerly. A dynamic
+  musl test passed x87 state across `fork`/`sleep` on QEMU `486` and `pentium`,
+  and both x87 and SSE state on `pentium3`. QEMU `486,-fpu` still boots the
+  integer userland to the shell and never executes x87 state instructions.
 
 ### 2.2 Not done yet
 
@@ -162,7 +170,9 @@ win.
   VMA lifetime (holding the backing open file across fd close) still needs
   hardening.
 - The boot loader still uses FAT16 and stage 2 still reads a file.
-- No per-task FPU or SSE state is saved.
+- x87 use on a no-FPU machine faults, but user `#NM`/`#UD` exceptions are still
+  routed through the kernel panic path rather than delivered as signals. Full
+  user exception delivery is part of the remaining signal work.
 - The buddy allocator manages at most `min(RAM/4, 896 MiB)`.
 - There are no Linux sockets, no threads/futex, no SMP and no Linux tty
   foreground-process-group semantics.
@@ -173,7 +183,7 @@ win.
 | Subsystem | Present | Material gap |
 | --- | --- | --- |
 | Boot | BIOS MBR, LBA INT 13h, FAT16, ELF32 stage 2, E820 | No CHS fallback, raw slots, initramfs, El Torito, floppy/USB boot, or UEFI |
-| CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing | No x87/SSE state, no SMP, no PAE/highmem; 486+ only |
+| CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/FXSR context | No SMP, no PAE/highmem; 486+ only |
 | Memory | E820, 4 KiB paging, buddy/slab, COW, 3 GiB/1 GiB split | Only a quarter of RAM is managed; no DMA zone or highmem |
 | Timers | PIT at 100 Hz, RTC, APIC timer infrastructure | No calibrated TSC/LAPIC/HPET clocksource, no POSIX timers |
 | Interrupts | PIC and I/O APIC, PCI INTx lines, IRQ registration | No PIRQ/ACPI `_PRT`, PCI resource manager, MSI/MSI-X or ISA PnP |
@@ -501,7 +511,8 @@ current `init`/coreutils.
    that the default userland uses only the Linux i386 ABI.
 4. Start the raw boot redesign in parallel: control-block format, image-builder
    changes, stage 2 without FAT16, A/B slots and the boot manager.
-5. Implement x87/SSE context save/restore and the 486SX/no-FPU policy.
+5. Turn user x87/SSE exceptions (`#NM`, `#UD`, `#FPE`) into signals instead
+   of the current kernel panic path.
 6. Keep the 386 rejection guard and CPU detection; test only the 486-and-later
    QEMU matrix.
 7. After Milestone 1, begin the correctness foundation in section 5.1.

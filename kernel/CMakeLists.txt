@@ -34,9 +34,9 @@ target_include_directories(kernel PRIVATE
 target_compile_options(kernel PRIVATE
     -O2
     -fno-asynchronous-unwind-tables
-    # The kernel must not use floating point or SIMD: it has to boot on
-    # 486SX-class machines with no x87, and it runs before any FPU context
-    # switching exists.
+    # The kernel itself must not use floating point or SIMD: it has to boot
+    # on 486SX-class machines with no x87.  User x87/FXSR state is handled by
+    # kernel/fpu.c with explicit save/restore instructions.
     -mno-80387 -mno-mmx -mno-sse -mno-sse2
     # Diagnostics and hardening: reliable EBP stack traces, stack protector
     # with a global canary (no TLS/GS setup needed).

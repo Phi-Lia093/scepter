@@ -4,6 +4,7 @@
 
 #include "kernel/sched.h"
 #include "kernel/tls.h"
+#include "kernel/fpu.h"
 #include "cpu.h"
 #include "paging.h"
 #include "mm/vma.h"
@@ -81,6 +82,7 @@ task_struct_t *alloc_task(void)
     
     /* Zero the entire structure */
     memset(task, 0, sizeof(task_struct_t));
+    fpu_init_task(task);
 
     /* Default resource limits for every task (including PID 0, which runs
      * kernel-internal fs_open during spawn). */
@@ -468,6 +470,11 @@ void schedule(void)
      * path after the switch. */
     tls_switch(next);
 
+    /* Eagerly swap x87/FXSR state.  The kernel never uses the FPU, so it is
+     * safe to load the next task's state before the stack/CR3 switch. */
+    fpu_save_task(prev);
+    fpu_restore_task(next);
+
     /* Perform context switch */
     switch_to(&prev->kernel_esp, next->kernel_esp, new_cr3);
 }
@@ -480,6 +487,7 @@ void sched_init(void)
 {
     /* Initialize kernel task */
     memset(&kernel_task, 0, sizeof(task_struct_t));
+    fpu_init_task(&kernel_task);
     
     kernel_task.pid = 0;
     kernel_task.ppid = 0;

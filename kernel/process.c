@@ -7,6 +7,7 @@
 #include "kernel/sched.h"
 #include "kernel/exec.h"
 #include "kernel/tls.h"
+#include "kernel/fpu.h"
 #include "cpu.h"
 #include "paging.h"
 #include "timer.h"
@@ -216,6 +217,13 @@ int sys_fork(registers_t *regs)
     child->tls_access = parent->tls_access;
     child->tls_gran = parent->tls_gran;
     child->tls_valid = parent->tls_valid;
+
+    /* A child inherits the parent's live x87/FXSR state.  FNSAVE resets the
+     * hardware state, so snapshot the parent, copy it, and restore it. */
+    fpu_save_task(parent);
+    memcpy(child->fpu_state, parent->fpu_state, sizeof(child->fpu_state));
+    fpu_restore_task(parent);
+
     child->itimer_remaining = 0;
     child->itimer_interval  = 0;
     child->vtimer_remaining = 0;
@@ -792,6 +800,9 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     task->tls_gran = 0;
     task->tls_valid = false;
     tls_switch(task);
+
+    /* A new image starts with the architecturally clean x87/FXSR state. */
+    fpu_init_task(task);
     
     /* Load the new image (ELF or legacy flat).  The loader maps all
      * pages/segments and creates the code VMAs. */

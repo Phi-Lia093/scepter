@@ -127,6 +127,10 @@ typedef struct task_struct {
     uintptr_t eflags;        /* Flags register */
     uintptr_t eax, ebx, ecx, edx;
     uintptr_t esi, edi, ebp;
+
+    /* x87/FXSR state.  512 bytes is the FXSAVE area; the older FNSAVE area
+     * uses the first 108 bytes.  FXSAVE/FXRSTOR require 16-byte alignment. */
+    uint8_t fpu_state[512] __attribute__((aligned(16)));
     
     /* ---- Memory Management (EMBEDDED!) ---- */
     mm_struct_t   mm;            /* Page directory + tables + regions */

@@ -32,6 +32,7 @@
 #include "driver/acpi/acpi.h"
 #include "driver/video/video.h"
 #include "kernel/exec.h"
+#include "kernel/fpu.h"
 #include "net/net.h"
 #include "driver/net/rtl8139.h"
 #include "bootinfo.h"
@@ -93,6 +94,9 @@ void kernel_main(boot_info_t *boot)
             __asm__ volatile("cli; hlt");
         }
     }
+
+    /* x87/FXSR state is per task; a no-FPU machine stays integer-only. */
+    fpu_init();
 
     /* Boot protocol information from the stage-2 loader. */
     if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC &&
