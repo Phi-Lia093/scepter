@@ -41,6 +41,13 @@ The installed layout is `build-musl/sysroot/usr/include`,
 `build-musl/sysroot/usr/lib/libc.a`, `build-musl/sysroot/usr/lib/libc.so`, and
 `build-musl/sysroot/lib/ld-musl-i386.so.1`.
 
+The replacement userland tree is under `userland/`.  The dynamic musl `init`
+and `sh` can be built into the ignored `build/musl-root` rootfs:
+
+```text
+python tools/build_musl_userland.py
+```
+
 ## Build and run
 
 ```text

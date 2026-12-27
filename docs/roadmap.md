@@ -130,11 +130,17 @@ win.
   `c_cc[32]`, input/output speed). `TCGETS`/`TCSETS` and pointer-based
   `TIOCSPGRP`/`TIOCGPGRP` are supported. A dynamic musl `tcgetattr`/`tcsetattr`
   test passed, as did the custom `stty`.
+- The first all-musl userland boot works: dynamic musl `init` and `sh` built
+  from `userland/` at `/lib/ld-musl-i386.so.1`, ran `/etc/rc`, and reached an
+  interactive shell prompt. `tools/build_musl_userland.py` builds the
+  replacement root at `build/musl-root`.
 - The default custom image still builds and boots to the shell.
 
 ### 2.2 Not done yet
 
-- The default build still uses the custom crt/libc and its private ABI.
+- The default build still uses the custom crt/libc and its private ABI. Only
+  `init` and `sh` have been ported to `userland/`; the surviving coreutils are
+  not ported yet, so the default build has not been switched to musl.
 - Linux `openat`, signal action/restorer and many other Linux syscalls are
   still missing or private.
 - The tty still stores a foreground PID and signals that PID; full foreground
@@ -480,9 +486,9 @@ current `init`/coreutils.
    semantics.
 2. Harden file-backed VMA lifetime and test additional shared libraries beyond
    the interpreter/libc. Verify `MAP_FIXED` and partial `munmap` under that use.
-3. Build dynamic musl `init` and the surviving coreutils, then replace the
-   default custom userland; drop `ifconfig`, `ping` and `beep`; adapt the
-   terminal users.
+3. Port the surviving coreutils to `userland/`, then replace the default
+   custom userland; drop `ifconfig`, `ping` and `beep`; adapt the terminal
+   users. `init` and `sh` already boot dynamically from the musl root.
 4. Start the raw boot redesign in parallel: control-block format, image-builder
    changes, stage 2 without FAT16, A/B slots and the boot manager.
 5. Implement x87/SSE context save/restore and the 486SX/no-FPU policy.
