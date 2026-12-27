@@ -123,6 +123,22 @@ void mm_init(void)
             buddy_reserve_range((uintptr_t)e->base, (uintptr_t)end);
         }
     }
+
+    /* The raw initramfs is handed off in place below the direct-map limit.
+     * Keep it out of the buddy allocator until a future unpacker consumes it. */
+    if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC &&
+        g_boot_info->version >= 2 && g_boot_info->initramfs_size) {
+        uint64_t start = g_boot_info->initramfs_addr;
+        uint64_t end = start + g_boot_info->initramfs_size;
+        if (start >= mem_first_free_phys &&
+            end <= (uint64_t)mem_first_free_phys +
+                       (uint64_t)buddy_mem_kb * 1024) {
+            buddy_reserve_range((uintptr_t)start, (uintptr_t)end);
+            printk("[MM] initramfs reserved: phys 0x%08lx-0x%08lx (%u bytes)\n",
+                   (unsigned long)start, (unsigned long)(end - 1),
+                   g_boot_info->initramfs_size);
+        }
+    }
     
     /* CRITICAL: Invalidate page table entries beyond direct-map region
      * boot.s mapped full 1GB (0x0-0x3FFFFFFF → 0xC0000000-0xFFFFFFFF)

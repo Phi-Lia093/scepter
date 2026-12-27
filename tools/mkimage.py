@@ -70,8 +70,17 @@ def _read_tree(root: Path):
             yield p.relative_to(root).as_posix(), p.read_bytes()
 
 
-def _build_control_block(kernel_bytes: bytes, cmdline: bytes) -> bytes:
+def _slot_layout(kernel_bytes: bytes, initramfs_bytes: bytes) -> tuple[int, int]:
+    initramfs_offset = ((len(kernel_bytes) + SECTOR - 1) // SECTOR) * SECTOR
+    if initramfs_bytes and initramfs_offset + len(initramfs_bytes) > BOOT_SLOT_SIZE:
+        raise SystemExit("kernel plus initramfs does not fit in the 4 MiB slot")
+    return initramfs_offset, len(initramfs_bytes)
+
+
+def _build_control_block(kernel_bytes: bytes, cmdline: bytes,
+                         initramfs_bytes: bytes = b"") -> bytes:
     """Build the 4 KiB Boot Control Block and its CRC32."""
+    initramfs_offset, initramfs_size = _slot_layout(kernel_bytes,initramfs_bytes)
     bcb = bytearray(BOOT_CONTROL_BLOCK_SIZE)
     struct.pack_into("<8I", bcb, 0,
                      BOOT_CONTROL_BLOCK_MAGIC,
@@ -92,7 +101,10 @@ def _build_control_block(kernel_bytes: bytes, cmdline: bytes) -> bytes:
                          0,                # kernel offset within slot
                          len(kernel_bytes),
                          zlib.crc32(kernel_bytes) & 0xFFFFFFFF,
-                         0, 0, 0)          # no initramfs yet
+                         initramfs_offset,
+                         initramfs_size,
+                         zlib.crc32(initramfs_bytes) & 0xFFFFFFFF
+                         if initramfs_bytes else 0)
         cmd = cmdline[:255]
         bcb[off + 32:off + 32 + len(cmd)] = cmd
         # boot_result and attempt_counter remain zero.
@@ -103,22 +115,31 @@ def _build_control_block(kernel_bytes: bytes, cmdline: bytes) -> bytes:
     return bytes(bcb)
 
 
-def _build_boot_volume(kernel_bytes: bytes, cmdline: bytes) -> bytes:
+def _build_boot_volume(kernel_bytes: bytes, cmdline: bytes,
+                       initramfs_bytes: bytes = b"") -> bytes:
     raw = bytearray(PART1_SECTORS * SECTOR)
-    bcb = _build_control_block(kernel_bytes, cmdline)
+    bcb = _build_control_block(kernel_bytes, cmdline, initramfs_bytes)
     raw[0:BOOT_CONTROL_BLOCK_SIZE] = bcb
     raw[BOOT_CONTROL_BLOCK_BACKUP:
         BOOT_CONTROL_BLOCK_BACKUP + BOOT_CONTROL_BLOCK_SIZE] = bcb
+    initramfs_offset, _ = _slot_layout(kernel_bytes, initramfs_bytes)
     for off in BOOT_SLOT_OFFSETS:
+        if off + BOOT_SLOT_SIZE > PART1_SECTORS * SECTOR:
+            raise SystemExit("slot does not fit in the raw boot volume")
         if off + len(kernel_bytes) > PART1_SECTORS * SECTOR:
             raise SystemExit("kernel does not fit in the raw boot slot")
         raw[off:off + len(kernel_bytes)] = kernel_bytes
+        if initramfs_bytes:
+            io = off + initramfs_offset
+            raw[io:io + len(initramfs_bytes)] = initramfs_bytes
     return bytes(raw)
 
 
 def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
-                out: Path, cmdline: str = "") -> None:
+                out: Path, cmdline: str = "",
+                initramfs: Path | None = None) -> None:
     kernel_bytes = kernel.read_bytes()
+    initramfs_bytes = initramfs.read_bytes() if initramfs else b""
     if kernel_bytes[:4] != b"\x7fELF" or kernel_bytes[4] != 1:
         raise SystemExit(f"{kernel}: not an ELF32 kernel image")
     (e_type, e_machine) = struct.unpack_from("<HH", kernel_bytes, 16)
@@ -135,7 +156,7 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
         raise SystemExit(f"stage2 is too large ({len(stage2_bytes)} bytes)")
 
     cmdline_bytes = cmdline.encode("ascii")
-    raw_boot = _build_boot_volume(kernel_bytes, cmdline_bytes)
+    raw_boot = _build_boot_volume(kernel_bytes, cmdline_bytes, initramfs_bytes)
 
     # ---- root partition (ext2) ----
     root_size = PART2_SECTORS * SECTOR
@@ -173,6 +194,9 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
           f"kernel = {len(kernel_bytes)} bytes")
     if cmdline:
         print(f"  boot cmdline   : {cmdline!r}")
+    if initramfs_bytes:
+        print(f"  initramfs      : {len(initramfs_bytes)} bytes "
+              f"(crc 0x{zlib.crc32(initramfs_bytes) & 0xFFFFFFFF:08x})")
     print(f"  ext2 root      : LBA {PART2_START}..{DISK_SECTORS - 1}, "
           f"{len(files)} userspace files")
     print(f"  MBR boot flag  : partition 1 (type 0xDA)")
@@ -190,9 +214,12 @@ def main() -> None:
     ap.add_argument("--cmdline", default="",
                     help="kernel command line stored in the control block "
                          "(e.g. 'console=ttyS0')")
+    ap.add_argument("--initramfs", type=Path, default=None,
+                    help="optional raw initramfs blob stored after the kernel "
+                         "in each slot")
     args = ap.parse_args()
     build_image(args.kernel, args.crt_root, args.stage1, args.stage2, args.output,
-                args.cmdline)
+                args.cmdline, args.initramfs)
 
 
 if __name__ == "__main__":

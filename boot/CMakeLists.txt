@@ -2,7 +2,7 @@
 # Scepter boot loader
 #
 #   stage1.bin  512-byte MBR sector, 16-bit real mode; loads stage2
-#   stage2.bin  raw Boot Control Block + ELF32 loader, 16-bit unreal-mode code
+#   stage2.bin  raw BCB + ELF32/initramfs loader, 16-bit unreal-mode code
 #
 # Both are raw binaries linked at their load addresses (0x7C00 / 0x7E00).
 # The link scripts, rather than a linker emulation, define the layout.
@@ -52,7 +52,7 @@ add_custom_command(
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/stage2.c
             ${CMAKE_CURRENT_SOURCE_DIR}/stage2.S
             ${CMAKE_CURRENT_SOURCE_DIR}/stage2.ld
-    COMMENT "Building boot stage2 (raw BCB + ELF32 loader)"
+    COMMENT "Building boot stage2 (raw BCB + ELF32/initramfs loader)"
     VERBATIM
 )
 

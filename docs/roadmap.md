@@ -213,11 +213,17 @@ win.
   two 4 MiB kernel slots at `+0x10000`/`+0x410000`; the ext2 root is partition
   2. Stage 2 reads the MBR, validates the primary or backup BCB, checks the
   selected slot's kernel CRC32, loads the ELF32 image and jumps to it. A
-  corrupt active slot falls back to the previous-good slot. The default image
-  boots to the shell with boot-info v1. The raw path, primary/backup BCB
-  fallback and active-slot-to-B fallback were tested on QEMU 486; the
-  temporary FAT16 fallback was tested before removal and is no longer in the
-  image or stage 2.
+  corrupt active slot falls back to the previous-good slot. The raw path,
+  primary/backup BCB fallback and active-slot-to-B fallback were tested on
+  QEMU 486; the temporary FAT16 fallback was tested before removal and is no
+  longer in the image or stage 2.
+- Boot protocol v2 adds slot/generation, boot-volume LBA/size and initramfs
+  address/size/CRC fields and is accepted by the kernel alongside v1. Stage 2
+  CRC-checks and loads an optional raw initramfs after the kernel (at physical
+  0x00800000) and hands it through boot info; the kernel reserves the range
+  from the buddy allocator. A 2 MiB initramfs boot on QEMU 486 verified the
+  stage-2 CRC/load, the v2 fields, and the `[MM] initramfs reserved` range.
+  The default image boots to the shell with v2 and no initramfs.
 - User-mode CPU exceptions are converted to Linux signals instead of killing
   the kernel. `#UD` maps to `SIGILL`, `#DE`/`#NM`/`#MF`/`#XF` to `SIGFPE`,
   `#DB`/`#BP` to `SIGTRAP`, `#AC` to `SIGBUS`, and `#GP`/`#SS`/`#NP`/`#TS` and
@@ -271,8 +277,8 @@ win.
   shell job-group setup work.
 - Additional shared-library coverage is still narrow: one `dlopen`/`dlsym`
   test has been run; broader library and dlclose/reload coverage remains.
-- The raw boot path works, but CHS disk fallback, E820/E801 memory fallback,
-  real VBE mode setting, boot-info protocol v2, initramfs loading and
+- The raw boot path and boot-info v2/initramfs handoff work, but CHS disk
+  fallback, E820/E801 memory fallback, real VBE mode setting and
   boot-result/attempt-counter bookkeeping are still missing.
 - The buddy allocator manages at most `min(RAM/4, 896 MiB)`.
 - There are no Linux sockets, no threads/futex and no SMP; advanced
@@ -283,7 +289,7 @@ win.
 
 | Subsystem | Present | Material gap |
 | --- | --- | --- |
-| Boot | BIOS MBR, LBA INT 13h, raw boot volume BCB/A-B slots, ELF32 stage 2, E820 | No CHS/E820 fallback, real VBE setup, initramfs, El Torito, floppy/USB boot, or UEFI |
+| Boot | BIOS MBR, LBA INT 13h, raw boot volume BCB/A-B slots, ELF32 stage 2, E820, v2/initramfs handoff | No CHS/E820 fallback, real VBE setup, boot-result bookkeeping, El Torito, floppy/USB boot, or UEFI |
 | CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/FXSR context | No SMP, no PAE/highmem; 486+ only |
 | Memory | E820, 4 KiB paging, buddy/slab, COW, 3 GiB/1 GiB split | Only a quarter of RAM is managed; no DMA zone or highmem |
 | Timers | PIT at 100 Hz, RTC, APIC timer infrastructure | No calibrated TSC/LAPIC/HPET clocksource, no POSIX timers |
@@ -590,8 +596,8 @@ current `init`/coreutils.
   produces misleading results.
 - **The boot redesign is part of Milestone 1 but is separable from the kernel
   ABI work.** The FAT16 boot path has been removed; do not reintroduce two
-  permanent boot designs.  The remaining work is the BIOS fallbacks, VBE
-  handoff, boot-info v2/initramfs and boot-result bookkeeping.
+  permanent boot designs.  The remaining work is the CHS/E820 BIOS fallbacks,
+  real VBE handoff and boot-result bookkeeping.
 - **Highmem/PAE touches memory, DMA and user ABI.** Decide it in the correctness
   phase, before many drivers exist.
 - **Do not revive the removed raw `SYS_NET_*` API.** Sockets need a Linux
@@ -610,8 +616,8 @@ current `init`/coreutils.
    including partial `munmap` and `MAP_FIXED` interactions.
 3. Make the remaining old 16-bit uid/gid and `set*` compatibility calls
    Linux-correct (or drop them); the 32-bit Linux identity calls are present.
-4. Finish the boot redesign: CHS/E820 fallbacks, real VBE mode setup,
-   boot-info v2, initramfs and boot-result/attempt bookkeeping.
+4. Finish the boot redesign: CHS/E820 fallbacks, real VBE mode setup and
+   boot-result/attempt bookkeeping.
 5. Keep the 386 rejection guard and CPU detection; test only the 486-and-later
    QEMU matrix.
 6. After Milestone 1, begin the correctness foundation in section 5.1.

@@ -100,7 +100,8 @@ void kernel_main(boot_info_t *boot)
 
     /* Boot protocol information from the stage-2 loader. */
     if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC &&
-        g_boot_info->version == BOOT_INFO_VERSION) {
+        g_boot_info->version >= BOOT_INFO_VERSION_MIN &&
+        g_boot_info->version <= BOOT_INFO_VERSION) {
         uint32_t i;
         printk("[BOOT] protocol v%u, BIOS drive 0x%x, boot partition %u, root partition %u\n",
                g_boot_info->version, g_boot_info->boot_drive,
@@ -112,6 +113,19 @@ void kernel_main(boot_info_t *boot)
                    (uint32_t)(e->base >> 32), (uint32_t)e->base,
                    (uint32_t)((e->base + e->length) >> 32),
                    (uint32_t)(e->base + e->length), e->type);
+        }
+        if (g_boot_info->version >= 2) {
+            printk("[BOOT] v2 slot %u generation %u, boot volume LBA %u..%u\n",
+                   g_boot_info->boot_slot, g_boot_info->boot_generation,
+                   g_boot_info->boot_volume_lba,
+                   g_boot_info->boot_volume_lba +
+                       g_boot_info->boot_volume_sectors - 1);
+            if (g_boot_info->initramfs_size) {
+                printk("[BOOT] initramfs at 0x%08x size %u crc 0x%08x\n",
+                       g_boot_info->initramfs_addr,
+                       g_boot_info->initramfs_size,
+                       g_boot_info->initramfs_crc32);
+            }
         }
         printk("[BOOT] cmdline: '%s'\n", g_boot_info->cmdline);
         parse_cmdline(g_boot_info->cmdline);

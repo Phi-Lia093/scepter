@@ -79,11 +79,13 @@ paused; `--no-build` boots the existing `scepter.img`.
 ### Serial console
 
 The kernel command line is stored in the raw Boot Control Block.  `--cmdline`
-writes it; `--serial-console` is shorthand for `console=ttyS0`:
+writes it; `--serial-console` is shorthand for `console=ttyS0`.  A raw
+initramfs can be appended to each slot with `--initramfs`:
 
 ```text
 python tools/scepter.py run --cmdline "console=ttyS0"
 python tools/scepter.py run --serial-console
+python tools/scepter.py image --initramfs build/initramfs.bin
 ```
 
 With `console=ttyS0`, init opens `/dev/ttyS0` instead of the VGA `/dev/tty0`,
@@ -99,7 +101,7 @@ and the musl userland is built for i486.
 ```text
 boot/kernel.elf          kernel ELF32 (copied here by the kernel target)
 build/boot/stage1.bin    512-byte MBR boot sector
-build/boot/stage2.bin    raw BCB + ELF32 loader (16-bit code, < 16 KiB)
+build/boot/stage2.bin    raw BCB + ELF32/initramfs loader (16-bit code, < 16 KiB)
 build/musl-root/init     dynamic musl init (PID 1)
 build/musl-root/bin/*    dynamic musl coreutils (including "[")
 build/musl-root/lib/*    musl interpreter and libc
@@ -141,8 +143,8 @@ Boot sequence:
    the data segments to flat 4 GiB "unreal mode" limits so 32-bit pointers can
    reach extended memory.  It reads the MBR, finds the `0xDA` boot volume,
    validates the primary (or backup) 4 KiB Boot Control Block, selects the
-   active or previous-good slot, checks the kernel CRC32, and parses the ELF32
-   program headers.
+   active or previous-good slot, checks the kernel CRC32, loads the ELF32
+   segments, then loads and CRC-checks the optional initramfs.
 4. Each `PT_LOAD` segment is copied to its physical address (`p_paddr`,
    starting at `0x00100000`) and the `.bss` tail is zeroed.
 5. Stage 2 enters 32-bit protected mode (flat segments, no paging) and jumps
@@ -204,8 +206,10 @@ of the normal tree and the `arch_*` API prefix was removed (for example
 * The boot loader is tied to this disk layout: an MBR with a type-`0xDA` raw
   boot volume holding the 4 KiB Boot Control Block, its backup and two 4 MiB
   kernel slots.  Stage 2 validates the primary/backup block and the active or
-  previous-good slot; `boot_info_t` still uses protocol v1 and has reserved
-  framebuffer fields and no initramfs support yet.
+  previous-good slot, verifies kernel and optional initramfs CRCs, and fills
+  boot protocol v2.  The raw initramfs is handed off in place and reserved
+  from the buddy allocator; unpacking it as a root filesystem is later work.
+  The framebuffer fields remain reserved.
 * The ext2 writer produces a small, clean filesystem understood by both the
   kernel and normal host tools.  ext2 uses 4 KiB blocks, a single block group,
   128-byte inodes and the `FILETYPE` incompat feature.

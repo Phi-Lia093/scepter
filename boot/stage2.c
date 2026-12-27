@@ -1,5 +1,6 @@
 /*
- * Scepter boot loader - stage 2: raw Boot Control Block + ELF32 loader.
+ * Scepter boot loader - stage 2: raw Boot Control Block, ELF32 and
+ * initramfs loader.
  *
  * Runs as 16-bit code (clang -m16) in "unreal mode" so that 32-bit C
  * pointers can reach memory above 1 MiB.  stage2.S switches in and out of
@@ -8,7 +9,8 @@
  *
  * The boot volume is an MBR partition of type 0xDA created by
  * tools/mkimage.py.  Its first 4 KiB is the Boot Control Block, followed by
- * a backup, two 4 MiB slots, and the kernel ELF32 image inside each slot.
+ * a backup, two 4 MiB slots, and the kernel ELF32 image plus optional
+ * initramfs inside each slot.
  *
  * Memory use (all below 1 MiB unless noted):
  *     0x05000  Boot Control Block (4 KiB)
@@ -18,6 +20,7 @@
  *     0x10000  sector bounce buffer (64 KiB)
  *     0x20000  CRC/file buffer (64 KiB)
  *     0x100000 kernel load address (physical, above 1 MiB)
+ *     0x800000 optional initramfs load address
  */
 #include <stdint.h>
 #include "bootinfo.h"
@@ -32,6 +35,7 @@ typedef unsigned int u32;
 #define SCRATCH_ADDR     0x00005000u
 #define BOUNCE_ADDR      0x00010000u
 #define FILE_BUF_ADDR    0x00020000u
+#define INITRAMFS_ADDR   0x00800000u
 
 #define MAX_PHDRS        16
 #define PT_LOAD          1
@@ -329,7 +333,7 @@ static u32 raw_file_crc(u32 part_lba, u32 file_byte, u32 size)
     return crc ^ 0xFFFFFFFFu;
 }
 
-static void load_elf_raw(u32 part_lba, u32 file_byte, u32 file_size)
+static u32 load_elf_raw(u32 part_lba, u32 file_byte, u32 file_size)
 {
     elf32_ehdr eh;
     elf32_phdr phdrs[MAX_PHDRS];
@@ -412,8 +416,41 @@ static void load_elf_raw(u32 part_lba, u32 file_byte, u32 file_size)
                    ph->p_memsz - ph->p_filesz);
     }
 
-    serial_puts("stage2: kernel loaded from raw slot, entering protected mode\n");
-    boot_jump(entry, BOOT_INFO_ADDR);
+    serial_puts("stage2: kernel ELF loaded\n");
+    return entry;
+}
+
+static void load_initramfs_raw(u32 part_lba, boot_control_block_t *bcb,
+                                u32 slot, boot_info_t *bi)
+{
+    boot_slot_t *s = &bcb->slots[slot];
+    u32 file_byte;
+
+    bi->initramfs_addr = 0;
+    bi->initramfs_size = 0;
+    bi->initramfs_crc32 = 0;
+    if (s->initramfs_size == 0)
+        return;
+
+    file_byte = bcb->slot_offset[slot] + s->initramfs_offset;
+    if (raw_read_file(part_lba, file_byte, 0, (void *)INITRAMFS_ADDR,
+                      s->initramfs_size) < 0)
+        fatal("raw initramfs read failed");
+
+    bi->initramfs_addr = INITRAMFS_ADDR;
+    bi->initramfs_size = s->initramfs_size;
+    bi->initramfs_crc32 = s->initramfs_crc32;
+    serial_puts("stage2: initramfs loaded, size 0x");
+    {
+        char tmp[9];
+        static const char hex[] = "0123456789abcdef";
+        u32 n = s->initramfs_size;
+        for (int i = 0; i < 8; i++)
+            tmp[i] = hex[(n >> (28 - i * 4)) & 0xF];
+        tmp[8] = 0;
+        serial_puts(tmp);
+        serial_puts("\n");
+    }
 }
 
 /* Returns 0 when there is no usable raw boot path; on success this loads
@@ -488,11 +525,23 @@ static int raw_try_boot(boot_info_t *bi)
         if (bcb->slot_offset[slot] + bcb->slot_size >
             part_sectors * 512u)
             continue;
+        if (s->initramfs_size &&
+            (s->initramfs_offset > bcb->slot_size ||
+             s->initramfs_size > bcb->slot_size - s->initramfs_offset))
+            continue;
         u32 file_byte = bcb->slot_offset[slot] + s->kernel_offset;
         if (raw_file_crc(part_lba, file_byte, s->kernel_size) !=
             s->kernel_crc32) {
             serial_puts("stage2: slot CRC mismatch\n");
             continue;
+        }
+        if (s->initramfs_size) {
+            u32 ifile = bcb->slot_offset[slot] + s->initramfs_offset;
+            if (raw_file_crc(part_lba, ifile, s->initramfs_size) !=
+                s->initramfs_crc32) {
+                serial_puts("stage2: initramfs CRC mismatch\n");
+                continue;
+            }
         }
 
         u32 ncmd = 0;
@@ -502,7 +551,14 @@ static int raw_try_boot(boot_info_t *bi)
         bi->cmdline[ncmd] = '\0';
 
         serial_puts("stage2: loading kernel from raw slot\n");
-        load_elf_raw(part_lba, file_byte, s->kernel_size);
+        u32 entry = load_elf_raw(part_lba, file_byte, s->kernel_size);
+        bi->boot_slot = slot;
+        bi->boot_generation = bcb->generation;
+        bi->boot_volume_lba = part_lba;
+        bi->boot_volume_sectors = part_sectors;
+        load_initramfs_raw(part_lba, bcb, slot, bi);
+        serial_puts("stage2: entering protected mode\n");
+        boot_jump(entry, BOOT_INFO_ADDR);
     }
 
     serial_puts("stage2: no valid raw slot\n");

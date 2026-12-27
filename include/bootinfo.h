@@ -4,22 +4,25 @@
 #include <stdint.h>
 
 /* ============================================================================
- * Scepter boot protocol v1
+ * Scepter boot protocol v2
  *
  * The boot loader fills one boot_info_t in low memory (BOOT_INFO_ADDR) and
  * enters the kernel with EAX = physical address of the structure.  The kernel
  * entry copies that pointer into the higher half and passes it to
  * kernel_main().  Everything the kernel needs to know about how it was
- * booted lives here: BIOS drive / partition, E820 memory map and an optional
- * command line.  The framebuffer fields are reserved for a later stage-2
- * graphics mode setup (zero means "not provided").
+ * booted lives here: BIOS drive / partition, E820 memory map, optional
+ * command line, raw boot slot/volume identity and an optional initramfs.
+ * Version 1 layouts are still accepted by the kernel; the version 2 fields
+ * follow the E820 array.  The framebuffer fields remain reserved for a later
+ * stage-2 graphics mode setup (zero means "not provided").
  *
  * The structure is packed and contains only fixed-width little-endian fields
  * (the i386 native byte order).
  * ========================================================================== */
 
 #define BOOT_INFO_MAGIC          0x53435054U   /* "SCPT" */
-#define BOOT_INFO_VERSION        1U
+#define BOOT_INFO_VERSION        2U
+#define BOOT_INFO_VERSION_MIN    1U
 #define BOOT_INFO_ADDR           0x00006000U   /* low-memory hand-off area */
 #define BOOT_INFO_MAX_E820       128U
 #define BOOT_INFO_CMDLINE_LEN    256U
@@ -53,6 +56,16 @@ typedef struct __attribute__((packed)) {
     uint32_t fb_bpp;
     char     cmdline[BOOT_INFO_CMDLINE_LEN];
     boot_e820_entry_t e820[BOOT_INFO_MAX_E820];
+
+    /* Protocol v2.  Ignore these fields when version < 2. */
+    uint32_t boot_slot;             /* 0 = A, 1 = B */
+    uint32_t boot_generation;
+    uint32_t boot_volume_lba;       /* MBR LBA of the raw boot volume */
+    uint32_t boot_volume_sectors;
+    uint32_t initramfs_addr;        /* physical address (0 = none) */
+    uint32_t initramfs_size;
+    uint32_t initramfs_crc32;
+    uint32_t reserved2[9];
 } boot_info_t;
 
 /* Set by kernel_main() before any subsystem runs.  NULL if the kernel was

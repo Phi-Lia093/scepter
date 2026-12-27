@@ -189,10 +189,12 @@ def build() -> None:
                    check=True)
 
 
-def image(cmdline: str = "") -> None:
+def image(cmdline: str = "", initramfs: str | None = None) -> None:
     cmd = [sys.executable, str(ROOT / "tools" / "mkimage.py")]
     if cmdline:
         cmd += ["--cmdline", cmdline]
+    if initramfs:
+        cmd += ["--initramfs", initramfs]
     subprocess.run(cmd, check=True)
 
 
@@ -201,10 +203,10 @@ def image(cmdline: str = "") -> None:
 # --------------------------------------------------------------------------
 
 def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool,
-        cmdline: str = "") -> int:
+        cmdline: str = "", initramfs: str | None = None) -> int:
     if not no_build:
         build()
-        image(cmdline)
+        image(cmdline, initramfs)
     elif not IMAGE.exists():
         raise SystemExit("error: no scepter.img (run without --no-build first)")
 
@@ -350,6 +352,8 @@ def main() -> int:
                        help="boot the existing scepter.img without rebuilding")
     p_run.add_argument("--cmdline", default="",
                        help="kernel command line for the boot control block")
+    p_run.add_argument("--initramfs", default=None,
+                       help="optional raw initramfs blob for each slot")
     p_run.add_argument("--serial-console", action="store_true",
                        help="set cmdline 'console=ttyS0' (shell on the serial port; "
                             "output goes to build/serial.log)")
@@ -358,6 +362,8 @@ def main() -> int:
     p_image = sub.add_parser("image", help="build scepter.img from the current build")
     p_image.add_argument("--cmdline", default="",
                          help="kernel command line written to the boot control block")
+    p_image.add_argument("--initramfs", default=None,
+                         help="optional raw initramfs blob stored after the kernel")
 
     args = ap.parse_args()
     cmd = args.command or "all"
@@ -368,13 +374,13 @@ def main() -> int:
             build()
             image()
         elif cmd == "image":
-            image(getattr(args, "cmdline", ""))
+            image(getattr(args, "cmdline", ""), getattr(args, "initramfs", None))
         elif cmd == "run":
             boot_cmdline = args.cmdline
             if args.serial_console:
                 boot_cmdline = ("console=ttyS0 " + boot_cmdline).strip()
             return run(args.headless, args.timeout, args.gdb, args.no_build,
-                       boot_cmdline)
+                       boot_cmdline, getattr(args, "initramfs", None))
         elif cmd == "clean":
             clean()
     except subprocess.CalledProcessError as exc:
