@@ -182,6 +182,7 @@ void ext2_fill_stat(const struct ext2_inode *inode, uint32_t ino, stat_t *st)
     st->size  = inode->i_size;
     st->inode = ino;
     st->ctime = inode->i_ctime;
+    st->atime = inode->i_atime;
     st->mtime = inode->i_mtime;
     st->mode  = inode->i_mode;
     st->uid   = inode->i_uid;

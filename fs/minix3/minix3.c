@@ -1030,6 +1030,7 @@ static int minix3_vfs_stat(void *fs_private, const char *path, stat_t *st)
     st->size = file->inode.i_size;
     st->inode = file->inode_num;
     st->ctime = file->inode.i_ctime;
+    st->atime = file->inode.i_atime;
     st->mtime = file->inode.i_mtime;
     st->mode = file->inode.i_mode;
     st->uid = file->inode.i_uid;
@@ -1061,6 +1062,7 @@ static void minix3_fill_stat(const struct minix3_inode *inode, uint32_t ino,
     st->size  = inode->i_size;
     st->inode = ino;
     st->ctime = inode->i_ctime;
+    st->atime = inode->i_atime;
     st->mtime = inode->i_mtime;
     st->mode  = inode->i_mode;
 

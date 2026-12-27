@@ -75,6 +75,7 @@ typedef struct stat {
     uint8_t  type;    /* DT_REG, DT_DIR, …                     */
     uint32_t inode;   /* inode number (0 if not supported)      */
     uint32_t ctime;   /* creation time  (seconds since epoch, 0 if unknown) */
+    uint32_t atime;   /* access time                            */
     uint32_t mtime;   /* modification time                      */
     uint32_t mode;    /* permission bits (0 if not supported)   */
     uint32_t uid;     /* owner user id (0 if unsupported)       */
@@ -157,6 +158,8 @@ typedef struct fs_ops {
     /* utime: set access + modification times of a path */
     int (*utime)(void *fs_private, const char *path,
                  uint32_t atime, uint32_t mtime);
+    /* futime: set times of an open file (works for unlinked files) */
+    int (*futime)(void *file_private, uint32_t atime, uint32_t mtime);
     /* chown: change owner (uid/gid, -1 = leave unchanged) of a path */
     int (*chown)(void *fs_private, const char *path, int uid, int gid);
     /* fchown: change owner of an open file */
@@ -407,6 +410,7 @@ int fs_mknod(const char *path, uint32_t mode, uint32_t dev);
 
 /** Set access + modification times of a path. */
 int fs_utime(const char *path, uint32_t atime, uint32_t mtime);
+int fs_futime(int fd, uint32_t atime, uint32_t mtime);
 
 /** Change owner (uid/gid, -1 = unchanged) of a path. */
 int fs_chown(const char *path, int uid, int gid);

@@ -420,6 +420,7 @@ static int devfs_stat(void *fs_private, const char *path, stat_t *st)
         st->size  = 0;
         st->inode = 0;
         st->ctime = 0;
+        st->atime = 0;
         st->mtime = 0;
         st->mode  = 0755;
         return 0;
@@ -432,6 +433,7 @@ static int devfs_stat(void *fs_private, const char *path, stat_t *st)
     st->size  = 0;
     st->inode = (uint32_t)(node - devfs_nodes) + 1;
     st->ctime = 0;
+    st->atime = 0;
     st->mtime = 0;
     st->mode  = (node->type == DT_CHRDEV) ? 0600 : 0660;
     return 0;
@@ -449,6 +451,7 @@ static int devfs_fstat(void *file_private, stat_t *st)
     st->size  = 0;
     st->inode = (uint32_t)(node - devfs_nodes) + 1;
     st->ctime = 0;
+    st->atime = 0;
     st->mtime = 0;
     st->mode  = (node->type == DT_CHRDEV) ? 0600 : 0660;
     return 0;

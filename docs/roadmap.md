@@ -289,6 +289,7 @@ win.
 - Some time64 compatibility calls (`clock_nanosleep_time64`,
   `utimensat_time64`) are stubs that return `ENOSYS`; normal values use the
   32-bit fallback. They need real implementations for post-2038 timestamps.
+  The `utime` libc-test already reaches this gap through its `1LL<<32` case.
 - Some less-common Linux syscalls and the socket/thread/session subsystems
   remain unimplemented.
 - Syscall failure paths for signal delivery (`rt_sigreturn` with a malformed
@@ -301,10 +302,13 @@ win.
 - Additional shared-library coverage is still narrow: one `dlopen`/`dlsym`
   test has been run; broader library and dlclose/reload coverage remains.
 - The vendored musl `libc-test` is now driven by `tools/run_libc_test.py`.
-  The 53-test non-threaded dynamic functional subset passes 50 tests; `popen`
-  (second half, shell `kill`), `strptime` and `utime` still fail. The static
-  twins, math, regression and API targets, plus Open POSIX Test Suite, LTP and
-  real POSIX programs, have not yet been run.
+  The 53-test non-threaded dynamic functional subset passes 50 tests. `utime`
+  now passes its normal, `UTIME_NOW`, `UTIME_OMIT` and fd-based cases but its
+  post-2038 `1LL<<32` check still fails on the time64 stub. `strptime` fails
+  on `%s` and short `%z` (musl 1.2.6/test-suite expectation mismatch), and the
+  second half of `popen` still hits a shell `kill` edge. The static twins,
+  math, regression and API targets, plus Open POSIX Test Suite, LTP and real
+  POSIX programs, have not yet been run.
 - The raw boot path, boot-info v2/initramfs handoff and CHS/E820 fallbacks
   work, but real VBE mode setting from stage 2 and boot-result/attempt-counter
   bookkeeping are still missing.

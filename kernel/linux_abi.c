@@ -85,9 +85,7 @@ void linux_stat64_from_stat(struct linux_stat64 *dst, const stat_t *src)
     }
     dst->st_mode |= (src->mode & 07777u);
 
-    /* The VFS currently exposes mtime/ctime only; use mtime as the atime
-     * placeholder until per-file access times are tracked. */
-    dst->st_atime_sec = src->mtime;
+    dst->st_atime_sec = src->atime;
     dst->st_mtime_sec = src->mtime;
     dst->st_ctime_sec = src->ctime;
 }
@@ -119,7 +117,7 @@ void linux_statx_from_stat(struct linux_statx *dst, const stat_t *src)
     }
     dst->stx_mode |= (uint16_t)(src->mode & 07777u);
 
-    dst->stx_atime.tv_sec = src->mtime;
+    dst->stx_atime.tv_sec = src->atime;
     dst->stx_mtime.tv_sec = src->mtime;
     dst->stx_ctime.tv_sec = src->ctime;
 }

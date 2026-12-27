@@ -1877,6 +1877,27 @@ static int sys_utime(const char *user_path, struct utimbuf_k *user_times)
     return 0;
 }
 
+/* VFS lookup failures are collapsed to -1 by fs_stat; recover the useful
+ * POSIX distinction for utimensat paths such as /dev/null/invalid. */
+static int utime_path_failure(const char *path)
+{
+    char parent[MAX_PATH_LEN];
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path) {
+        strcpy(parent, "/");
+    } else {
+        size_t n = (size_t)(slash - path);
+        if (n >= sizeof(parent))
+            n = sizeof(parent) - 1;
+        memcpy(parent, path, n);
+        parent[n] = '\0';
+    }
+    stat_t pst;
+    if (fs_stat(parent, &pst) == 0 && pst.type != DT_DIR)
+        return -ENOTDIR;
+    return -ENOENT;
+}
+
 static int sys_utimensat(int dirfd, const char *user_path, void *user_times,
                          int flags)
 {
@@ -1884,15 +1905,32 @@ static int sys_utimensat(int dirfd, const char *user_path, void *user_times,
     uint32_t now = (uint32_t)rtc_get_boot_unix_time() +
                    timer_get_ticks() / 100;
     uint32_t atime, mtime;
+    stat_t old;
+    open_file_t *f = NULL;
+    int use_fd = (user_path == NULL);
 
-    int r = copy_path_from_user_errno(user_path, path, sizeof(path));
-    if (r < 0)
-        return r;
-    if (path[0] == '\0')
-        return -ENOENT;
-    int rr = resolve_at_path(dirfd, path, sizeof(path));
-    if (rr < 0)
-        return rr;
+    if (use_fd) {
+        f = fs_get_file(dirfd);
+        if (!f)
+            return -EBADF;
+        if (!f->path[0])
+            return -EINVAL;
+        strncpy(path, f->path, sizeof(path) - 1);
+        path[sizeof(path) - 1] = '\0';
+        if (fs_fstat(dirfd, &old) < 0)
+            return -EBADF;
+    } else {
+        int r = copy_path_from_user_errno(user_path, path, sizeof(path));
+        if (r < 0)
+            return r;
+        if (path[0] == '\0')
+            return -ENOENT;
+        int rr = resolve_at_path(dirfd, path, sizeof(path));
+        if (rr < 0)
+            return rr;
+        if (fs_stat(path, &old) < 0)
+            return utime_path_failure(path);
+    }
 
     if (user_times) {
         struct linux_timespec32 ts[2];
@@ -1900,17 +1938,25 @@ static int sys_utimensat(int dirfd, const char *user_path, void *user_times,
             return -EFAULT;
         if (copy_from_user(&ts, user_times, sizeof(ts)) < 0)
             return -EFAULT;
-        atime = (ts[0].tv_nsec == LINUX_UTIME_NOW ||
-                 ts[0].tv_nsec == LINUX_UTIME_OMIT)
-                    ? now : (uint32_t)ts[0].tv_sec;
-        mtime = (ts[1].tv_nsec == LINUX_UTIME_NOW ||
-                 ts[1].tv_nsec == LINUX_UTIME_OMIT)
-                    ? now : (uint32_t)ts[1].tv_sec;
+        if (ts[0].tv_nsec == LINUX_UTIME_NOW)
+            atime = now;
+        else if (ts[0].tv_nsec == LINUX_UTIME_OMIT)
+            atime = old.atime;
+        else
+            atime = (uint32_t)ts[0].tv_sec;
+        if (ts[1].tv_nsec == LINUX_UTIME_NOW)
+            mtime = now;
+        else if (ts[1].tv_nsec == LINUX_UTIME_OMIT)
+            mtime = old.mtime;
+        else
+            mtime = (uint32_t)ts[1].tv_sec;
     } else {
         atime = mtime = now;
     }
 
     (void)flags;
+    if (use_fd)
+        return fs_futime(dirfd, atime, mtime) < 0 ? -EBADF : 0;
     if (fs_access_perm(path, 2) < 0)
         return -EACCES;
     if (fs_utime(path, atime, mtime) < 0)

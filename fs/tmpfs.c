@@ -26,6 +26,7 @@ typedef struct tmpfs_node {
     uint8_t    type;        /* DT_REG / DT_DIR */
     uint32_t   inode;       /* synthetic inode number */
     uint32_t   size;        /* file size in bytes */
+    uint32_t   atime;       /* access time                        */
     uint32_t   mtime;       /* seconds since boot (approx) */
     uint8_t   *data;        /* regular file contents */
     uint32_t   capacity;    /* allocated bytes for data */
@@ -481,6 +482,7 @@ static void node_stat(tmpfs_node_t *n, stat_t *st)
     st->size  = (n->type == DT_REG) ? n->size : 0;
     st->inode = n->inode;
     st->ctime = n->mtime;
+    st->atime = n->atime;
     st->mtime = n->mtime;
     st->mode  = (n->type == DT_DIR) ? 0777 : 0666;
     st->uid   = 0;
@@ -534,11 +536,20 @@ static int tmpfs_mknod(void *fs_private, const char *path, uint32_t mode,
 static int tmpfs_utime(void *fs_private, const char *path,
                        uint32_t atime, uint32_t mtime)
 {
-    (void)atime;
     tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
     tmpfs_node_t *n = lookup(root, path);
     if (!n) return -1;
+    n->atime = atime;
     n->mtime = mtime;
+    return 0;
+}
+
+static int tmpfs_futime(void *file_private, uint32_t atime, uint32_t mtime)
+{
+    tmpfs_file_t *f = (tmpfs_file_t *)file_private;
+    if (!f || !f->node) return -1;
+    f->node->atime = atime;
+    f->node->mtime = mtime;
     return 0;
 }
 
@@ -575,6 +586,7 @@ static fs_ops_t tmpfs_ops = {
     .fchmod   = tmpfs_fchmod,
     .mknod    = tmpfs_mknod,
     .utime    = tmpfs_utime,
+    .futime   = tmpfs_futime,
     .poll     = tmpfs_poll,
 };
 

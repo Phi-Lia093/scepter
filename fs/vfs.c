@@ -963,6 +963,7 @@ int fs_fstat(int fd, stat_t *st)
         st->size   = 0;
         st->inode  = 0;
         st->ctime  = 0;
+        st->atime  = 0;
         st->mtime  = 0;
         st->mode   = 0x2000;   /* S_IFCHR-ish: not a regular file */
         st->type   = DT_CHRDEV;
@@ -1445,6 +1446,21 @@ int fs_utime(const char *path, uint32_t atime, uint32_t mtime)
     if (!fs_drivers[mp->fs_id].ops.utime)
         return -1;
     return fs_drivers[mp->fs_id].ops.utime(mp->fs_private, rel, atime, mtime);
+}
+
+int fs_futime(int fd, uint32_t atime, uint32_t mtime)
+{
+    fd_entry_t *fde = find_fd_entry(fd);
+    if (!fde || !fde->file)
+        return -EBADF;
+
+    open_file_t *file = fde->file;
+    fs_ops_t *ops = fs_get_ops(file->fs_id);
+    if (ops && ops->futime)
+        return ops->futime(file->file_private, atime, mtime);
+    if (file->path[0])
+        return fs_utime(file->path, atime, mtime) < 0 ? -ENOENT : 0;
+    return -ENOSYS;
 }
 
 int fs_chown(const char *path, int uid, int gid)
