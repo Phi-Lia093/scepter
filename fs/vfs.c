@@ -557,6 +557,9 @@ int fs_open(const char *path, int flags, uint32_t mode)
         return -1;
     }
 
+    strncpy(file->path, abs, sizeof(file->path) - 1);
+    file->path[sizeof(file->path) - 1] = '\0';
+
     /* Named pipe?  If the just-opened inode is a FIFO, route its I/O
      * through a shared in-memory pipe instead of the filesystem. */
     fs_ops_t *ops = fs_get_ops(fs_id);

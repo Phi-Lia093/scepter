@@ -26,6 +26,12 @@
 /* select()/poll() wait queue (defined in fs/vfs.c) */
 extern wait_queue_head_t select_wq;
 
+static int copy_path_from_user_errno(const char *user_path, char *out,
+                                     size_t outsz);
+static int resolve_at_path(int dirfd, char *path, size_t n);
+static int at_path_resolve(int dirfd, const char *user_path,
+                           char *out, size_t n);
+
 /* ============================================================================
  * System Call Handlers
  * ============================================================================ */
@@ -36,34 +42,12 @@ extern wait_queue_head_t select_wq;
  * @param flags Linux O_* open flags
  * @return File descriptor on success, -errno on error
  */
-static int sys_open(const char *user_path, int flags, uint32_t mode)
+static int sys_open_kernel(const char *kernel_path, int flags, uint32_t mode)
 {
-    char kernel_path[256];
-
-    /* Validate path pointer (at least 1 byte) */
-    if (!valid_user_pointer(user_path, 1)) {
-        return -EFAULT;
-    }
-
-    /* Copy path string from userspace (with limit) */
-    size_t len = 0;
-    while (len < sizeof(kernel_path) - 1) {
-        if (copy_from_user(&kernel_path[len], &user_path[len], 1) < 0) {
-            return -EFAULT;
-        }
-        if (kernel_path[len] == '\0') {
-            break;
-        }
-        len++;
-    }
-    kernel_path[sizeof(kernel_path) - 1] = '\0';
-
     int kflags = linux_open_flags_to_kernel(flags);
     if (kflags < 0)
         return kflags;
 
-    /* Linux O_CREAT|O_EXCL: fail if the path already exists.  The VFS has no
-     * native exclusive-create flag, so perform the check at the boundary. */
     if ((flags & (LINUX_O_CREAT | LINUX_O_EXCL)) ==
         (LINUX_O_CREAT | LINUX_O_EXCL)) {
         stat_t existing;
@@ -71,26 +55,32 @@ static int sys_open(const char *user_path, int flags, uint32_t mode)
             return -EEXIST;
     }
 
-    /* Permission check: existing files require R_OK / W_OK per the open
-     * mode.  If the file does not exist yet (O_CREAT), fs_access_perm
-     * returns -ENOENT which we allow so the create can proceed. */
-    int need = (kflags & (O_WRONLY | O_RDWR)) ? 2 : 4;   /* W_OK / R_OK */
+    int need = (kflags & (O_WRONLY | O_RDWR)) ? 2 : 4;
     int r = fs_access_perm(kernel_path, need);
     if (r < 0 && r != -ENOENT)
         return r;
 
-    /* Apply the umask to the creation mode (Linux masks in the kernel). */
     mode &= ~current->umask;
 
-    /* Call kernel VFS with internal flags. */
     int fd = fs_open(kernel_path, kflags, mode);
     if (fd < 0) {
-        /* Propagate a specific errno (e.g. FIFO ENXIO); default to ENOENT. */
         if (fd < -1 && fd >= -4095)
             return fd;
         return -ENOENT;
     }
     return fd;
+}
+
+static int sys_open(const char *user_path, int flags, uint32_t mode)
+{
+    char kernel_path[MAX_PATH_LEN];
+    int r = copy_path_from_user_errno(user_path, kernel_path,
+                                      sizeof(kernel_path));
+    if (r < 0)
+        return r;
+    if (kernel_path[0] == '\0')
+        return -ENOENT;
+    return sys_open_kernel(kernel_path, flags, mode);
 }
 
 /**
@@ -352,27 +342,30 @@ static int copy_path_from_user_errno(const char *user_path, char *out,
 
 /* Linux i386 stat64(2)/lstat64(2).  The VFS currently has no symlink-follow
  * distinction for these paths, so both use the same lookup. */
-static int sys_stat64(const char *user_path, struct linux_stat64 *user_stat)
+static int sys_stat64_kernel(const char *kernel_path,
+                             struct linux_stat64 *user_stat)
 {
-    char kernel_path[256];
     stat_t st;
     struct linux_stat64 lst;
 
     if (!user_stat || !valid_user_pointer(user_stat, sizeof(*user_stat)))
         return -EFAULT;
-
-    int r = copy_path_from_user_errno(user_path, kernel_path,
-                                      sizeof(kernel_path));
-    if (r < 0)
-        return r;
-
     if (fs_stat(kernel_path, &st) < 0)
         return -ENOENT;
-
     linux_stat64_from_stat(&lst, &st);
     if (copy_to_user(user_stat, &lst, sizeof(lst)) < 0)
         return -EFAULT;
     return 0;
+}
+
+static int sys_stat64(const char *user_path, struct linux_stat64 *user_stat)
+{
+    char kernel_path[MAX_PATH_LEN];
+    int r = copy_path_from_user_errno(user_path, kernel_path,
+                                      sizeof(kernel_path));
+    if (r < 0)
+        return r;
+    return sys_stat64_kernel(kernel_path, user_stat);
 }
 
 static int sys_fstat64(int fd, struct linux_stat64 *user_stat)
@@ -410,11 +403,10 @@ static int sys_fstatat64(int dirfd, const char *user_path,
         return -ENOENT;
     }
 
-    /* Relative paths through an fd are not wired into the current VFS yet. */
-    if (kernel_path[0] != '/' && dirfd != LINUX_AT_FDCWD)
-        return -ENOSYS;
-
-    return sys_stat64(user_path, user_stat);
+    int rr = resolve_at_path(dirfd, kernel_path, sizeof(kernel_path));
+    if (rr < 0)
+        return rr;
+    return sys_stat64_kernel(kernel_path, user_stat);
 }
 
 static int sys_statx(int dirfd, const char *user_path, int flags,
@@ -445,8 +437,9 @@ static int sys_statx(int dirfd, const char *user_path, int flags,
         return -ENOENT;
     }
 
-    if (kernel_path[0] != '/' && dirfd != LINUX_AT_FDCWD)
-        return -ENOSYS;
+    int rr = resolve_at_path(dirfd, kernel_path, sizeof(kernel_path));
+    if (rr < 0)
+        return rr;
 
     if (fs_stat(kernel_path, &st) < 0)
         return -ENOENT;
@@ -883,16 +876,31 @@ int copy_path_from_user(const char *user_path, char *kernel_path,
     return 0;
 }
 
+static int sys_mkdir_kernel(const char *kernel_path, uint32_t mode)
+{
+    if (mode == 0)
+        mode = 0777;
+    mode &= ~current->umask;
+    if (fs_mkdir(kernel_path, mode) < 0)
+        return -EEXIST;
+    return 0;
+}
+
 static int sys_mkdir(const char *user_path, uint32_t mode)
 {
     char kernel_path[MAX_PATH_LEN];
     if (copy_path_from_user(user_path, kernel_path, sizeof(kernel_path)) < 0)
         return -EFAULT;
-    if (mode == 0)
-        mode = 0777;   /* default permissions when the caller passes 0 */
-    mode &= ~current->umask;
-    if (fs_mkdir(kernel_path, mode) < 0)
-        return -EEXIST;
+    return sys_mkdir_kernel(kernel_path, mode);
+}
+
+static int sys_rmdir_kernel(const char *kernel_path)
+{
+    int r = fs_access_perm(kernel_path, 2);
+    if (r < 0)
+        return r;
+    if (fs_rmdir(kernel_path) < 0)
+        return -ENOENT;
     return 0;
 }
 
@@ -901,10 +909,16 @@ static int sys_rmdir(const char *user_path)
     char kernel_path[MAX_PATH_LEN];
     if (copy_path_from_user(user_path, kernel_path, sizeof(kernel_path)) < 0)
         return -EFAULT;
-    int r = fs_access_perm(kernel_path, 2);   /* W_OK on the directory */
+    return sys_rmdir_kernel(kernel_path);
+}
+
+static int sys_unlink_kernel(const char *kernel_path)
+{
+    int r = fs_access_perm(kernel_path, 2);
     if (r < 0)
         return r;
-    if (fs_rmdir(kernel_path) < 0)
+    r = fs_unlink(kernel_path);
+    if (r < 0)
         return -ENOENT;
     return 0;
 }
@@ -914,11 +928,18 @@ static int sys_unlink(const char *user_path)
     char kernel_path[MAX_PATH_LEN];
     if (copy_path_from_user(user_path, kernel_path, sizeof(kernel_path)) < 0)
         return -EFAULT;
-    int r = fs_access_perm(kernel_path, 2);   /* W_OK on the target */
+    return sys_unlink_kernel(kernel_path);
+}
+
+static int sys_rename_kernel(const char *kernel_old, const char *kernel_new)
+{
+    int r = fs_access_perm(kernel_old, 2);
     if (r < 0)
         return r;
-    r = fs_unlink(kernel_path);
-    if (r < 0)
+    r = fs_access_perm(kernel_new, 2);
+    if (r < 0 && r != -ENOENT)
+        return r;
+    if (fs_rename(kernel_old, kernel_new) < 0)
         return -ENOENT;
     return 0;
 }
@@ -930,15 +951,7 @@ static int sys_rename(const char *user_old, const char *user_new)
         return -EFAULT;
     if (copy_path_from_user(user_new, kernel_new, sizeof(kernel_new)) < 0)
         return -EFAULT;
-    int r = fs_access_perm(kernel_old, 2);   /* W_OK on the source */
-    if (r < 0)
-        return r;
-    r = fs_access_perm(kernel_new, 2);       /* W_OK on the destination */
-    if (r < 0 && r != -ENOENT)
-        return r;
-    if (fs_rename(kernel_old, kernel_new) < 0)
-        return -ENOENT;
-    return 0;
+    return sys_rename_kernel(kernel_old, kernel_new);
 }
 
 static int sys_truncate(const char *user_path, uint32_t length)
@@ -973,15 +986,17 @@ static int sys_truncate(const char *user_path, uint32_t length)
  *                  kernel has no permission model yet, so they behave like F_OK
  * @return 0 on success (file exists), -errno otherwise
  */
+static int sys_access_kernel(const char *kernel_path, int mode)
+{
+    return fs_access_perm(kernel_path, mode & 7);
+}
+
 static int sys_access(const char *user_path, int mode)
 {
     char kernel_path[MAX_PATH_LEN];
-
     if (copy_path_from_user(user_path, kernel_path, sizeof(kernel_path)) < 0)
         return -EFAULT;
-
-    /* F_OK (0) checks existence; R_OK/W_OK/X_OK check permissions. */
-    return fs_access_perm(kernel_path, mode & 7);
+    return sys_access_kernel(kernel_path, mode);
 }
 
 /* Kernel utsname type is declared in kernel/syscall.h; the mutable global
@@ -1382,13 +1397,8 @@ static int sys_fdatasync(int fd)
  * Links / metadata
  * ============================================================================ */
 
-static int sys_link(const char *user_old, const char *user_new)
+static int sys_link_kernel(const char *old_path, const char *new_path)
 {
-    char old_path[MAX_PATH_LEN], new_path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_old, old_path, sizeof(old_path)) < 0)
-        return -EFAULT;
-    if (copy_path_from_user(user_new, new_path, sizeof(new_path)) < 0)
-        return -EFAULT;
     int r = fs_access_perm(old_path, 2);
     if (r < 0)
         return r;
@@ -1397,23 +1407,36 @@ static int sys_link(const char *user_old, const char *user_new)
     return 0;
 }
 
-static int sys_symlink(const char *user_target, const char *user_path)
+static int sys_link(const char *user_old, const char *user_new)
 {
-    char target[MAX_PATH_LEN], path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_target, target, sizeof(target)) < 0)
+    char old_path[MAX_PATH_LEN], new_path[MAX_PATH_LEN];
+    if (copy_path_from_user(user_old, old_path, sizeof(old_path)) < 0)
         return -EFAULT;
-    if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
+    if (copy_path_from_user(user_new, new_path, sizeof(new_path)) < 0)
+        return -EFAULT;
+    return sys_link_kernel(old_path, new_path);
+}
+
+static int sys_symlink_kernel(const char *user_target, const char *path)
+{
+    char target[MAX_PATH_LEN];
+    if (copy_path_from_user(user_target, target, sizeof(target)) < 0)
         return -EFAULT;
     if (fs_symlink(target, path) < 0)
         return -EEXIST;
     return 0;
 }
 
-static int sys_readlink(const char *user_path, char *user_buf, size_t bufsize)
+static int sys_symlink(const char *user_target, const char *user_path)
 {
     char path[MAX_PATH_LEN];
     if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
         return -EFAULT;
+    return sys_symlink_kernel(user_target, path);
+}
+
+static int sys_readlink_kernel(const char *path, char *user_buf, size_t bufsize)
+{
     if (!valid_user_pointer(user_buf, bufsize))
         return -EFAULT;
 
@@ -1427,17 +1450,30 @@ static int sys_readlink(const char *user_path, char *user_buf, size_t bufsize)
     return r;
 }
 
-static int sys_chmod(const char *user_path, uint32_t mode)
+static int sys_readlink(const char *user_path, char *user_buf, size_t bufsize)
 {
     char path[MAX_PATH_LEN];
     if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
         return -EFAULT;
+    return sys_readlink_kernel(path, user_buf, bufsize);
+}
+
+static int sys_chmod_kernel(const char *path, uint32_t mode)
+{
     int r = fs_access_perm(path, 2);
     if (r < 0)
         return r;
     if (fs_chmod(path, mode) < 0)
         return -ENOENT;
     return 0;
+}
+
+static int sys_chmod(const char *user_path, uint32_t mode)
+{
+    char path[MAX_PATH_LEN];
+    if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
+        return -EFAULT;
+    return sys_chmod_kernel(path, mode);
 }
 
 static int sys_fchmod(int fd, uint32_t mode)
@@ -1447,14 +1483,29 @@ static int sys_fchmod(int fd, uint32_t mode)
     return 0;
 }
 
+static int sys_mknod_kernel(const char *path, uint32_t mode, uint32_t dev)
+{
+    if (fs_mknod(path, mode, dev) < 0)
+        return -EPERM;
+    return 0;
+}
+
 static int sys_mknod(const char *user_path, uint32_t mode, uint32_t dev)
 {
     char path[MAX_PATH_LEN];
     if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
         return -EFAULT;
-    if (fs_mknod(path, mode, dev) < 0)
-        return -EPERM;
-    return 0;
+    return sys_mknod_kernel(path, mode, dev);
+}
+
+static int sys_mknodat(int dirfd, const char *user_path,
+                       uint32_t mode, uint32_t dev)
+{
+    char path[MAX_PATH_LEN];
+    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    return sys_mknod_kernel(path, mode, dev);
 }
 
 /* ============================================================================
@@ -1842,8 +1893,9 @@ static int sys_utimensat(int dirfd, const char *user_path, void *user_times,
         return r;
     if (path[0] == '\0')
         return -ENOENT;
-    if (path[0] != '/' && dirfd != LINUX_AT_FDCWD)
-        return -ENOSYS;
+    int rr = resolve_at_path(dirfd, path, sizeof(path));
+    if (rr < 0)
+        return rr;
 
     if (user_times) {
         struct linux_timespec32 ts[2];
@@ -1869,78 +1921,116 @@ static int sys_utimensat(int dirfd, const char *user_path, void *user_times,
     return 0;
 }
 
+static int sys_futimesat(int dirfd, const char *user_path, void *user_times)
+{
+    char path[MAX_PATH_LEN];
+    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    return sys_utimes_kernel(path, user_times);
+}
+
 /* ============================================================================
  * Linux *at path calls
  *
- * The current VFS resolves absolute paths and AT_FDCWD relative paths.  For
- * a relative path through a directory fd the syscalls return -ENOSYS rather
- * than silently resolving it against the wrong directory.
+ * Directory-fd relative paths are converted to an absolute path using the
+ * open_file_t path saved at open time, then resolved by the VFS.
  * ============================================================================ */
 
-static int at_path_ok(int dirfd, const char *user_path, char *out, size_t n)
+static int resolve_at_path(int dirfd, char *path, size_t n)
+{
+    if (path[0] == '/' || dirfd == LINUX_AT_FDCWD)
+        return 0;
+
+    open_file_t *df = fs_get_file(dirfd);
+    if (!df)
+        return -EBADF;
+    stat_t st;
+    if (fs_fstat(dirfd, &st) < 0)
+        return -EBADF;
+    if (st.type != DT_DIR)
+        return -ENOTDIR;
+    if (df->path[0] != '/')
+        return -ENOENT;
+
+    size_t dl = strlen(df->path);
+    size_t pl = strlen(path);
+    if (dl + 1 + pl + 1 > n)
+        return -ENAMETOOLONG;
+    char combined[MAX_PATH_LEN];
+    if (dl + 1 + pl + 1 > sizeof(combined))
+        return -ENAMETOOLONG;
+    memcpy(combined, df->path, dl);
+    if (dl == 0 || combined[dl - 1] != '/')
+        combined[dl++] = '/';
+    memcpy(combined + dl, path, pl + 1);
+    strcpy(path, combined);
+    return 0;
+}
+
+static int at_path_resolve(int dirfd, const char *user_path,
+                           char *out, size_t n)
 {
     int r = copy_path_from_user_errno(user_path, out, n);
     if (r < 0)
         return r;
     if (out[0] == '\0')
         return -ENOENT;
-    if (out[0] != '/' && dirfd != LINUX_AT_FDCWD)
-        return -ENOSYS;
-    return 0;
+    return resolve_at_path(dirfd, out, n);
 }
 
 static int sys_openat(int dirfd, const char *user_path, int flags,
                       uint32_t mode)
 {
     char path[MAX_PATH_LEN];
-    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    return sys_open(user_path, flags, mode);
+    return sys_open_kernel(path, flags, mode);
 }
 
 static int sys_mkdirat(int dirfd, const char *user_path, uint32_t mode)
 {
     char path[MAX_PATH_LEN];
-    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    return sys_mkdir(user_path, mode);
+    return sys_mkdir_kernel(path, mode);
 }
 
 static int sys_fchownat(int dirfd, const char *user_path, uint32_t uid,
                         uint32_t gid, int flags)
 {
     char path[MAX_PATH_LEN];
-    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
     (void)flags;
-    return sys_chown(user_path, uid, gid);
+    return sys_chown_kernel(path, uid, gid);
 }
 
 static int sys_unlinkat(int dirfd, const char *user_path, int flags)
 {
     char path[MAX_PATH_LEN];
-    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
     if (flags & LINUX_AT_REMOVEDIR)
-        return sys_rmdir(user_path);
-    return sys_unlink(user_path);
+        return sys_rmdir_kernel(path);
+    return sys_unlink_kernel(path);
 }
 
 static int sys_renameat(int olddirfd, const char *user_old,
                         int newdirfd, const char *user_new)
 {
     char oldp[MAX_PATH_LEN], newp[MAX_PATH_LEN];
-    int r = at_path_ok(olddirfd, user_old, oldp, sizeof(oldp));
+    int r = at_path_resolve(olddirfd, user_old, oldp, sizeof(oldp));
     if (r < 0)
         return r;
-    r = at_path_ok(newdirfd, user_new, newp, sizeof(newp));
+    r = at_path_resolve(newdirfd, user_new, newp, sizeof(newp));
     if (r < 0)
         return r;
-    return sys_rename(user_old, user_new);
+    return sys_rename_kernel(oldp, newp);
 }
 
 static int sys_renameat2(int olddirfd, const char *user_old,
@@ -1955,56 +2045,56 @@ static int sys_linkat(int olddirfd, const char *user_old,
                       int newdirfd, const char *user_new, int flags)
 {
     char oldp[MAX_PATH_LEN], newp[MAX_PATH_LEN];
-    int r = at_path_ok(olddirfd, user_old, oldp, sizeof(oldp));
+    int r = at_path_resolve(olddirfd, user_old, oldp, sizeof(oldp));
     if (r < 0)
         return r;
-    r = at_path_ok(newdirfd, user_new, newp, sizeof(newp));
+    r = at_path_resolve(newdirfd, user_new, newp, sizeof(newp));
     if (r < 0)
         return r;
     (void)flags;
-    return sys_link(user_old, user_new);
+    return sys_link_kernel(oldp, newp);
 }
 
 static int sys_symlinkat(const char *user_target, int newdirfd,
                          const char *user_path)
 {
     char path[MAX_PATH_LEN];
-    int r = at_path_ok(newdirfd, user_path, path, sizeof(path));
+    int r = at_path_resolve(newdirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    return sys_symlink(user_target, user_path);
+    return sys_symlink_kernel(user_target, path);
 }
 
 static int sys_readlinkat(int dirfd, const char *user_path, char *user_buf,
                           size_t bufsize)
 {
     char path[MAX_PATH_LEN];
-    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    return sys_readlink(user_path, user_buf, bufsize);
+    return sys_readlink_kernel(path, user_buf, bufsize);
 }
 
 static int sys_fchmodat(int dirfd, const char *user_path, uint32_t mode,
                         int flags)
 {
     char path[MAX_PATH_LEN];
-    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
     (void)flags;
-    return sys_chmod(user_path, mode);
+    return sys_chmod_kernel(path, mode);
 }
 
 static int sys_faccessat(int dirfd, const char *user_path, int mode,
                          int flags)
 {
     char path[MAX_PATH_LEN];
-    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
     (void)flags;
-    return sys_access(user_path, mode);
+    return sys_access_kernel(path, mode);
 }
 
 /* ============================================================================
@@ -2064,6 +2154,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_MKNOD:
             return sys_mknod((const char *)arg1, arg2, arg3);
+
+        case SYS_MKNODAT:
+            return sys_mknodat((int)arg1, (const char *)arg2, arg3, arg4);
 
         case SYS_CHMOD:
             return sys_chmod((const char *)arg1, arg2);
@@ -2514,6 +2607,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_UTIMES:
             return sys_utimes((const char *)arg1, (void *)arg2);
+
+        case SYS_FUTIMESAT:
+            return sys_futimesat((int)arg1, (const char *)arg2, (void *)arg3);
 
         case SYS_UTIMENSAT:
             return sys_utimensat((int)arg1, (const char *)arg2,

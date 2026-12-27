@@ -234,6 +234,14 @@ win.
   wait queue, so signal waits and `nanosleep` react without waiting for the
   next tick. A dynamic musl test passed `sigwaitinfo`, a 30 ms timeout on an
   empty set and `sigwait`.
+- Directory-fd `*at` resolution works. `open_file_t` records the resolved
+  absolute path when a file is opened, and the `*at` wrappers resolve relative
+  paths against the dirfd's path (rejecting non-directory fds with `ENOTDIR`).
+  `openat`, `fstatat`, `statx`, `utimensat`, `mkdirat`, `mknodat`,
+  `fchownat`, `unlinkat`, `renameat`, `linkat`, `symlinkat`, `readlinkat`,
+  `fchmodat`, `faccessat` and `futimesat` were exercised through a directory
+  fd on ext2, including dot-dot traversal, hard links, symlinks, FIFOs and
+  timestamp updates.
 
 ### 2.2 Not done yet
 
@@ -242,8 +250,8 @@ win.
 - Some time64 compatibility calls (`clock_nanosleep_time64`,
   `utimensat_time64`) are stubs that return `ENOSYS`; normal values use the
   32-bit fallback. They need real implementations for post-2038 timestamps.
-- Relative `*at` resolution through a non-`AT_FDCWD` directory fd, `mknodat`,
-  `futimesat` and many other Linux syscalls are still missing.
+- Some less-common Linux syscalls and the socket/thread/session subsystems
+  remain unimplemented.
 - `SA_RESTART` is accepted but interrupted syscalls still return `EINTR`; there
   is no signal-driven syscall restart path yet.
 - Syscall failure paths for signal delivery (`rt_sigreturn` with a malformed
@@ -587,9 +595,8 @@ current `init`/coreutils.
 
 ## 8. Immediate next actions
 
-1. Finish the remaining Linux ABI: relative `*at` through a directory fd,
-   and controlling-terminal/session semantics
-   (`TIOCSCTTY`/`SIGTTIN`/`SIGTTOU`).
+1. Finish the remaining Linux ABI: controlling-terminal/session semantics
+   (`TIOCSCTTY`/`SIGTTIN`/`SIGTTOU`) and `SA_RESTART`.
 2. Expand shared-library coverage beyond the single `dlopen`/`dlsym` test,
    including partial `munmap` and `MAP_FIXED` interactions.
 3. Make the remaining old 16-bit uid/gid and `set*` compatibility calls

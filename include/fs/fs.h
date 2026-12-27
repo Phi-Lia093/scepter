@@ -200,6 +200,7 @@ typedef struct open_file {
     void        *fs_private;    /* filesystem-level mount data             */
     void        *file_private;  /* file-specific data (inode, etc.)        */
     uint32_t     offset;        /* current read/write position (SHARED!)   */
+    char         path[MAX_PATH_LEN]; /* resolved absolute path when opened  */
     int          flags;         /* open flags (O_RDONLY, etc.)             */
     int          owner;         /* F_SETOWN owner pid (SIGIO not yet sent) */
     int          refcount;      /* number of fd_entry's referencing this   */

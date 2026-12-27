@@ -14,6 +14,7 @@
 int sys_time(int *user_tloc);
 int sys_settimeofday(struct timeval *user_tv, void *user_tz);
 int sys_utimes(const char *user_path, void *user_times);
+int sys_utimes_kernel(const char *path, void *user_times);
 int sys_clock_nanosleep(int clockid, int flags, void *user_rqtp, void *user_rmtp);
 
 /* ---- Scheduling ---- */
@@ -73,6 +74,7 @@ int sys_setfsgid(uint32_t gid);
 int sys_getgroups(int size, void *user_list);
 int sys_setgroups(int size, void *user_list);
 int sys_chown(const char *user_path, uint32_t uid, uint32_t gid);
+int sys_chown_kernel(const char *path, uint32_t uid, uint32_t gid);
 int sys_lchown(const char *user_path, uint32_t uid, uint32_t gid);
 int sys_fchown(int fd, uint32_t uid, uint32_t gid);
 

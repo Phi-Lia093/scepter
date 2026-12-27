@@ -124,16 +124,8 @@ int sys_settimeofday(struct timeval *user_tv, void *user_tz)
 }
 
 /* sys_utimes - Set atime/mtime with a pair of timevals (NULL = now). */
-int sys_utimes(const char *user_path, void *user_times)
+int sys_utimes_kernel(const char *path, void *user_times)
 {
-    if (!valid_user_pointer(user_path, 1))
-        return -EFAULT;
-
-    char path[MAX_PATH_LEN];
-    extern int copy_path_from_user(const char *user, char *kern, size_t n);
-    if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
-        return -EFAULT;
-
     uint32_t atime, mtime;
     if (user_times) {
         if (!valid_user_pointer(user_times, 2 * sizeof(struct timeval)))
@@ -151,6 +143,18 @@ int sys_utimes(const char *user_path, void *user_times)
     if (fs_utime(path, atime, mtime) < 0)
         return -EINVAL;
     return 0;
+}
+
+int sys_utimes(const char *user_path, void *user_times)
+{
+    if (!valid_user_pointer(user_path, 1))
+        return -EFAULT;
+
+    char path[MAX_PATH_LEN];
+    extern int copy_path_from_user(const char *user, char *kern, size_t n);
+    if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
+        return -EFAULT;
+    return sys_utimes_kernel(path, user_times);
 }
 
 /* sys_clock_nanosleep - Sleep on a clock.  Only CLOCK_REALTIME and
@@ -870,19 +874,24 @@ int sys_setgroups(int size, void *user_list)
     return 0;
 }
 
-int sys_chown(const char *user_path, uint32_t uid, uint32_t gid)
+int sys_chown_kernel(const char *path, uint32_t uid, uint32_t gid)
 {
     if (current->euid != 0)
         return -EPERM;
+    int ruid = (uid == 0xFFFFFFFFU) ? -1 : (int)uid;
+    int rgid = (gid == 0xFFFFFFFFU) ? -1 : (int)gid;
+    return fs_chown(path, ruid, rgid);
+}
+
+int sys_chown(const char *user_path, uint32_t uid, uint32_t gid)
+{
     extern int copy_path_from_user(const char *user, char *kern, size_t n);
     char path[MAX_PATH_LEN];
     if (!valid_user_pointer(user_path, 1))
         return -EFAULT;
     if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
         return -EFAULT;
-    int ruid = (uid == 0xFFFFFFFFU) ? -1 : (int)uid;
-    int rgid = (gid == 0xFFFFFFFFU) ? -1 : (int)gid;
-    return fs_chown(path, ruid, rgid);
+    return sys_chown_kernel(path, uid, gid);
 }
 
 int sys_lchown(const char *user_path, uint32_t uid, uint32_t gid)
