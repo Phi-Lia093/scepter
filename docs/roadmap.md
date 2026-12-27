@@ -114,7 +114,14 @@ win.
 - `python tools/build_musl.py` reproducibly builds the static and shared i486
   musl sysroot (including the response-file workarounds, compiler runtime
   helpers, `libc.so` and `/lib/ld-musl-i386.so.1`).
-- The ELF loader now creates non-overlapping page-granular code VMAs from the
+- The kernel loads `ET_DYN` executables and `PT_INTERP` interpreters, supplies
+  `AT_BASE` and `AT_ENTRY`, and a dynamically linked musl test passed `stat`,
+  directory iteration, `fork`/`wait`, and a 1 MiB `malloc` under Scepter.
+  The interpreter is loaded at `0xB0000000`.
+- `MAP_FIXED`, VMA splitting for partial `mprotect`/`munmap`, and partial
+  unmapping are implemented. This fixed an interpreter RELRO protection bug that
+  made a libc data page read-only across `fork`.
+- The ELF loader creates non-overlapping page-granular code VMAs from the
   per-page union of segment permissions. This fixed a COW fault on a `.bss` page
   shared with the preceding read-only segment.
 - The default custom image still builds and boots to the shell.
@@ -124,8 +131,10 @@ win.
 - The default build still uses the custom crt/libc and its private ABI.
 - Linux `openat`, termios, signal action/restorer, time64/statx and many other
   Linux syscalls are still missing or private.
-- Dynamic `ET_DYN`/`PT_INTERP` loading and the musl interpreter are not
-  implemented.
+- Dynamic loading has only been exercised with the interpreter/libc itself;
+  loading additional file-backed shared libraries is not yet tested. File-backed
+  VMA lifetime (holding the backing open file across fd close) still needs
+  hardening.
 - The boot loader still uses FAT16 and stage 2 still reads a file.
 - No per-task FPU or SSE state is saved.
 - The buddy allocator manages at most `min(RAM/4, 896 MiB)`.
@@ -457,15 +466,16 @@ current `init`/coreutils.
 
 ## 8. Immediate next actions
 
-1. Implement the Linux i386 UAPI translation layer, starting with open flags,
-   `stat64`/`fstatat64`, `getdents64` and the Linux clock/time64 path.
-2. Implement the remaining syscalls needed by static musl, then build and test
-   dynamic musl (`ET_DYN`, `PT_INTERP`, shared `libc.so`).
-3. Start the raw boot redesign in parallel: control-block format, image-builder
+1. Finish the remaining Linux ABI: `openat`/`*at` paths, Linux signal action and
+   restorer frames, termios/tty process groups, and time64/statx metadata.
+2. Harden file-backed VMA lifetime and test additional shared libraries beyond
+   the interpreter/libc. Verify `MAP_FIXED` and partial `munmap` under that use.
+3. Build dynamic musl `init` and the surviving coreutils, then replace the
+   default custom userland; drop `ifconfig`, `ping` and `beep`; adapt the
+   terminal users.
+4. Start the raw boot redesign in parallel: control-block format, image-builder
    changes, stage 2 without FAT16, A/B slots and the boot manager.
-4. Implement x87/SSE context save/restore and the 486SX/no-FPU policy.
-5. Replace the default userland with musl `init` and the surviving coreutils;
-   drop `ifconfig`, `ping` and `beep`; adapt the terminal users.
+5. Implement x87/SSE context save/restore and the 486SX/no-FPU policy.
 6. Keep the 386 rejection guard and CPU detection; test only the 486-and-later
    QEMU matrix.
 7. After Milestone 1, begin the correctness foundation in section 5.1.
