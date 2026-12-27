@@ -129,15 +129,6 @@ int sys_execve(const char *path, char **argv, char **envp);
 int sys_chdir(const char *path);
 
 /**
- * sys_getdents - Read directory entries
- * @param fd   Directory file descriptor
- * @param buf  User buffer for dirent_t array
- * @param count Maximum number of entries to read
- * @return Number of entries filled, 0 at end, -1 on error
- */
-int sys_getdents(int fd, dirent_t *buf, unsigned int count);
-
-/**
  * sys_getdents64 - Read directory entries in Linux getdents64(2) format.
  * @param fd     Directory file descriptor
  * @param buf    User destination buffer

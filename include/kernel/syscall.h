@@ -47,7 +47,6 @@
 #define SYS_NICE    34   /* Adjust the calling process's priority */
 
 /* ---- Signals / time / memory (35..60) ---- */
-#define SYS_NANOSLEEP 35  /* Sleep for specified time (legacy private number) */
 #define SYS_NANOSLEEP_LINUX 162  /* Linux i386 nanosleep(2) */
 #define SYS_SYNC    36   /* Flush all pending disk writes */
 #define SYS_KILL    37   /* Send a signal to a process */
@@ -60,7 +59,6 @@
 #define SYS_BRK     45
 #define SYS_SETGID  46   /* Set real + effective group id */
 #define SYS_GETGID  47   /* Get real group id */
-#define SYS_SIGNAL  48   /* Install a signal handler */
 #define SYS_GETEUID 49   /* Get effective user id */
 #define SYS_GETEGID 50   /* Get effective group id */
 
@@ -69,6 +67,16 @@
 #define SYS_GETGID32  200
 #define SYS_GETEUID32 201
 #define SYS_GETEGID32 202
+
+/* Linux i386 32-bit set/reserved identity calls. */
+#define SYS_SETREUID32  203
+#define SYS_SETREGID32  204
+#define SYS_SETRESUID32 208
+#define SYS_GETRESUID32 209
+#define SYS_SETRESGID32 210
+#define SYS_GETRESGID32 211
+#define SYS_SETUID32    213
+#define SYS_SETGID32    214
 #define SYS_UMOUNT2 52   /* Unmount with flags */
 #define SYS_IOCTL   54   /* I/O control */
 #define SYS_FCNTL   55   /* File control (fcntl) */
@@ -81,11 +89,9 @@
 #define SYS_GETPPID 64   /* Get parent process ID */
 #define SYS_GETPGRP 65   /* Get process group of calling process */
 #define SYS_SETSID  66   /* Create a new session */
-#define SYS_SIGACTION 67 /* Install a signal handler (POSIX) */
+
 #define SYS_SETREUID 70  /* Set real + effective user id (separately) */
 #define SYS_SETREGID 71  /* Set real + effective group id (separately) */
-#define SYS_SIGSUSPEND 72 /* Wait for a signal */
-#define SYS_SIGPENDING 73 /* Examine pending signals */
 
 /* ---- Hostname / rlimits / time (74..79) ---- */
 #define SYS_SETHOSTNAME 74   /* Set the hostname */
@@ -105,7 +111,7 @@
 #define SYS_REBOOT   88      /* Reboot / power off */
 
 /* ---- Memory (90..97) ---- */
-#define SYS_MMAP     90     /* Old 32-bit mmap (6 args, offset in bytes) */
+/* Linux mmap2 (192) is the user-visible mapping call. */
 #define SYS_MUNMAP   91
 #define SYS_TRUNCATE 92     /* Truncate a file by path */
 #define SYS_FTRUNCATE 93    /* Truncate an open file */
@@ -115,15 +121,10 @@
 #define SYS_SETPRIORITY 97  /* Set scheduling priority (nice) */
 
 /* ---- Filesystem stats (99..100) ---- */
-#define SYS_STATFS   99     /* Get filesystem statistics by path (legacy) */
-#define SYS_FSTATFS  100    /* Get filesystem statistics by fd (legacy) */
 
 /* ---- Timers / stat (104..108) ---- */
 #define SYS_SETITIMER 104   /* Set an interval timer */
 #define SYS_GETITIMER 105   /* Get an interval timer */
-#define SYS_STAT     106    /* Get file status by path (private legacy) */
-#define SYS_LSTAT    107    /* Stat without following symlinks */
-#define SYS_FSTAT    108    /* Get file status by fd (private legacy) */
 
 /* ---- wait4 / sync (114..126) ---- */
 #define SYS_WAIT4    114    /* Wait with rusage (4 args) */
@@ -132,7 +133,6 @@
 #define SYS_SETDOMAINNAME 121 /* Set the NIS domain name */
 #define SYS_UNAME    122    /* Get system name information */
 #define SYS_MPROTECT 125    /* Change protection on a memory region */
-#define SYS_SIGPROCMASK 126 /* Examine/change blocked signals */
 
 /* ---- getpgid / fchdir (132..133) ---- */
 #define SYS_GETPGID  132    /* Get process group id */
@@ -151,7 +151,6 @@
 #define SYS_SETFSGID 139    /* Set filesystem group id */
 
 /* ---- getdents / readv (141..148) ---- */
-#define SYS_GETDENTS 141    /* Read directory entries (private legacy) */
 #define SYS_READV    145    /* Vector read */
 #define SYS_WRITEV   146    /* Vector write */
 #define SYS_GETSID   147    /* Get session id */

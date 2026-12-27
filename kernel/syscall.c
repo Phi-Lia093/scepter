@@ -332,73 +332,6 @@ static int sys_getcwd(char *user_buf, size_t size)
     return 0;
 }
 
-/**
- * sys_stat - Get file status by path
- * @param user_path User pointer to path string
- * @param user_stat User pointer to stat structure
- * @return 0 on success, -1 on error
- */
-static int sys_stat(const char *user_path, stat_t *user_stat)
-{
-    char kernel_path[256];
-    stat_t kernel_stat;
-    
-    /* Validate pointers */
-    if (!valid_user_pointer(user_path, 1)) {
-        return -EFAULT;
-    }
-    
-    if (!valid_user_pointer(user_stat, sizeof(stat_t))) {
-        return -EFAULT;
-    }
-    
-    /* Copy path string from userspace */
-    size_t len = 0;
-    while (len < sizeof(kernel_path) - 1) {
-        if (copy_from_user(&kernel_path[len], &user_path[len], 1) < 0) {
-            return -EFAULT;
-        }
-        if (kernel_path[len] == '\0') {
-            break;
-        }
-        len++;
-    }
-    kernel_path[sizeof(kernel_path) - 1] = '\0';
-    
-    /* Call VFS stat */
-    if (fs_stat(kernel_path, &kernel_stat) < 0) {
-        return -ENOENT;
-    }
-    
-    /* Copy result to userspace */
-    if (copy_to_user(user_stat, &kernel_stat, sizeof(stat_t)) < 0) {
-        return -EFAULT;
-    }
-    
-    return 0;
-}
-
-/**
- * sys_fstat - Get file status by file descriptor
- * @param fd File descriptor
- * @param user_stat User pointer to stat structure
- * @return 0 on success, -1 on error
- */
-static int sys_fstat(int fd, stat_t *user_stat)
-{
-    if (!user_stat || !valid_user_pointer(user_stat, sizeof(stat_t))) {
-        return -EFAULT;
-    }
-
-    stat_t st;
-    if (fs_fstat(fd, &st) < 0)
-        return -EBADF;
-
-    if (copy_to_user(user_stat, &st, sizeof(st)) < 0)
-        return -EFAULT;
-    return 0;
-}
-
 /* Copy a NUL-terminated path from userspace into a kernel buffer, returning
  * an errno rather than the legacy helper's -1. */
 static int copy_path_from_user_errno(const char *user_path, char *out,
@@ -1494,13 +1427,6 @@ static int sys_readlink(const char *user_path, char *user_buf, size_t bufsize)
     return r;
 }
 
-static int sys_lstat(const char *user_path, stat_t *user_stat)
-{
-    /* Symlinks are not followed anywhere in this kernel yet, so lstat
-     * and stat behave identically. */
-    return sys_stat(user_path, user_stat);
-}
-
 static int sys_chmod(const char *user_path, uint32_t mode)
 {
     char path[MAX_PATH_LEN];
@@ -2164,6 +2090,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_umount((const char *)arg1);
 
         case SYS_SETUID:
+        case SYS_SETUID32:
             return sys_setuid(arg1);
 
         case SYS_GETUID:
@@ -2179,7 +2106,6 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_NICE:
             return sys_nice((int)arg1);
 
-        case SYS_NANOSLEEP:
         case SYS_NANOSLEEP_LINUX:
             return sys_nanosleep((timespec_t *)arg1, (timespec_t *)arg2);
 
@@ -2211,14 +2137,12 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_brk(arg1);
 
         case SYS_SETGID:
+        case SYS_SETGID32:
             return sys_setgid(arg1);
 
         case SYS_GETGID:
         case SYS_GETGID32:
             return sys_getgid();
-
-        case SYS_SIGNAL:
-            return sys_signal((int)arg1, (uint32_t)arg2);
 
         case SYS_GETEUID:
         case SYS_GETEUID32:
@@ -2256,28 +2180,20 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_SETSID:
             return sys_setsid();
 
-        case SYS_SIGACTION:
-            return sys_sigaction((int)arg1, (sigaction_t *)arg2,
-                                 (sigaction_t *)arg3);
-
         case SYS_RT_SIGACTION:
             return sys_rt_sigaction((int)arg1, (const void *)arg2,
                                     (void *)arg3, (uint32_t)arg4);
 
         case SYS_SETREUID:
+        case SYS_SETREUID32:
             return sys_setreuid(arg1, arg2);
 
         case SYS_SETREGID:
+        case SYS_SETREGID32:
             return sys_setregid(arg1, arg2);
-
-        case SYS_SIGSUSPEND:
-            return sys_sigsuspend((sigset_t *)arg1);
 
         case SYS_PAUSE:
             return sys_pause();
-
-        case SYS_SIGPENDING:
-            return sys_sigpending((sigset_t *)arg1);
 
         case SYS_SETHOSTNAME:
             return sys_sethostname((const char *)arg1, (int)arg2);
@@ -2325,10 +2241,6 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_REBOOT:
             return sys_reboot(arg1, arg2, arg3, (void *)arg4);
 
-        case SYS_MMAP:
-            return sys_mmap(arg1, (size_t)arg2, (int)arg3,
-                            (int)arg4, (int)arg5, arg6);
-
         /* Linux i386 mmap2: the 6th argument is a page-granular offset. */
         case SYS_MMAP2:
             return sys_mmap(arg1, (size_t)arg2, (int)arg3,
@@ -2355,12 +2267,6 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_SETPRIORITY:
             return sys_setpriority((int)arg1, (int)arg2, (int)arg3);
 
-        case SYS_STATFS:
-            return sys_statfs((const char *)arg1, (void *)arg2);
-
-        case SYS_FSTATFS:
-            return sys_fstatfs((int)arg1, (void *)arg2);
-
         case SYS_STATFS64:
             return sys_statfs64((const char *)arg1, (size_t)arg2,
                                 (struct linux_statfs64 *)arg3);
@@ -2375,15 +2281,6 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_GETITIMER:
             return sys_getitimer((int)arg1, (struct itimerval_k *)arg2);
-
-        case SYS_STAT:
-            return sys_stat((const char *)arg1, (stat_t *)arg2);
-
-        case SYS_LSTAT:
-            return sys_lstat((const char *)arg1, (stat_t *)arg2);
-
-        case SYS_FSTAT:
-            return sys_fstat((int)arg1, (stat_t *)arg2);
 
         case SYS_STAT64:
             return sys_stat64((const char *)arg1,
@@ -2468,10 +2365,6 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_MPROTECT:
             return sys_mprotect(arg1, (size_t)arg2, (int)arg3);
 
-        case SYS_SIGPROCMASK:
-            return sys_sigprocmask((int)arg1, (sigset_t *)arg2,
-                                   (sigset_t *)arg3);
-
         case SYS_RT_SIGPROCMASK:
             return sys_rt_sigprocmask((int)arg1, (void *)arg2,
                                       (void *)arg3, (uint32_t)arg4);
@@ -2503,9 +2396,6 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_SETFSGID:
             return sys_setfsgid(arg1);
-
-        case SYS_GETDENTS:
-            return sys_getdents((int)arg1, (dirent_t *)arg2, (unsigned int)arg3);
 
         case SYS_GETDENTS64:
             return sys_getdents64((int)arg1, (void *)arg2, (unsigned int)arg3);
@@ -2648,15 +2538,19 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_close_range(arg1, arg2, (int)arg3);
 
         case SYS_SETRESUID:
+        case SYS_SETRESUID32:
             return sys_setresuid(arg1, arg2, arg3);
 
         case SYS_GETRESUID:
+        case SYS_GETRESUID32:
             return sys_getresuid((void *)arg1, (void *)arg2, (void *)arg3);
 
         case SYS_SETRESGID:
+        case SYS_SETRESGID32:
             return sys_setresgid(arg1, arg2, arg3);
 
         case SYS_GETRESGID:
+        case SYS_GETRESGID32:
             return sys_getresgid((void *)arg1, (void *)arg2, (void *)arg3);
 
         case SYS_CHOWN:

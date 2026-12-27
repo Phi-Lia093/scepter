@@ -3,8 +3,8 @@
  *
  * A small, self-contained signal subsystem:
  *   - task_struct carries pending/blocked masks and a per-signal action table
- *   - sys_signal()/sys_sigaction() install dispositions (SIG_DFL/SIG_IGN or a
- *     user function), including the POSIX sa_mask / SA_* flags
+ *   - rt_sigaction()/rt_sigprocmask() install dispositions and masks using
+ *     the Linux i386 ABI, including SA_* flags and user restorers
  *   - sys_kill()/send_signal() set the pending bit on a task (or a whole
  *     process group); SIGCONT resumes a stopped task
  *   - do_signal() is called at syscall-return and interrupt-return to user
@@ -88,68 +88,6 @@ static int sig_default_stops(int sig)
  * ============================================================================ */
 
 /**
- * sys_signal - Install a handler for a signal (or SIG_DFL/SIG_IGN).
- */
-int sys_signal(int signum, uint32_t handler)
-{
-    if (signum < 1 || signum >= NSIG)
-        return -EINVAL;
-    /* SIGKILL and SIGSTOP can never be caught or ignored */
-    if (signum == SIGKILL || signum == SIGSTOP)
-        return -EINVAL;
-
-    task_struct_t *task = current;
-    uint32_t old = task->sig_handlers[signum];
-    task->sig_handlers[signum] = handler;
-    task->sig_hmask[signum]    = 0;
-    task->sig_hflags[signum]   = 0;
-    task->sig_restorer[signum] = 0;
-    return (int)old;
-}
-
-/**
- * sys_sigaction - Install a signal handler with POSIX semantics.
- */
-int sys_sigaction(int signum, sigaction_t *user_new, sigaction_t *user_old)
-{
-    if (signum < 1 || signum >= NSIG)
-        return -EINVAL;
-    if (signum == SIGKILL || signum == SIGSTOP)
-        return -EINVAL;
-
-    task_struct_t *task = current;
-
-    /* Write the old action first (Linux semantics: old is filled even if
-     * the new action turns out to be invalid). */
-    if (user_old) {
-        if (!valid_user_pointer(user_old, sizeof(sigaction_t)))
-            return -EFAULT;
-        sigaction_t old;
-        old.sa_handler  = task->sig_handlers[signum];
-        old.sa_mask     = task->sig_hmask[signum];
-        old.sa_flags    = task->sig_hflags[signum];
-        old.sa_restorer = task->sig_restorer[signum];
-        if (copy_to_user(user_old, &old, sizeof(old)) < 0)
-            return -EFAULT;
-    }
-
-    if (user_new) {
-        if (!valid_user_pointer(user_new, sizeof(sigaction_t)))
-            return -EFAULT;
-        sigaction_t n;
-        if (copy_from_user(&n, user_new, sizeof(n)) < 0)
-            return -EFAULT;
-
-        /* SIG_DFL/SIG_IGN or a valid user-space handler address. */
-        task->sig_handlers[signum] = n.sa_handler;
-        task->sig_hmask[signum]    = n.sa_mask;
-        task->sig_hflags[signum]   = n.sa_flags;
-        task->sig_restorer[signum] = n.sa_restorer;
-    }
-    return 0;
-}
-
-/**
  * Linux i386 rt_sigaction(2).  musl installs SA_RESTORER and passes a
  * 20-byte k_sigaction; the mask is 64-bit in the syscall even though this
  * kernel currently represents 32 signals.
@@ -194,49 +132,6 @@ int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
     return 0;
 }
 
-/**
- * sys_sigprocmask - Examine / change the blocked signal mask.
- */
-int sys_sigprocmask(int how, sigset_t *user_new, sigset_t *user_old)
-{
-    task_struct_t *task = current;
-
-    if (user_old) {
-        if (!valid_user_pointer(user_old, sizeof(sigset_t)))
-            return -EFAULT;
-        if (copy_to_user(user_old, &task->blocked, sizeof(sigset_t)) < 0)
-            return -EFAULT;
-    }
-
-    if (!user_new)
-        return 0;   /* query only */
-
-    if (!valid_user_pointer(user_new, sizeof(sigset_t)))
-        return -EFAULT;
-
-    sigset_t new;
-    if (copy_from_user(&new, user_new, sizeof(new)) < 0)
-        return -EFAULT;
-
-    /* SIGKILL and SIGSTOP can never be blocked. */
-    new &= ~((1u << SIGKILL) | (1u << SIGSTOP));
-
-    switch (how) {
-        case SIG_BLOCK:
-            task->blocked |= new;
-            break;
-        case SIG_UNBLOCK:
-            task->blocked &= ~new;
-            break;
-        case SIG_SETMASK:
-            task->blocked = new;
-            break;
-        default:
-            return -EINVAL;
-    }
-    return 0;
-}
-
 int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
                        uint32_t sigsetsize)
 {
@@ -277,22 +172,6 @@ int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
     return 0;
 }
 
-/**
- * sys_sigpending - Examine pending (not-yet-delivered) signals.
- * POSIX: returns the set of signals that are pending AND blocked from
- * delivery (i.e. waiting for the block to be lifted).
- */
-int sys_sigpending(sigset_t *user_set)
-{
-    if (!user_set || !valid_user_pointer(user_set, sizeof(sigset_t)))
-        return -EFAULT;
-
-    sigset_t set = current->pending & current->blocked;
-    if (copy_to_user(user_set, &set, sizeof(set)) < 0)
-        return -EFAULT;
-    return 0;
-}
-
 int sys_rt_sigpending(void *user_set, uint32_t sigsetsize)
 {
     if (sigsetsize != 8)
@@ -307,10 +186,9 @@ int sys_rt_sigpending(void *user_set, uint32_t sigsetsize)
     return 0;
 }
 
-/**
- * sys_sigsuspend - Temporarily replace the signal mask and wait.
- * Returns -EINTR once a signal wakes us (the signal is delivered by
- * do_signal at the syscall return).
+/*
+ * sys_pause - sleep until a signal is deliverable, then return -EINTR.
+ * The signal itself is delivered by do_signal on the syscall return path.
  */
 int sys_pause(void)
 {
@@ -342,17 +220,6 @@ static int sigsuspend_mask(uint32_t mask)
     while (!(task->pending & ~task->blocked))
         sleep_on(&task->wait);
     return -EINTR;
-}
-
-int sys_sigsuspend(sigset_t *user_mask)
-{
-    if (!user_mask || !valid_user_pointer(user_mask, sizeof(sigset_t)))
-        return -EFAULT;
-
-    sigset_t mask;
-    if (copy_from_user(&mask, user_mask, sizeof(mask)) < 0)
-        return -EFAULT;
-    return sigsuspend_mask(mask);
 }
 
 int sys_rt_sigsuspend(void *user_mask, uint32_t sigsetsize)

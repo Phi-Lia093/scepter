@@ -217,14 +217,20 @@ win.
   copied back before `iret`. A dynamic musl test confirmed `ud2` delivers
   `SIGILL`, division by zero delivers `SIGFPE`, and an x87 instruction on
   QEMU `486,-fpu` delivers `SIGFPE` instead of panicking the kernel.
+- The non-Linux 900-series `SYS_NET_*` private ABI and the old `ifconfig`/`ping`
+  commands are gone. The private-layout legacy syscalls were also removed:
+  legacy signal action/mask/suspend/pending, old stat/fstat/lstat,
+  statfs/fstatfs, getdents, old mmap and old nanosleep. `SYS_SIGRETURN` 119
+  remains because musl's non-SA_SIGINFO restorer uses it. The 32-bit identity
+  calls (`setreuid32`, `setregid32`, `setresuid32`/`getresuid32`,
+  `setresgid32`/`getresgid32`, `setuid32`/`setgid32`) now dispatch; a dynamic
+  musl test dropped to uid 1234/gid 4321 and confirmed the 32-bit get/set
+  path, while privileged set attempts failed as expected.
 
 ### 2.2 Not done yet
 
-- The non-Linux 900-series `SYS_NET_*` private ABI has been removed along with
-  the old `ifconfig`/`ping` userland commands. Some old Linux-number aliases
-  with Scepter-private layouts (old signal, stat/getdents/statfs, old mmap and
-  16-bit uid calls) remain in the dispatcher but are unused by the default
-  userland.
+- The old 16-bit uid/gid and old `set*` compatibility calls still exist
+  alongside the 32-bit Linux identity calls.
 - Some time64 compatibility calls (`clock_nanosleep_time64`,
   `utimensat_time64`) are stubs that return `ENOSYS`; normal values use the
   32-bit fallback. They need real implementations for post-2038 timestamps.
@@ -564,7 +570,7 @@ current `init`/coreutils.
   handoff, boot-info v2/initramfs and boot-result bookkeeping.
 - **Highmem/PAE touches memory, DMA and user ABI.** Decide it in the correctness
   phase, before many drivers exist.
-- **Do not build sockets on the current raw `SYS_NET_*` API.** They need a proper
+- **Do not revive the removed raw `SYS_NET_*` API.** Sockets need a Linux
   socket/protocol layer and readiness integration.
 - **Threads and SMP are separate.** Threads are needed for broad POSIX software;
   SMP is a later scaling feature.
@@ -579,8 +585,8 @@ current `init`/coreutils.
    (`TIOCSCTTY`/`SIGTTIN`/`SIGTTOU`).
 2. Expand shared-library coverage beyond the single `dlopen`/`dlsym` test,
    including partial `munmap` and `MAP_FIXED` interactions.
-3. Remove or make Linux-correct the remaining private-layout syscall aliases
-   (old signal, stat/getdents/statfs, old mmap and 16-bit uid calls).
+3. Make the remaining old 16-bit uid/gid and `set*` compatibility calls
+   Linux-correct (or drop them); the 32-bit Linux identity calls are present.
 4. Finish the boot redesign: CHS/E820 fallbacks, real VBE mode setup,
    boot-info v2, initramfs and boot-result/attempt bookkeeping.
 5. Keep the 386 rejection guard and CPU detection; test only the 486-and-later

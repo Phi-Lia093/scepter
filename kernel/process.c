@@ -927,30 +927,6 @@ int sys_chdir(const char *user_path)
  * Directory reading (getdents)
  * ============================================================================ */
 
-int sys_getdents(int fd, dirent_t *user_buf, unsigned int count)
-{
-    if (!user_buf || count == 0)
-        return 0;
-    
-    /* Range-check the whole destination buffer */
-    if (!valid_user_pointer(user_buf, sizeof(dirent_t) * count))
-        return -EFAULT;
-    
-    unsigned int n = 0;
-    for (unsigned int i = 0; i < count; i++) {
-        dirent_t de;
-        int r = fs_readdir(fd, &de);
-        if (r == 0)
-            break;               /* end of directory */
-        if (r < 0)
-            return (n > 0) ? (int)n : -EBADF;
-        if (copy_to_user(&user_buf[i], &de, sizeof(dirent_t)) < 0)
-            return -EFAULT;
-        n++;
-    }
-    return (int)n;
-}
-
 /* Linux getdents64(2): packed records, byte-counted buffer. */
 int sys_getdents64(int fd, void *user_buf, unsigned int count)
 {

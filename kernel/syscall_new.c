@@ -507,39 +507,6 @@ int sys_sendfile(int out_fd, int in_fd, void *user_offset, size_t count)
  * Filesystem statistics / mount / misc fs
  * ============================================================================ */
 
-int sys_statfs(const char *user_path, void *user_buf)
-{
-    if (!valid_user_pointer(user_path, 1))
-        return -EFAULT;
-    if (!valid_user_pointer(user_buf, sizeof(fs_statfs_t)))
-        return -EFAULT;
-
-    char path[MAX_PATH_LEN];
-    extern int copy_path_from_user(const char *user, char *kern, size_t n);
-    if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
-        return -EFAULT;
-
-    fs_statfs_t sb;
-    if (fs_statfs(path, &sb) < 0)
-        return -ENOENT;
-    if (copy_to_user(user_buf, &sb, sizeof(sb)) < 0)
-        return -EFAULT;
-    return 0;
-}
-
-int sys_fstatfs(int fd, void *user_buf)
-{
-    if (!valid_user_pointer(user_buf, sizeof(fs_statfs_t)))
-        return -EFAULT;
-
-    fs_statfs_t sb;
-    if (fs_fstatfs(fd, &sb) < 0)
-        return -EBADF;
-    if (copy_to_user(user_buf, &sb, sizeof(sb)) < 0)
-        return -EFAULT;
-    return 0;
-}
-
 int sys_syncfs(int fd)
 {
     (void)fd;

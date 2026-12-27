@@ -70,19 +70,9 @@
 /* A signal mask (sigset_t on the user ABI is a plain 32-bit bitmask). */
 typedef uint32_t sigset_t;
 
-/* Legacy Scepter sigaction struct, kept only for the old SYS_SIGACTION
- * syscall.  New code (musl) uses the Linux rt_sigaction layout in
- * linux/signal.h. */
-typedef struct {
-    uint32_t sa_handler;
-    uint32_t sa_mask;
-    int      sa_flags;
-    uint32_t sa_restorer;
-} sigaction_t;
-
-/* Legacy fallback restorers for callers that do not supply sa_restorer.
- * Modern musl always supplies one with SA_RESTORER, so these are only used
- * by the old SYS_SIGNAL/SYS_SIGACTION ABI.  They live in the top user-stack
+/* Fallback restorers for callers that do not supply sa_restorer.  Modern
+ * musl always supplies one with SA_RESTORER, so these are only used by
+ * hand-written/legacy rt_sigaction callers.  They live in the top user-stack
  * page (always mapped):
  *   SIGNAL_TRAMPOLINE_VA:    popl %eax; mov $119,%eax; int $0x80
  *   SIGNAL_RT_TRAMPOLINE_VA: mov $173,%eax; int $0x80
@@ -94,38 +84,12 @@ typedef struct {
  * Signal API
  * ========================================================================= */
 
-/**
- * sys_signal - Install a handler for a signal (or SIG_DFL/SIG_IGN).
- * @param signum  Signal number (1..31, SIGKILL/SIGSTOP are not catchable)
- * @param handler User handler address, SIG_DFL(0) or SIG_IGN(1)
- * @return Previous handler value, or -1 on error
- */
-int sys_signal(int signum, uint32_t handler);
-
-/**
- * sys_sigaction - Install a signal handler with POSIX semantics.
- * @param signum  Signal number
- * @param user_new  User pointer to new struct sigaction (may be NULL)
- * @param user_old  User pointer to receive the previous action (may be NULL)
- * @return 0 on success, -errno on error
- */
-int sys_sigaction(int signum, sigaction_t *user_new, sigaction_t *user_old);
-
 /* Linux i386 rt_sigaction(2). */
 int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
                      uint32_t sigsetsize);
 
 /* Linux i386 rt_sigreturn(2), restoring the frame at the user stack. */
 int sys_rt_sigreturn(registers_t *regs);
-
-/**
- * sys_sigprocmask - Examine / change the blocked signal mask.
- * @param how       SIG_BLOCK / SIG_UNBLOCK / SIG_SETMASK
- * @param user_new  User pointer to new mask (may be NULL)
- * @param user_old  User pointer to receive the old mask (may be NULL)
- * @return 0 on success, -errno on error
- */
-int sys_sigprocmask(int how, sigset_t *user_new, sigset_t *user_old);
 
 /* Linux i386 rt_sigprocmask(2): the user sigset is 64 bits wide. */
 int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
@@ -136,19 +100,6 @@ int sys_rt_sigsuspend(void *user_mask, uint32_t sigsetsize);
 /* Linux i386 sigaltstack(2).  user_esp is the caller's user stack pointer. */
 int sys_sigaltstack(void *user_new, void *user_old, uint32_t user_esp);
 
-/**
- * sys_sigpending - Examine pending (not-yet-delivered) signals.
- * @param user_set  User pointer to receive the set of pending+unblocked signals
- * @return 0 on success, -errno on error
- */
-int sys_sigpending(sigset_t *user_set);
-
-/**
- * sys_sigsuspend - Temporarily replace the signal mask and wait for a signal.
- * @param user_mask  User pointer to the temporary mask
- * @return Never returns 0; returns -EINTR after a signal is caught
- */
-int sys_sigsuspend(sigset_t *user_mask);
 int sys_pause(void);
 
 /**

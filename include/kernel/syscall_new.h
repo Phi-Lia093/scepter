@@ -44,8 +44,6 @@ int sys_fchdir(int fd);
 int sys_sendfile(int out_fd, int in_fd, void *user_offset, size_t count);
 
 /* ---- Filesystem ---- */
-int sys_statfs(const char *user_path, void *user_buf);
-int sys_fstatfs(int fd, void *user_buf);
 int sys_syncfs(int fd);
 
 /* ---- Mount / misc ---- */
