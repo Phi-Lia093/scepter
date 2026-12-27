@@ -13,6 +13,7 @@ int kernel_open_flags_to_linux(int flags);
 
 /* Linux stat64/dirent64 conversions from the compact internal VFS records. */
 void linux_stat64_from_stat(struct linux_stat64 *dst, const stat_t *src);
+void linux_statx_from_stat(struct linux_statx *dst, const stat_t *src);
 int linux_dtype_from_vfs(int vfs_type);
 
 #endif /* KERNEL_LINUX_ABI_H */

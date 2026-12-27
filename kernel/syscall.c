@@ -466,6 +466,46 @@ static int sys_fstatat64(int dirfd, const char *user_path,
     return sys_stat64(user_path, user_stat);
 }
 
+static int sys_statx(int dirfd, const char *user_path, int flags,
+                     unsigned int mask, struct linux_statx *user_stat)
+{
+    char kernel_path[256];
+    stat_t st;
+    struct linux_statx stx;
+    (void)mask;   /* basic stats are always filled */
+
+    if (!user_stat || !valid_user_pointer(user_stat, sizeof(*user_stat)))
+        return -EFAULT;
+
+    int r = copy_path_from_user_errno(user_path, kernel_path,
+                                      sizeof(kernel_path));
+    if (r < 0)
+        return r;
+
+    if (kernel_path[0] == '\0') {
+        if (flags & LINUX_AT_EMPTY_PATH) {
+            if (fs_fstat(dirfd, &st) < 0)
+                return -EBADF;
+            linux_statx_from_stat(&stx, &st);
+            if (copy_to_user(user_stat, &stx, sizeof(stx)) < 0)
+                return -EFAULT;
+            return 0;
+        }
+        return -ENOENT;
+    }
+
+    if (kernel_path[0] != '/' && dirfd != LINUX_AT_FDCWD)
+        return -ENOSYS;
+
+    if (fs_stat(kernel_path, &st) < 0)
+        return -ENOENT;
+
+    linux_statx_from_stat(&stx, &st);
+    if (copy_to_user(user_stat, &stx, sizeof(stx)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
 /**
  * sys_brk - Set program break (heap end)
  * @param addr New heap end address (0 = query current)
@@ -2038,9 +2078,10 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_fstatat64((int)arg1, (const char *)arg2,
                                  (struct linux_stat64 *)arg3, (int)arg4);
 
-        /* musl uses statx first and falls back to the stat64 calls above. */
         case SYS_STATX:
-            return -ENOSYS;
+            return sys_statx((int)arg1, (const char *)arg2, (int)arg3,
+                             (unsigned int)arg4,
+                             (struct linux_statx *)arg5);
 
         case SYS_WAIT4:
             return sys_wait4((int)arg1, (int *)arg2, (int)arg3, (void *)arg4);

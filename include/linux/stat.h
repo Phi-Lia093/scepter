@@ -35,4 +35,38 @@ struct linux_stat64 {
 #define LINUX_S_IFREG  0100000
 #define LINUX_S_IFLNK  0120000
 
+/* Linux i386 struct statx (256 bytes).  The kernel fills the basic-stat
+ * subset; the spare area matches the unused tail of the UAPI structure. */
+struct linux_statx_timestamp {
+    int64_t  tv_sec;
+    uint32_t tv_nsec;
+    int32_t  __reserved;
+} __attribute__((packed));
+
+struct linux_statx {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t __spare0;
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    struct linux_statx_timestamp stx_atime;
+    struct linux_statx_timestamp stx_btime;
+    struct linux_statx_timestamp stx_ctime;
+    struct linux_statx_timestamp stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t __spare[14];
+} __attribute__((packed));
+
+#define LINUX_STATX_BASIC_STATS 0x000007ffu
+
 #endif /* _LINUX_STAT_H */

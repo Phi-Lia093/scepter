@@ -92,6 +92,38 @@ void linux_stat64_from_stat(struct linux_stat64 *dst, const stat_t *src)
     dst->st_ctime_sec = src->ctime;
 }
 
+void linux_statx_from_stat(struct linux_statx *dst, const stat_t *src)
+{
+    if (!dst || !src)
+        return;
+
+    memset(dst, 0, sizeof(*dst));
+
+    dst->stx_mask = LINUX_STATX_BASIC_STATS;
+    dst->stx_blksize = 4096;
+    dst->stx_nlink = (src->type == DT_DIR) ? 2 : 1;
+    dst->stx_uid = src->uid;
+    dst->stx_gid = src->gid;
+    dst->stx_ino = src->inode;
+    dst->stx_size = (uint64_t)src->size;
+    dst->stx_blocks = ((uint64_t)src->size + 511u) / 512u;
+
+    switch (src->type) {
+        case DT_REG:    dst->stx_mode = LINUX_S_IFREG; break;
+        case DT_DIR:    dst->stx_mode = LINUX_S_IFDIR; break;
+        case DT_CHRDEV: dst->stx_mode = LINUX_S_IFCHR; break;
+        case DT_BLKDEV: dst->stx_mode = LINUX_S_IFBLK; break;
+        case DT_SYMLINK:dst->stx_mode = LINUX_S_IFLNK; break;
+        case DT_FIFO:   dst->stx_mode = LINUX_S_IFIFO; break;
+        default:        dst->stx_mode = 0; break;
+    }
+    dst->stx_mode |= (uint16_t)(src->mode & 07777u);
+
+    dst->stx_atime.tv_sec = src->mtime;
+    dst->stx_mtime.tv_sec = src->mtime;
+    dst->stx_ctime.tv_sec = src->ctime;
+}
+
 int linux_dtype_from_vfs(int vfs_type)
 {
     switch (vfs_type) {
