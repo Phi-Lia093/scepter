@@ -334,7 +334,7 @@ int fcntl(int fd, int cmd, ...)
     arg = __builtin_va_arg(ap, uint32_t);
     __builtin_va_end(ap);
 
-    long ret = syscall3(SYS_FCNTL, fd, cmd, (int)arg);
+    long ret = syscall3(SYS_FCNTL64, fd, cmd, (int)arg);
     if (ret < 0) { errno = -ret; return -1; }
     return (int)ret;
 }

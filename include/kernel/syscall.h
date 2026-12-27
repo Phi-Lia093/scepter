@@ -191,8 +191,9 @@
 /* ---- sendfile (187) ---- */
 #define SYS_SENDFILE 187    /* Copy data between file descriptors */
 
-/* ---- fadvise64 (221) ---- */
-#define SYS_FADVISE64 221   /* File access pattern hint (no-op) */
+/* ---- fcntl64 / fadvise64 (Linux i386 numbers) ---- */
+#define SYS_FCNTL64   221   /* 64-bit-file fcntl, same core ops as fcntl */
+#define SYS_FADVISE64 250   /* File access pattern hint (no-op) */
 
 /* ---- Linux real-time signal ABI (i386 174..179) ---- */
 #define SYS_RT_SIGACTION 174

@@ -1823,6 +1823,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_ioctl((int)arg1, arg2, arg3);
 
         case SYS_FCNTL:
+        case SYS_FCNTL64:
             return sys_fcntl((int)arg1, (int)arg2, arg3);
 
         case SYS_SETPGID:

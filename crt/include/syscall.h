@@ -54,6 +54,7 @@
 #define SYS_UMOUNT2 52
 #define SYS_IOCTL   54
 #define SYS_FCNTL   55
+#define SYS_FCNTL64 221
 #define SYS_SETPGID 57
 #define SYS_CHROOT  61
 #define SYS_UMASK   60
@@ -131,7 +132,7 @@
 #define SYS_GETCWD  183
 #define SYS_SENDFILE 187
 #define SYS_MMAP2   192
-#define SYS_FADVISE64 221
+#define SYS_FADVISE64 250
 #define SYS_EXIT_GROUP 252
 #define SYS_SET_TID_ADDRESS 258
 #define SYS_CLOCK_GETTIME 265
