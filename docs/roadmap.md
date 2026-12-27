@@ -226,6 +226,14 @@ win.
   `setresgid32`/`getresgid32`, `setuid32`/`setgid32`) now dispatch; a dynamic
   musl test dropped to uid 1234/gid 4321 and confirmed the 32-bit get/set
   path, while privileged set attempts failed as expected.
+- `rt_sigtimedwait` (Linux 177 and time64 421), `sigwaitinfo` and `sigwait`
+  are implemented. The kernel consumes one pending signal from the requested
+  set, fills the Linux siginfo, supports a NULL timeout (wait forever) and a
+  PIT-based relative timeout, and returns `EAGAIN` on timeout or `EINTR` when
+  another deliverable signal arrives. `send_signal` now also wakes the timer
+  wait queue, so signal waits and `nanosleep` react without waiting for the
+  next tick. A dynamic musl test passed `sigwaitinfo`, a 30 ms timeout on an
+  empty set and `sigwait`.
 
 ### 2.2 Not done yet
 
@@ -235,8 +243,7 @@ win.
   `utimensat_time64`) are stubs that return `ENOSYS`; normal values use the
   32-bit fallback. They need real implementations for post-2038 timestamps.
 - Relative `*at` resolution through a non-`AT_FDCWD` directory fd, `mknodat`,
-  `futimesat`, `rt_sigtimedwait`/`sigwaitinfo` and many other Linux syscalls
-  are still missing or use private numbers.
+  `futimesat` and many other Linux syscalls are still missing.
 - `SA_RESTART` is accepted but interrupted syscalls still return `EINTR`; there
   is no signal-driven syscall restart path yet.
 - Syscall failure paths for signal delivery (`rt_sigreturn` with a malformed
@@ -580,8 +587,8 @@ current `init`/coreutils.
 
 ## 8. Immediate next actions
 
-1. Finish the remaining Linux ABI: `rt_sigtimedwait`, relative `*at` through a
-   directory fd, and controlling-terminal/session semantics
+1. Finish the remaining Linux ABI: relative `*at` through a directory fd,
+   and controlling-terminal/session semantics
    (`TIOCSCTTY`/`SIGTTIN`/`SIGTTOU`).
 2. Expand shared-library coverage beyond the single `dlopen`/`dlsym` test,
    including partial `munmap` and `MAP_FIXED` interactions.

@@ -2372,6 +2372,14 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_RT_SIGPENDING:
             return sys_rt_sigpending((void *)arg1, (uint32_t)arg2);
 
+        case SYS_RT_SIGTIMEDWAIT:
+            return sys_rt_sigtimedwait((void *)arg1, (void *)arg2,
+                                       (void *)arg3, (uint32_t)arg4);
+
+        case SYS_RT_SIGTIMEDWAIT_TIME64:
+            return sys_rt_sigtimedwait_time64((void *)arg1, (void *)arg2,
+                                              (void *)arg3, (uint32_t)arg4);
+
         case SYS_RT_SIGSUSPEND:
             return sys_rt_sigsuspend((void *)arg1, (uint32_t)arg2);
 

@@ -24,6 +24,8 @@
 #include "kernel/sched.h"
 #include "kernel/process.h"
 #include "linux/signal.h"
+#include "linux/time.h"
+#include "timer.h"
 #include "lib/printk.h"
 #include "errno.h"
 #include "lib/string.h"
@@ -249,6 +251,7 @@ int send_signal(uint32_t pid, int signum)
         return -1;
 
     task->pending |= (1u << signum);
+    wake_up(&timer_wq);
 
     /* SIGCONT: resume a stopped task and wake a blocked one. */
     if (signum == SIGCONT) {
@@ -459,6 +462,116 @@ static void fill_siginfo(struct linux_siginfo *si, int sig)
     si->si_signo = sig;
     si->si_errno = 0;
     si->si_code = LINUX_SI_USER;
+}
+
+/* Linux rt_sigtimedwait(2) and rt_sigtimedwait_time64(2).  consume one
+ * pending signal from the requested set; a timeout of NULL waits forever. */
+static int sigtimedwait_common(uint32_t waitmask, struct linux_siginfo *info,
+                               int have_timeout, uint64_t sec, uint64_t nsec)
+{
+    task_struct_t *task = current;
+    uint64_t ticks = 0;
+    uint32_t start;
+
+    /* SIGKILL and SIGSTOP cannot be waited for. */
+    waitmask &= ~((1u << SIGKILL) | (1u << SIGSTOP));
+
+    if (have_timeout) {
+        if (sec > 0x7fffffffffffffffULL || nsec >= 1000000000ULL)
+            return -EINVAL;
+        ticks = sec * 100ULL + (nsec + 9999999ULL) / 10000000ULL;
+        if (ticks > 0xFFFFFFFEULL)
+            ticks = 0xFFFFFFFEULL;
+    }
+
+    start = timer_get_ticks();
+    for (;;) {
+        uint32_t set = task->pending & waitmask;
+        if (set) {
+            int sig = __builtin_ctz(set);
+            task->pending &= ~(1u << sig);
+            fill_siginfo(info, sig);
+            return sig;
+        }
+        if (have_timeout) {
+            if (ticks == 0)
+                return -EAGAIN;
+            if ((uint32_t)(timer_get_ticks() - start) >= ticks)
+                return -EAGAIN;
+        }
+        if (task->pending & ~task->blocked)
+            return -EINTR;
+        sleep_on(&timer_wq);
+    }
+}
+
+int sys_rt_sigtimedwait(void *user_these, void *user_info,
+                        void *user_timeout, uint32_t sigsetsize)
+{
+    uint64_t these;
+    struct linux_siginfo info;
+    timespec_t ts;
+    int have_timeout = user_timeout != 0;
+
+    if (sigsetsize != 8)
+        return -EINVAL;
+    if (!user_these || !valid_user_pointer(user_these, 8))
+        return -EFAULT;
+    if (copy_from_user(&these, user_these, sizeof(these)) < 0)
+        return -EFAULT;
+    if (user_info && !valid_user_pointer(user_info, sizeof(info)))
+        return -EFAULT;
+    if (have_timeout) {
+        if (!valid_user_pointer(user_timeout, sizeof(ts)))
+            return -EFAULT;
+        if (copy_from_user(&ts, user_timeout, sizeof(ts)) < 0)
+            return -EFAULT;
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L)
+            return -EINVAL;
+    }
+
+    int r = sigtimedwait_common(linux_mask_to_kernel((uint32_t)these), &info,
+                                have_timeout, (uint64_t)ts.tv_sec,
+                                (uint64_t)ts.tv_nsec);
+    if (r >= 0 && user_info &&
+        copy_to_user(user_info, &info, sizeof(info)) < 0)
+        return -EFAULT;
+    return r;
+}
+
+int sys_rt_sigtimedwait_time64(void *user_these, void *user_info,
+                               void *user_timeout, uint32_t sigsetsize)
+{
+    uint64_t these;
+    struct linux_siginfo info;
+    struct linux_timespec64 ts;
+    int have_timeout = user_timeout != 0;
+
+    if (sigsetsize != 8)
+        return -EINVAL;
+    if (!user_these || !valid_user_pointer(user_these, 8))
+        return -EFAULT;
+    if (copy_from_user(&these, user_these, sizeof(these)) < 0)
+        return -EFAULT;
+    if (user_info && !valid_user_pointer(user_info, sizeof(info)))
+        return -EFAULT;
+    if (have_timeout) {
+        if (!valid_user_pointer(user_timeout, sizeof(ts)))
+            return -EFAULT;
+        if (copy_from_user(&ts, user_timeout, sizeof(ts)) < 0)
+            return -EFAULT;
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 ||
+            ts.tv_nsec >= 1000000000LL)
+            return -EINVAL;
+    }
+
+    int r = sigtimedwait_common(linux_mask_to_kernel((uint32_t)these), &info,
+                                have_timeout, (uint64_t)ts.tv_sec,
+                                (uint64_t)ts.tv_nsec);
+    if (r >= 0 && user_info &&
+        copy_to_user(user_info, &info, sizeof(info)) < 0)
+        return -EFAULT;
+    return r;
 }
 
 static void fill_ucontext(struct linux_ucontext *uc, registers_t *regs,

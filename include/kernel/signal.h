@@ -95,6 +95,10 @@ int sys_rt_sigreturn(registers_t *regs);
 int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
                        uint32_t sigsetsize);
 int sys_rt_sigpending(void *user_set, uint32_t sigsetsize);
+int sys_rt_sigtimedwait(void *user_these, void *user_info,
+                        void *user_timeout, uint32_t sigsetsize);
+int sys_rt_sigtimedwait_time64(void *user_these, void *user_info,
+                               void *user_timeout, uint32_t sigsetsize);
 int sys_rt_sigsuspend(void *user_mask, uint32_t sigsetsize);
 
 /* Linux i386 sigaltstack(2).  user_esp is the caller's user stack pointer. */
