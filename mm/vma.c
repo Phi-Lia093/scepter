@@ -87,6 +87,31 @@ vma_t *vma_find(task_struct_t *task, uint32_t addr)
     return NULL;
 }
 
+int vma_split_at(task_struct_t *task, vma_t *vma, uintptr_t addr)
+{
+    if (!task || !vma)
+        return -1;
+    if (addr & (PAGE_SIZE - 1))
+        return -1;
+    if (addr <= vma->vm_start || addr >= vma->vm_end)
+        return 0;
+
+    vma_t *right = vma_create(addr, vma->vm_end, vma->vm_flags, vma->vm_type);
+    if (!right)
+        return -1;
+
+    right->vm_fd = vma->vm_fd;
+    right->vm_shared = vma->vm_shared;
+    if (vma->vm_fd >= 0)
+        right->vm_file_off = vma->vm_file_off + (addr - vma->vm_start);
+    if (vma->vm_flags & VM_IO)
+        right->vm_phys_base = vma->vm_phys_base + (addr - vma->vm_start);
+
+    vma->vm_end = addr;
+    vma_insert(task, right);
+    return 0;
+}
+
 void vma_insert(task_struct_t *task, vma_t *vma)
 {
     if (!task || !vma) return;

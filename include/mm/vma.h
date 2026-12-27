@@ -109,6 +109,13 @@ int vma_overlaps(struct task_struct *task, uint32_t start, uint32_t end);
 int vma_expand(vma_t *vma, uint32_t new_end);
 
 /**
+ * Split a VMA at a page-aligned address, creating the right-hand VMA and
+ * preserving file offsets / device physical bases.
+ * @return 0 on success (including no-op splits), -1 on failure
+ */
+int vma_split_at(struct task_struct *task, vma_t *vma, uintptr_t addr);
+
+/**
  * Print all VMAs for debugging
  * @param task Task structure
  */

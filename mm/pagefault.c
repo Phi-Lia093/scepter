@@ -226,6 +226,7 @@ void page_fault_handler(uint32_t error_code, uint32_t fault_addr)
     if (!check_access(vma, error_code)) {
         printk("[PAGEFAULT] Invalid access: VMA flags=0x%x, error=0x%x\n",
                vma->vm_flags, error_code);
+        vma_dump(task);
         kill_current(fault_addr, error_code);
         return;
     }

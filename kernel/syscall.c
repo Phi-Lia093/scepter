@@ -11,6 +11,7 @@
 #include "kernel/linux_abi.h"
 #include "linux/fcntl.h"
 #include "linux/stat.h"
+#include "linux/mman.h"
 #include "mm/vma.h"
 #include "paging.h"
 #include "mm/slab.h"
@@ -538,6 +539,97 @@ static int sys_brk(uint32_t addr)
  * @param offset File offset (must be 0 for anonymous)
  * @return Mapped address on success, -1 on error
  */
+/* Remove all mappings in [start, end), splitting VMAs at the boundaries. */
+static int mm_unmap_range(task_struct_t *task, uint32_t start, uint32_t end)
+{
+    if (end <= start)
+        return 0;
+
+    for (;;) {
+        vma_t *vma = NULL;
+        list_head_t *pos;
+        list_for_each(pos, &task->mm.vma_list) {
+            vma_t *v = list_entry(pos, vma_t, list);
+            if (v->vm_end > start && v->vm_start < end) {
+                vma = v;
+                break;
+            }
+        }
+        if (!vma)
+            break;
+
+        if (vma->vm_start < start) {
+            if (vma_split_at(task, vma, start) < 0)
+                return -ENOMEM;
+            continue;
+        }
+        if (vma->vm_end > end) {
+            if (vma_split_at(task, vma, end) < 0)
+                return -ENOMEM;
+        }
+
+        if (vma->vm_fd >= 0 && vma->vm_shared &&
+            !(vma->vm_flags & VM_IO)) {
+            for (uint32_t a = vma->vm_start; a < vma->vm_end; a += 0x1000) {
+                if (mmu_user_present(task, a)) {
+                    uint32_t file_off =
+                        vma->vm_file_off + (a - vma->vm_start);
+                    char page[0x1000];
+                    if (copy_from_user(page, (void *)a, 0x1000) == 0)
+                        fs_pwrite(vma->vm_fd, page, 0x1000, file_off);
+                }
+            }
+        }
+
+        if (vma->vm_flags & VM_IO)
+            mmu_unmap_user_range(task, vma->vm_start, vma->vm_end);
+        else
+            mmu_free_user_pages(task, vma->vm_start, vma->vm_end);
+
+        vma_destroy(vma);
+    }
+    return 0;
+}
+
+/* Change permissions over [start, end), splitting VMAs as needed. */
+static int mm_protect_range(task_struct_t *task, uint32_t start, uint32_t end,
+                            uint32_t vm_flags)
+{
+    uint32_t cur = start;
+
+    while (cur < end) {
+        vma_t *vma = vma_find(task, cur);
+        if (!vma || cur < vma->vm_start || cur >= vma->vm_end)
+            return -ENOMEM;
+
+        if (vma->vm_start < cur) {
+            if (vma_split_at(task, vma, cur) < 0)
+                return -ENOMEM;
+            vma = vma_find(task, cur);
+            if (!vma)
+                return -ENOMEM;
+        }
+
+        if (vma->vm_end > end) {
+            if (vma_split_at(task, vma, end) < 0)
+                return -ENOMEM;
+        }
+
+        vma->vm_flags = (vma->vm_flags &
+                         (VM_SHARED | VM_GROWSDOWN | VM_IO)) | vm_flags;
+        for (uint32_t a = vma->vm_start; a < vma->vm_end; a += 0x1000) {
+            if (mmu_user_present(task, a))
+                mmu_set_user_writable(task, a,
+                                      (vm_flags & VM_WRITE) != 0);
+        }
+
+        if (vma->vm_end <= cur)
+            return -ENOMEM;
+        cur = vma->vm_end;
+    }
+    return 0;
+}
+
 /**
  * sys_mmap - Map memory.
  */
@@ -545,42 +637,56 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
                     int fd, uint32_t offset)
 {
     task_struct_t *task = current;
-    
-    /* Validate length */
-    if (length == 0) {
+
+    /* Validate length and page-align the mapping. */
+    if (length == 0)
         return -EINVAL;
-    }
-    
-    int is_anon = (flags & 0x20) != 0;   /* MAP_ANONYMOUS */
+    if ((uint64_t)length + 0xFFF > 0xFFFFFFFFULL)
+        return -ENOMEM;
+    uint32_t page_len = (uint32_t)(((uint64_t)length + 0xFFF) &
+                                   ~(uint64_t)0xFFF);
+
+    int is_anon = (flags & LINUX_MAP_ANONYMOUS) != 0;
     if (!is_anon) {
         if (fd < 0 || !fs_fd_valid(fd))
             return -EBADF;
+        if (offset & 0xFFF)
+            return -EINVAL;
     }
-    
-    /* Find free region */
-    uint32_t map_addr = vma_find_free_region(task, length, addr);
-    if (map_addr == 0) {
-        return -ENOMEM;
+
+    uint32_t map_addr;
+    if (flags & LINUX_MAP_FIXED) {
+        if ((addr & 0xFFF) != 0)
+            return -EINVAL;
+        if ((uint64_t)addr + page_len > (uint64_t)USER_STACK_TOP)
+            return -ENOMEM;
+        map_addr = addr;
+
+        /* MAP_FIXED replaces whatever occupies the target range. */
+        if (mm_unmap_range(task, map_addr, map_addr + page_len) < 0)
+            return -ENOMEM;
+    } else {
+        map_addr = vma_find_free_region(task, page_len, addr);
+        if (map_addr == 0)
+            return -ENOMEM;
     }
-    
-    /* Convert prot flags to VMA flags */
+
+    /* Convert Linux prot/map flags to VMA flags. */
     uint32_t vm_flags = 0;
-    if (prot & 0x1) vm_flags |= VM_READ;   /* PROT_READ */
-    if (prot & 0x2) vm_flags |= VM_WRITE;  /* PROT_WRITE */
-    if (prot & 0x4) vm_flags |= VM_EXEC;   /* PROT_EXEC */
-    if (flags & 0x1) vm_flags |= VM_SHARED; /* MAP_SHARED */
-    
-    /* Create VMA for mmap region */
-    vma_t *vma = vma_create(map_addr, map_addr + length, vm_flags, VMA_MMAP);
-    if (!vma) {
+    if (prot & LINUX_PROT_READ)  vm_flags |= VM_READ;
+    if (prot & LINUX_PROT_WRITE) vm_flags |= VM_WRITE;
+    if (prot & LINUX_PROT_EXEC)  vm_flags |= VM_EXEC;
+    if (flags & LINUX_MAP_SHARED) vm_flags |= VM_SHARED;
+    if (flags & LINUX_MAP_GROWSDOWN) vm_flags |= VM_GROWSDOWN;
+
+    vma_t *vma = vma_create(map_addr, map_addr + page_len, vm_flags,
+                            VMA_MMAP);
+    if (!vma)
         return -ENOMEM;
-    }
-    
-    /* File-backed mapping: remember the fd + offset.  The fd's refcount
-     * keeps the open_file alive for the lifetime of the VMA. */
+
     vma->vm_fd       = is_anon ? -1 : fd;
     vma->vm_file_off = offset;
-    vma->vm_shared   = (flags & 0x1) ? 1 : 0;
+    vma->vm_shared   = (flags & LINUX_MAP_SHARED) ? 1 : 0;
 
     /* Device memory mapping (e.g. /dev/fb0): ask the filesystem for the
      * device's physical base and mark the VMA VM_IO so page faults map
@@ -588,16 +694,15 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
      * Regular files return -1 and use the demand-paging file path. */
     if (!is_anon) {
         uint32_t phys = 0;
-        if (fs_mmap(fd, length, &phys) == 0) {
+        if (fs_mmap(fd, page_len, &phys) == 0) {
             vma->vm_flags   |= VM_IO;
             vma->vm_phys_base = phys;
         }
     }
 
     vma_insert(task, vma);
-    
-    /* Pages will be allocated on-demand via page fault handler */
-    
+
+    /* Pages will be allocated on-demand via the page fault handler. */
     return (int)map_addr;
 }
 
@@ -612,30 +717,25 @@ static int sys_mprotect(uint32_t addr, size_t length, int prot)
 {
     task_struct_t *task = current;
 
-    uint32_t start = addr & ~0xFFF;
-    uint32_t end   = (addr + length + 0xFFF) & ~0xFFF;
-    if (end <= start)
+    if ((addr & 0xFFF) != 0)
         return -EINVAL;
+    if (length == 0)
+        return 0;
+    if ((uint64_t)addr + length > (uint64_t)USER_STACK_TOP)
+        return -ENOMEM;
 
-    vma_t *vma = vma_find(task, start);
-    if (!vma || start < vma->vm_start || end > vma->vm_end)
-        return -ENOMEM;   /* region must be covered by a single VMA */
+    uint32_t start = addr;
+    uint32_t end = (uint32_t)(((uint64_t)addr + length + 0xFFF) &
+                              ~(uint64_t)0xFFF);
+    if (end < start)
+        return -ENOMEM;
 
     uint32_t vm_flags = 0;
-    if (prot & 0x1) vm_flags |= VM_READ;
-    if (prot & 0x2) vm_flags |= VM_WRITE;
-    if (prot & 0x4) vm_flags |= VM_EXEC;
+    if (prot & LINUX_PROT_READ)  vm_flags |= VM_READ;
+    if (prot & LINUX_PROT_WRITE) vm_flags |= VM_WRITE;
+    if (prot & LINUX_PROT_EXEC)  vm_flags |= VM_EXEC;
 
-    /* Preserve shared/growsdown attributes. */
-    vma->vm_flags = (vma->vm_flags & (VM_SHARED | VM_GROWSDOWN)) | vm_flags;
-
-    /* Update PTEs for already-mapped pages (walk the page tables). */
-    for (uint32_t a = start; a < end; a += 0x1000) {
-        if (mmu_user_present(task, a))
-            mmu_set_user_writable(task, a, (vm_flags & VM_WRITE) != 0);
-    }
-
-    return 0;
+    return mm_protect_range(task, start, end, vm_flags);
 }
 
 /**
@@ -647,56 +747,21 @@ static int sys_mprotect(uint32_t addr, size_t length, int prot)
 static int sys_munmap(uint32_t addr, size_t length)
 {
     task_struct_t *task = current;
-    
-    /* Page-align address and length */
-    uint32_t start = addr & ~0xFFF;
-    uint32_t end = (addr + length + 0xFFF) & ~0xFFF;
-    
-    /* Find and remove overlapping VMAs */
-    list_head_t *pos, *tmp;
-    list_for_each_safe(pos, tmp, &task->mm.vma_list) {
-        vma_t *vma = list_entry(pos, vma_t, list);
-        
-        /* Check for overlap */
-        if (start < vma->vm_end && end > vma->vm_start) {
-            /* For simplicity, only handle exact match for now */
-            if (start == vma->vm_start && end == vma->vm_end) {
-                /* MAP_SHARED file-backed: write dirty pages back to the
-                 * file before unmapping.  (Device maps VM_IO have no file
-                 * to flush to — they are live framebuffer/MMIO memory.) */
-                if (vma->vm_fd >= 0 && vma->vm_shared &&
-                    !(vma->vm_flags & VM_IO)) {
-                    for (uint32_t a = vma->vm_start; a < vma->vm_end;
-                         a += 0x1000) {
-                        if (mmu_user_present(task, a)) {
-                            uint32_t file_off =
-                                vma->vm_file_off + (a - vma->vm_start);
-                            char page[0x1000];
-                            if (copy_from_user(page, (void *)a, 0x1000) == 0)
-                                fs_pwrite(vma->vm_fd, page, 0x1000, file_off);
-                        }
-                    }
-                }
 
-                /* Unmap pages in this region (in the task's own pgdir).
-                 * Normal mappings release their frames (and COW reference
-                 * counts); device mappings are just cleared. */
-                if (vma->vm_flags & VM_IO)
-                    mmu_unmap_user_range(task, vma->vm_start, vma->vm_end);
-                else
-                    mmu_free_user_pages(task, vma->vm_start, vma->vm_end);
-                
-                /* vma_destroy unlinks from the list AND frees the VMA.
-                 * (vma_remove must NOT be called first: its list_del
-                 * nulls the links, and vma_destroy would then double-del.) */
-                vma_destroy(vma);
-            } else {
-                return -EINVAL;
-            }
-        }
-    }
-    
-    return 0;
+    if ((addr & 0xFFF) != 0)
+        return -EINVAL;
+    if (length == 0)
+        return 0;
+    if ((uint64_t)addr + length > (uint64_t)USER_STACK_TOP)
+        return -ENOMEM;
+
+    uint32_t start = addr;
+    uint32_t end = (uint32_t)(((uint64_t)addr + length + 0xFFF) &
+                              ~(uint64_t)0xFFF);
+    if (end < start)
+        return -ENOMEM;
+
+    return mm_unmap_range(task, start, end);
 }
 
 /* ============================================================================
