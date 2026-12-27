@@ -302,13 +302,13 @@ win.
 - Additional shared-library coverage is still narrow: one `dlopen`/`dlsym`
   test has been run; broader library and dlclose/reload coverage remains.
 - The vendored musl `libc-test` is now driven by `tools/run_libc_test.py`.
-  The 53-test non-threaded dynamic functional subset passes 50 tests. `utime`
-  now passes its normal, `UTIME_NOW`, `UTIME_OMIT` and fd-based cases but its
-  post-2038 `1LL<<32` check still fails on the time64 stub. `strptime` fails
-  on `%s` and short `%z` (musl 1.2.6/test-suite expectation mismatch), and the
-  second half of `popen` still hits a shell `kill` edge. The static twins,
-  math, regression and API targets, plus Open POSIX Test Suite, LTP and real
-  POSIX programs, have not yet been run.
+  The 53-test non-threaded dynamic functional subset passes 51 tests. `utime`
+  now passes its normal, `UTIME_NOW`, `UTIME_OMIT`, fd-based and unlinked-file
+  cases but its post-2038 `1LL<<32` check still fails on the time64 stub.
+  `strptime` fails on `%s` and short `%z` (musl 1.2.6/test-suite expectation
+  mismatch). `popen` now passes after the shell `-c`/job-control and kill
+  signal-name fixes. The static twins, math, regression and API targets, plus
+  Open POSIX Test Suite, LTP and real POSIX programs, have not yet been run.
 - The raw boot path, boot-info v2/initramfs handoff and CHS/E820 fallbacks
   work, but real VBE mode setting from stage 2 and boot-result/attempt-counter
   bookkeeping are still missing.

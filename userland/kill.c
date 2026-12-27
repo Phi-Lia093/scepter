@@ -48,6 +48,8 @@ int main(int argc, char *argv[])
     }
     if (strcmp(argv[1], "-s") == 0 && argc > 2) {
         const char *s = argv[2];
+        if (strncasecmp(s, "SIG", 3) == 0)
+            s += 3;
         sig = atoi(s);
         if (sig == 0 && strcmp(s, "0") != 0) {
             for (int i = 1; i < NSIG; i++) {
@@ -58,6 +60,23 @@ int main(int argc, char *argv[])
     } else if (argv[1][0] == '-' && argv[1][1] != '\0' &&
                argv[1][1] >= '0' && argv[1][1] <= '9') {
         sig = atoi(argv[1] + 1);
+        a = 2;
+    } else if (argv[1][0] == '-' && argv[1][1] != '\0') {
+        const char *s = argv[1] + 1;
+        if (strncasecmp(s, "SIG", 3) == 0)
+            s += 3;
+        int found = 0;
+        for (int i = 1; i < NSIG; i++) {
+            if (strcasecmp(s, sig_name(i)) == 0) {
+                sig = i;
+                found = 1;
+                break;
+            }
+        }
+        if (!found) {
+            fprintf(stderr, "kill: unknown signal: %s\n", argv[1]);
+            return 1;
+        }
         a = 2;
     }
 

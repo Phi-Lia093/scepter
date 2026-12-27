@@ -99,6 +99,7 @@ static void history_add(const char *line)
  * ============================================================================ */
 
 static int last_status = 0;
+static int shell_interactive = 1;
 
 /* Forward declarations (defined below). */
 static void run_line(char *line);
@@ -706,7 +707,8 @@ static int run_simple(command_t *c)
         return -1;
     }
     if (pid == 0) {
-        setpgid(0, 0);
+        if (shell_interactive)
+            setpgid(0, 0);
         if (setup_redirection(c) < 0)
             exit(1);
         if (is_builtin(c->argv[0])) {
@@ -719,8 +721,10 @@ static int run_simple(command_t *c)
     }
 
     /* Put the child in its own process group.  Do it in both parent and
-     * child to close the fork/exec race. */
-    setpgid(pid, pid);
+     * child to close the fork/exec race.  Non-interactive shells (popen,
+     * scripts) deliberately stay in the caller's process group. */
+    if (shell_interactive)
+        setpgid(pid, pid);
 
     if (c->background) {
         printf("[%d]\n", pid);
@@ -728,12 +732,21 @@ static int run_simple(command_t *c)
         return 0;
     }
 
-    int fg = pid;
-    ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
     int status = 0;
-    waitpid(pid, &status, 0);
-    fg = 0;
-    ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
+    if (shell_interactive) {
+        int fg = pid;
+        ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
+        waitpid(pid, &status, 0);
+        fg = getpgrp();
+        ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
+    } else {
+        /* Stay in the caller's pgrp, but make sure the tty foreground agrees
+         * with it: an earlier non-shell test may have changed it. */
+        int fg = getpgrp();
+        ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
+        waitpid(pid, &status, 0);
+        ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
+    }
 
     if (WIFSIGNALED(status) && WTERMSIG(status) != 0) {
         fprintf(stderr, "sh: %s: terminated by signal %d\n",
@@ -771,10 +784,12 @@ static int run_pipeline(command_t *cmds, int n)
 
         if (pid == 0) {
             /* All pipeline stages share the first stage's process group. */
-            if (i == 0)
-                setpgid(0, 0);
-            else
-                setpgid(0, pids[0]);
+            if (shell_interactive) {
+                if (i == 0)
+                    setpgid(0, 0);
+                else
+                    setpgid(0, pids[0]);
+            }
             /* child: wire up the pipe ends */
             if (prev_read >= 0) {
                 dup2(prev_read, STDIN_FILENO);
@@ -810,23 +825,36 @@ static int run_pipeline(command_t *cmds, int n)
         prev_read = fds[0];
         if (fds[1] >= 0) close(fds[1]);
         pids[i] = pid;
-        if (i == 0)
-            setpgid(pid, pid);
-        else
-            setpgid(pid, pids[0]);
+        if (shell_interactive) {
+            if (i == 0)
+                setpgid(pid, pid);
+            else
+                setpgid(pid, pids[0]);
+        }
     }
 
     if (!bg) {
-        int fg = pids[0];
-        ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
         int status = 0;
-        for (int i = 0; i < n; i++) {
-            int st = 0;
-            waitpid(pids[i], &st, 0);
-            if (i == n - 1) status = st;
+        if (shell_interactive) {
+            int fg = pids[0];
+            ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
+            for (int i = 0; i < n; i++) {
+                int st = 0;
+                waitpid(pids[i], &st, 0);
+                if (i == n - 1) status = st;
+            }
+            fg = getpgrp();
+            ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
+        } else {
+            int fg = getpgrp();
+            ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
+            for (int i = 0; i < n; i++) {
+                int st = 0;
+                waitpid(pids[i], &st, 0);
+                if (i == n - 1) status = st;
+            }
+            ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
         }
-        fg = 0;
-        ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
         if (WIFSIGNALED(status) && WTERMSIG(status) != 0)
             return 128 + WTERMSIG(status);
         return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
@@ -1068,6 +1096,7 @@ int main(int argc, char *argv[], char *envp[])
         setenv("SHELL", "/bin/sh", 0);
 
     /* POSIX sh -c COMMAND [NAME [ARG...]]. */
+    shell_interactive = 0;
     if (argc > 2 && strcmp(argv[1], "-c") == 0) {
         if (argc > 3)
             setenv("0", argv[3], 1);
