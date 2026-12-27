@@ -724,11 +724,32 @@ int sys_nice(int inc)
  * calls schedule(); the task resumes here (via SIGCONT) and re-scans the
  * pending mask, so a fatal signal delivered while stopped is then handled.
  */
+/* Syscalls that Linux restarts when a caught signal has SA_RESTART. */
+static int syscall_restartable(int nr)
+{
+    switch (nr) {
+        case SYS_READ:
+        case SYS_WRITE:
+        case SYS_READV:
+        case SYS_WRITEV:
+        case SYS_WAITPID:
+        case SYS_WAIT4:
+        case SYS_IOCTL:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 void do_signal(registers_t *regs)
 {
     task_struct_t *task = current;
     if (!task || task->pid == 0)
         return;
+
+    int was_syscall = task->syscall_active;
+    task->syscall_active = 0;
+
     if (task->pending == 0)
         return;
 
@@ -798,6 +819,17 @@ void do_signal(registers_t *regs)
             !altstack_on(task, old_esp)) {
             signal_esp = task->altstack_sp + task->altstack_size;
             stack_limit = task->altstack_sp;
+        }
+
+        /* Linux SA_RESTART: the syscall returned -EINTR.  Rewind the saved
+         * user instruction pointer to the 2-byte int 0x80 and restore the
+         * syscall number; the handler's sigreturn then re-enters the kernel
+         * with the original argument registers. */
+        if (was_syscall && (flags & SA_RESTART) &&
+            (int32_t)regs->eax == -EINTR &&
+            syscall_restartable((int)task->syscall_nr)) {
+            regs->eax = task->syscall_nr;
+            REGS_IP(regs) = task->syscall_eip - 2;
         }
 
         uint32_t restorer = task->sig_restorer[sig];

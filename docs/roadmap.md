@@ -257,6 +257,13 @@ win.
   wait queue, so signal waits and `nanosleep` react without waiting for the
   next tick. A dynamic musl test passed `sigwaitinfo`, a 30 ms timeout on an
   empty set and `sigwait`.
+- `SA_RESTART` is now honored for `read`, `write`, `readv`, `writev`,
+  `waitpid`, `wait4` and `ioctl`. The syscall entry records the number and
+  post-`int 0x80` EIP; on a catchable `SA_RESTART` signal with an `-EINTR`
+  return, the saved signal frame is rewound to the 2-byte syscall instruction
+  with the original argument registers. A dynamic musl test verified that a
+  blocked pipe read restarted after a handled signal and returned the data,
+  while `nanosleep` correctly returned `EINTR` instead of restarting.
 - Directory-fd `*at` resolution works. `open_file_t` records the resolved
   absolute path when a file is opened, and the `*at` wrappers resolve relative
   paths against the dirfd's path (rejecting non-directory fds with `ENOTDIR`).
@@ -275,8 +282,6 @@ win.
   32-bit fallback. They need real implementations for post-2038 timestamps.
 - Some less-common Linux syscalls and the socket/thread/session subsystems
   remain unimplemented.
-- `SA_RESTART` is accepted but interrupted syscalls still return `EINTR`; there
-  is no signal-driven syscall restart path yet.
 - Syscall failure paths for signal delivery (`rt_sigreturn` with a malformed
   frame) return `EFAULT` instead of forcing a `SIGSEGV`.
 - Full controlling-terminal/session semantics are not complete: there is no
@@ -619,7 +624,7 @@ current `init`/coreutils.
 ## 8. Immediate next actions
 
 1. Finish the remaining Linux ABI: controlling-terminal/session semantics
-   (`TIOCSCTTY`/`SIGTTIN`/`SIGTTOU`) and `SA_RESTART`.
+   (`TIOCSCTTY`/`SIGTTIN`/`SIGTTOU`).
 2. Expand shared-library coverage beyond the single `dlopen`/`dlsym` test,
    including partial `munmap` and `MAP_FIXED` interactions.
 3. Make the remaining old 16-bit uid/gid and `set*` compatibility calls

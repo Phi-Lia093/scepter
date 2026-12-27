@@ -158,6 +158,12 @@ typedef struct task_struct {
     uint32_t      sigsuspend_saved_mask; /* mask to restore after sigsuspend    */
     int           sigsuspend_active;  /* a sigsuspend is waiting for delivery   */
 
+    /* Last syscall, for SA_RESTART.  syscall_eip is the return address after
+     * the 2-byte int 0x80 instruction. */
+    uint32_t      syscall_nr;
+    uint32_t      syscall_eip;
+    int           syscall_active;
+
     /* ---- Stop / Continue (job control) ---- */
     uint32_t      stop_sig;        /* signal that stopped us (0 = running)    */
     int           stop_reported;   /* wait4(WUNTRACED) already reported stop  */
