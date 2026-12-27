@@ -160,6 +160,14 @@ win.
   `SA_NODEFER`, signal masks, nested handlers and old fallback trampolines are
   preserved. A dynamic musl test passed both a simple handler and an
   `SA_SIGINFO` handler that checked `si_signo`/`si_code` and `REG_EIP`.
+- Linux `rt_sigpending`/`rt_sigsuspend` and `sigaltstack`/`SA_ONSTACK` are
+  implemented. Linux `sigset_t` uses bit `N-1` for signal N while the kernel
+  stores bit N; all Linux signal syscall masks now convert at the boundary.
+  `sigsuspend` defers restoring the saved mask until the pending signal has
+  been delivered, and restores it if the signal is ignored or stops the task.
+  A dynamic musl test passed a signal on an alternate stack, a blocked pending
+  signal, and `sigsuspend` delivering an already-pending signal (handler ran,
+  `sigsuspend` returned `EINTR`).
 
 ### 2.2 Not done yet
 
@@ -169,9 +177,8 @@ win.
 - Some time64 compatibility calls (`clock_nanosleep_time64`,
   `utimensat_time64`) are stubs that return `ENOSYS`; normal values use the
   32-bit fallback. They need real implementations for post-2038 timestamps.
-- Linux `openat`/`*at`, `sigaltstack` (`SA_ONSTACK`), `rt_sigpending`,
-  `rt_sigsuspend`, `rt_sigtimedwait` and many other Linux syscalls are still
-  missing or use private numbers.
+- Linux `openat`/`*at`, `rt_sigtimedwait`/`sigwaitinfo` and many other Linux
+  syscalls are still missing or use private numbers.
 - `SA_RESTART` is accepted but interrupted syscalls still return `EINTR`; there
   is no signal-driven syscall restart path yet.
 - Syscall failure paths for signal delivery (`rt_sigreturn` with a malformed
@@ -516,9 +523,8 @@ current `init`/coreutils.
 
 ## 8. Immediate next actions
 
-1. Finish the remaining Linux ABI: `openat`/`*at` paths, `sigaltstack`/
-   `rt_sigsuspend`/`rt_sigpending`, and foreground-process-group/controlling-
-   terminal tty semantics.
+1. Finish the remaining Linux ABI: `openat`/`*at` paths, `rt_sigtimedwait`,
+   and foreground-process-group/controlling-terminal tty semantics.
 2. Harden file-backed VMA lifetime and test additional shared libraries beyond
    the interpreter/libc. Verify `MAP_FIXED` and partial `munmap` under that use.
 3. Remove the legacy private syscall numbers from the kernel dispatcher now

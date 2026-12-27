@@ -33,6 +33,18 @@
  * ============================================================================ */
 
 /* Signals whose default action is to terminate the task. */
+/* The kernel's masks use bit N for signal N, while Linux sigset_t uses
+ * bit N-1.  Convert at the Linux syscall boundary. */
+static uint32_t linux_mask_to_kernel(uint32_t mask)
+{
+    return (mask << 1) & 0xFFFFFFFEu;
+}
+
+static uint32_t kernel_mask_to_linux(uint32_t mask)
+{
+    return (mask >> 1) & 0x7FFFFFFFu;
+}
+
 static int sig_default_terminates(int sig)
 {
     switch (sig) {
@@ -161,7 +173,7 @@ int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
         old.sa_handler  = task->sig_handlers[signum];
         old.sa_flags    = task->sig_hflags[signum];
         old.sa_restorer = task->sig_restorer[signum];
-        old.sa_mask[0]  = task->sig_hmask[signum];
+        old.sa_mask[0]  = kernel_mask_to_linux(task->sig_hmask[signum]);
         old.sa_mask[1]  = 0;
         if (copy_to_user(user_old, &old, sizeof(old)) < 0)
             return -EFAULT;
@@ -177,7 +189,7 @@ int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
         task->sig_handlers[signum] = n.sa_handler;
         task->sig_hflags[signum]   = n.sa_flags;
         task->sig_restorer[signum] = n.sa_restorer;
-        task->sig_hmask[signum]    = n.sa_mask[0];
+        task->sig_hmask[signum]    = linux_mask_to_kernel(n.sa_mask[0]);
     }
     return 0;
 }
@@ -234,7 +246,7 @@ int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
         return -EINVAL;
 
     if (user_old) {
-        uint64_t old = (uint64_t)task->blocked;
+        uint64_t old = (uint64_t)kernel_mask_to_linux(task->blocked);
         if (copy_to_user(user_old, &old, sizeof(old)) < 0)
             return -EFAULT;
     }
@@ -246,7 +258,7 @@ int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
     if (copy_from_user(&new64, user_new, sizeof(new64)) < 0)
         return -EFAULT;
 
-    sigset_t new = (sigset_t)new64;
+    sigset_t new = linux_mask_to_kernel((uint32_t)new64);
     new &= ~((1u << SIGKILL) | (1u << SIGSTOP));
 
     switch (how) {
@@ -281,11 +293,49 @@ int sys_sigpending(sigset_t *user_set)
     return 0;
 }
 
+int sys_rt_sigpending(void *user_set, uint32_t sigsetsize)
+{
+    if (sigsetsize != 8)
+        return -EINVAL;
+    if (!user_set || !valid_user_pointer(user_set, 8))
+        return -EFAULT;
+
+    uint64_t set = (uint64_t)kernel_mask_to_linux(current->pending &
+                                                  current->blocked);
+    if (copy_to_user(user_set, &set, sizeof(set)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
 /**
  * sys_sigsuspend - Temporarily replace the signal mask and wait.
  * Returns -EINTR once a signal wakes us (the signal is delivered by
  * do_signal at the syscall return).
  */
+static void sigsuspend_finish(task_struct_t *task)
+{
+    if (task->sigsuspend_active) {
+        task->blocked = task->sigsuspend_saved_mask;
+        task->sigsuspend_active = 0;
+    }
+}
+
+static int sigsuspend_mask(uint32_t mask)
+{
+    task_struct_t *task = current;
+    task->sigsuspend_saved_mask = task->blocked;
+    task->sigsuspend_active = 1;
+    task->blocked = mask & ~((1u << SIGKILL) | (1u << SIGSTOP));
+
+    /* Wait until a signal is actually deliverable under the temporary mask.
+     * A wake-up for a blocked signal must not end sigsuspend.  Interrupts
+     * are disabled during syscalls, so this check and sleep_on() are atomic
+     * with respect to IRQ-driven wakeups. */
+    while (!(task->pending & ~task->blocked))
+        sleep_on(&task->wait);
+    return -EINTR;
+}
+
 int sys_sigsuspend(sigset_t *user_mask)
 {
     if (!user_mask || !valid_user_pointer(user_mask, sizeof(sigset_t)))
@@ -294,25 +344,20 @@ int sys_sigsuspend(sigset_t *user_mask)
     sigset_t mask;
     if (copy_from_user(&mask, user_mask, sizeof(mask)) < 0)
         return -EFAULT;
+    return sigsuspend_mask(mask);
+}
 
-    task_struct_t *task = current;
-    uint32_t old = task->blocked;
-    task->blocked = mask & ~((1u << SIGKILL) | (1u << SIGSTOP));
+int sys_rt_sigsuspend(void *user_mask, uint32_t sigsetsize)
+{
+    if (sigsetsize != 8)
+        return -EINVAL;
+    if (!user_mask || !valid_user_pointer(user_mask, 8))
+        return -EFAULT;
 
-    /* Race guard: a signal may have been delivered (pending bit set and
-     * wake_up fired) while we were RUNNING, before entering this syscall.
-     * send_signal only wakes BLOCKED tasks, so that wake is lost - if we
-     * sleep now we would never be woken.  Interrupts are disabled during
-     * syscalls (IF=0), so no signal can arrive between this check and
-     * sleep_on(): the sequence is atomic w.r.t. IRQ-driven wakeups. */
-    if (task->pending & ~task->blocked) {
-        task->blocked = old;
-        return -EINTR;
-    }
-
-    sleep_on(&task->wait);
-    task->blocked = old;
-    return -EINTR;
+    uint64_t mask64;
+    if (copy_from_user(&mask64, user_mask, sizeof(mask64)) < 0)
+        return -EFAULT;
+    return sigsuspend_mask(linux_mask_to_kernel((uint32_t)mask64));
 }
 
 /**
@@ -426,6 +471,68 @@ int sys_kill(int pid, int signum)
     return send_signal_group(-pid, signum) ? 0 : -ESRCH;
 }
 
+static int altstack_on(task_struct_t *task, uint32_t esp)
+{
+    return task->altstack_size != 0 &&
+           esp >= task->altstack_sp &&
+           esp < task->altstack_sp + task->altstack_size;
+}
+
+static void fill_altstack(task_struct_t *task, struct linux_stack_t *ss,
+                          uint32_t user_esp)
+{
+    if (!task->altstack_size) {
+        ss->ss_sp = 0;
+        ss->ss_flags = SS_DISABLE;
+        ss->ss_size = 0;
+    } else {
+        ss->ss_sp = task->altstack_sp;
+        ss->ss_flags = altstack_on(task, user_esp) ? SS_ONSTACK : 0;
+        ss->ss_size = task->altstack_size;
+    }
+}
+
+static int apply_altstack(task_struct_t *task, const struct linux_stack_t *ss)
+{
+    if (ss->ss_flags & ~SS_DISABLE)
+        return -EINVAL;
+    if (ss->ss_flags & SS_DISABLE) {
+        task->altstack_sp = 0;
+        task->altstack_size = 0;
+        return 0;
+    }
+    if (ss->ss_size < MINSIGSTKSZ)
+        return -ENOMEM;
+    task->altstack_sp = ss->ss_sp;
+    task->altstack_size = ss->ss_size;
+    return 0;
+}
+
+int sys_sigaltstack(void *user_new, void *user_old, uint32_t user_esp)
+{
+    task_struct_t *task = current;
+
+    if (user_old) {
+        struct linux_stack_t old;
+        if (!valid_user_pointer(user_old, sizeof(old)))
+            return -EFAULT;
+        fill_altstack(task, &old, user_esp);
+        if (copy_to_user(user_old, &old, sizeof(old)) < 0)
+            return -EFAULT;
+    }
+    if (user_new) {
+        struct linux_stack_t ss;
+        if (!valid_user_pointer(user_new, sizeof(ss)))
+            return -EFAULT;
+        if (copy_from_user(&ss, user_new, sizeof(ss)) < 0)
+            return -EFAULT;
+        int r = apply_altstack(task, &ss);
+        if (r < 0)
+            return r;
+    }
+    return 0;
+}
+
 static void fill_sigcontext(struct linux_sigcontext *sc, registers_t *regs,
                             uint32_t oldmask)
 {
@@ -447,7 +554,7 @@ static void fill_sigcontext(struct linux_sigcontext *sc, registers_t *regs,
     sc->eflags = REGS_FLAGS(regs);
     sc->esp_at_signal = REGS_USER_SP(regs);
     sc->ss = (uint16_t)REGS_SS(regs);
-    sc->oldmask = oldmask;
+    sc->oldmask = kernel_mask_to_linux(oldmask);
 }
 
 static int restore_sigcontext(registers_t *regs,
@@ -480,10 +587,11 @@ static void fill_siginfo(struct linux_siginfo *si, int sig)
 }
 
 static void fill_ucontext(struct linux_ucontext *uc, registers_t *regs,
-                          uint32_t oldmask)
+                          uint32_t oldmask, task_struct_t *task)
 {
     memset(uc, 0, sizeof(*uc));
-    uc->uc_sigmask[0] = oldmask;
+    uc->uc_sigmask[0] = kernel_mask_to_linux(oldmask);
+    fill_altstack(task, &uc->uc_stack, REGS_USER_SP(regs));
     fill_sigcontext(&uc->uc_mcontext, regs, oldmask);
 }
 
@@ -502,7 +610,7 @@ int sys_sigreturn(registers_t *regs)
     if (copy_from_user(&frame, (void *)frame_addr, sizeof(frame)) < 0)
         return -EFAULT;
 
-    current->blocked = frame.sc.oldmask &
+    current->blocked = linux_mask_to_kernel(frame.sc.oldmask) &
                        ~((1u << SIGKILL) | (1u << SIGSTOP));
     return restore_sigcontext(regs, &frame.sc);
 }
@@ -521,8 +629,9 @@ int sys_rt_sigreturn(registers_t *regs)
     if (copy_from_user(&frame, (void *)frame_addr, sizeof(frame)) < 0)
         return -EFAULT;
 
-    current->blocked = frame.uc.uc_sigmask[0] &
+    current->blocked = linux_mask_to_kernel(frame.uc.uc_sigmask[0]) &
                        ~((1u << SIGKILL) | (1u << SIGSTOP));
+    apply_altstack(current, &frame.uc.uc_stack);
     return restore_sigcontext(regs, &frame.uc.uc_mcontext);
 }
 
@@ -576,8 +685,10 @@ void do_signal(registers_t *regs)
         uint32_t handler = task->sig_handlers[sig];
 
         /* Ignored? */
-        if (handler == SIG_IGN)
+        if (handler == SIG_IGN) {
+            sigsuspend_finish(task);
             continue;
+        }
 
         /* Default action? */
         if (handler == SIG_DFL) {
@@ -598,9 +709,11 @@ void do_signal(registers_t *regs)
                 if (parent && parent != task)
                     wake_up(&parent->wait);
 
+                sigsuspend_finish(task);
                 schedule();                 /* blocked until SIGCONT */
                 continue;                   /* re-scan pending (e.g. SIGKILL) */
             }
+            sigsuspend_finish(task);
             continue;                       /* default ignore: SIGCHLD, ... */
         }
 
@@ -610,11 +723,23 @@ void do_signal(registers_t *regs)
 
         uint32_t flags = task->sig_hflags[sig];
         uint32_t old_blocked = task->blocked;
+        if (task->sigsuspend_active) {
+            old_blocked = task->sigsuspend_saved_mask;
+            task->sigsuspend_active = 0;
+        }
         uint32_t add = task->sig_hmask[sig];
         if (!(flags & SA_NODEFER))
             add |= mask;
 
         uint32_t old_esp = REGS_USER_SP(regs);
+        uint32_t signal_esp = old_esp;
+        uint32_t stack_limit = task->mm.stack_start;
+        if ((flags & SA_ONSTACK) && task->altstack_size &&
+            !altstack_on(task, old_esp)) {
+            signal_esp = task->altstack_sp + task->altstack_size;
+            stack_limit = task->altstack_sp;
+        }
+
         uint32_t restorer = task->sig_restorer[sig];
         uint32_t frame_addr, frame_size;
         uint32_t pinfo = 0, puc = 0;
@@ -623,9 +748,9 @@ void do_signal(registers_t *regs)
             struct linux_rt_sigframe rf;
 
             frame_size = sizeof(rf);
-            frame_addr = old_esp - frame_size;
+            frame_addr = signal_esp - frame_size;
             frame_addr = ((frame_addr + 4) & ~15u) - 4;
-            if (frame_addr < task->mm.stack_start)
+            if (frame_addr < stack_limit)
                 continue;
 
             if (!(flags & SA_RESTORER) || restorer == 0) {
@@ -646,7 +771,7 @@ void do_signal(registers_t *regs)
             rf.puc = frame_addr +
                      offsetof(struct linux_rt_sigframe, uc);
             fill_siginfo(&rf.info, sig);
-            fill_ucontext(&rf.uc, regs, old_blocked);
+            fill_ucontext(&rf.uc, regs, old_blocked, task);
             if (copy_to_user((void *)frame_addr, &rf, sizeof(rf)) < 0)
                 continue;
 
@@ -659,9 +784,9 @@ void do_signal(registers_t *regs)
             struct linux_sigframe sf;
 
             frame_size = sizeof(sf);
-            frame_addr = old_esp - frame_size;
+            frame_addr = signal_esp - frame_size;
             frame_addr = ((frame_addr + 4) & ~15u) - 4;
-            if (frame_addr < task->mm.stack_start)
+            if (frame_addr < stack_limit)
                 continue;
 
             if (!(flags & SA_RESTORER) || restorer == 0) {

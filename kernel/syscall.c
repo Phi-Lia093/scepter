@@ -2287,6 +2287,16 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_rt_sigprocmask((int)arg1, (void *)arg2,
                                       (void *)arg3, (uint32_t)arg4);
 
+        case SYS_RT_SIGPENDING:
+            return sys_rt_sigpending((void *)arg1, (uint32_t)arg2);
+
+        case SYS_RT_SIGSUSPEND:
+            return sys_rt_sigsuspend((void *)arg1, (uint32_t)arg2);
+
+        case SYS_SIGALTSTACK:
+            return sys_sigaltstack((void *)arg1, (void *)arg2,
+                                   REGS_USER_SP(regs));
+
         case SYS_GETPGID:
             return sys_getpgid((int)arg1);
 

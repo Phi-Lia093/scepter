@@ -153,6 +153,10 @@ typedef struct task_struct {
     uint32_t      sig_hmask[NSIG];    /* extra signals blocked during handler   */
     uint32_t      sig_hflags[NSIG];   /* SA_* flags for each signal             */
     uint32_t      sig_restorer[NSIG]; /* Linux SA_RESTORER trampoline           */
+    uint32_t      altstack_sp;        /* sigaltstack base (0 = disabled)        */
+    uint32_t      altstack_size;      /* sigaltstack size                       */
+    uint32_t      sigsuspend_saved_mask; /* mask to restore after sigsuspend    */
+    int           sigsuspend_active;  /* a sigsuspend is waiting for delivery   */
 
     /* ---- Stop / Continue (job control) ---- */
     uint32_t      stop_sig;        /* signal that stopped us (0 = running)    */

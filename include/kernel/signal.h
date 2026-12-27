@@ -62,6 +62,11 @@
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
 
+/* sigaltstack() flags; Linux i386 MINSIGSTKSZ is 2048. */
+#define SS_ONSTACK  1
+#define SS_DISABLE  2
+#define MINSIGSTKSZ 2048
+
 /* A signal mask (sigset_t on the user ABI is a plain 32-bit bitmask). */
 typedef uint32_t sigset_t;
 
@@ -125,6 +130,11 @@ int sys_sigprocmask(int how, sigset_t *user_new, sigset_t *user_old);
 /* Linux i386 rt_sigprocmask(2): the user sigset is 64 bits wide. */
 int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
                        uint32_t sigsetsize);
+int sys_rt_sigpending(void *user_set, uint32_t sigsetsize);
+int sys_rt_sigsuspend(void *user_mask, uint32_t sigsetsize);
+
+/* Linux i386 sigaltstack(2).  user_esp is the caller's user stack pointer. */
+int sys_sigaltstack(void *user_new, void *user_old, uint32_t user_esp);
 
 /**
  * sys_sigpending - Examine pending (not-yet-delivered) signals.

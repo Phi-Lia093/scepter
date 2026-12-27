@@ -210,6 +210,9 @@
 /* ---- Linux real-time signal ABI (i386 174..179) ---- */
 #define SYS_RT_SIGACTION 174
 #define SYS_RT_SIGPROCMASK 175
+#define SYS_RT_SIGPENDING 176
+#define SYS_RT_SIGSUSPEND 179
+#define SYS_SIGALTSTACK 186
 #define SYS_RT_SIGRETURN 173
 
 /* ---- i386 TLS (Linux i386 ABI 243..244) ---- */
