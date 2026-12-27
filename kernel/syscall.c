@@ -200,10 +200,7 @@ static int sys_close(int fd)
  */
 static int sys_ioctl(int fd, uint32_t cmd, uint32_t arg)
 {
-    int r = fs_ioctl(fd, cmd, arg);
-    if (r < 0)
-        return -ENOTTY;
-    return r;
+    return fs_ioctl(fd, cmd, arg);
 }
 
 /**

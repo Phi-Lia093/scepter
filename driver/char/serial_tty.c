@@ -25,6 +25,8 @@
 #include "lib/printk.h"
 #include "lib/string.h"
 #include "kernel/signal.h"
+#include "kernel/sched.h"
+#include "errno.h"
 #include <stdint.h>
 
 #define SERIAL_TTY_LINE_MAX 256
@@ -44,6 +46,7 @@ static struct {
     int raw_len;
     int raw_pos;
     volatile int foreground_pgid;
+    volatile int session;
     int active;
     uint16_t cols;
     uint16_t rows;
@@ -211,6 +214,12 @@ static int serial_tty_read(int scnd_id)
 {
     (void)scnd_id;
 
+    if (st.session && current->sid == st.session &&
+        current->pgid != st.foreground_pgid) {
+        send_signal_group(current->pgid, SIGTTIN);
+        return -EINTR;
+    }
+
     serial_tty_drain();
 
     if (st.line_ready) {
@@ -237,6 +246,12 @@ static int serial_tty_poll(int scnd_id)
 static int serial_tty_write(int scnd_id, char c)
 {
     (void)scnd_id;
+    if ((st.termios.c_lflag & TOSTOP) && st.session &&
+        current->sid == st.session &&
+        current->pgid != st.foreground_pgid) {
+        send_signal_group(current->pgid, SIGTTOU);
+        return -EINTR;
+    }
     serial_write_char(c);
     return 0;
 }
@@ -250,39 +265,61 @@ static int serial_tty_ioctl(int prim_id, int scnd_id, unsigned int command,
     switch (command) {
     case TCGETS:
         return copy_to_user((void *)arg, &st.termios,
-                            sizeof(st.termios)) < 0 ? -1 : 0;
+                            sizeof(st.termios)) < 0 ? -EFAULT : 0;
     case TCSETS:
     case TCSETSW:
         return copy_from_user(&st.termios, (void *)arg,
-                              sizeof(st.termios)) < 0 ? -1 : 0;
+                              sizeof(st.termios)) < 0 ? -EFAULT : 0;
     case TCSETSF:
         if (copy_from_user(&st.termios, (void *)arg,
                            sizeof(st.termios)) < 0)
-            return -1;
+            return -EFAULT;
         tty_reset_input();
         return 0;
     case TIOCGWINSZ: {
         struct kernel_winsize ws = { st.rows, st.cols, 0, 0 };
-        return copy_to_user((void *)arg, &ws, sizeof(ws)) < 0 ? -1 : 0;
+        return copy_to_user((void *)arg, &ws, sizeof(ws)) < 0 ? -EFAULT : 0;
     }
+    case TIOCSCTTY:
+        if (current->sid != current->pid)
+            return -EPERM;
+        if (st.session && st.session != current->sid)
+            return -EPERM;
+        st.session = current->sid;
+        st.foreground_pgid = current->pgid;
+        return 0;
+    case TIOCNOTTY:
+        if (!st.session || st.session != current->sid)
+            return -ENOTTY;
+        if (current->sid == current->pid) {
+            if (st.foreground_pgid > 0) {
+                send_signal_group(st.foreground_pgid, SIGHUP);
+                send_signal_group(st.foreground_pgid, SIGCONT);
+            }
+            st.session = 0;
+            st.foreground_pgid = 0;
+        }
+        return 0;
     case TIOCSPGRP: {
         int pgid;
+        if (st.session && st.session != current->sid)
+            return -EPERM;
         if (copy_from_user(&pgid, (void *)arg, sizeof(pgid)) < 0)
-            return -1;
+            return -EFAULT;
         st.foreground_pgid = pgid;
         return 0;
     }
     case TIOCGPGRP: {
         int pgid = st.foreground_pgid;
         if (copy_to_user((void *)arg, &pgid, sizeof(pgid)) < 0)
-            return -1;
+            return -EFAULT;
         return 0;
     }
     case TTY_IOCTL_CLEAR:
     case TIOCOUTQ:
         return 0;
     default:
-        return -1;
+        return -ENOTTY;
     }
 }
 
@@ -292,6 +329,18 @@ static char_ops_t serial_tty_ops = {
     .poll  = serial_tty_poll,
     .ioctl = serial_tty_ioctl,
 };
+
+void serial_tty_hangup_session(int sid)
+{
+    if (!sid || st.session != sid)
+        return;
+    if (st.foreground_pgid > 0) {
+        send_signal_group(st.foreground_pgid, SIGHUP);
+        send_signal_group(st.foreground_pgid, SIGCONT);
+    }
+    st.session = 0;
+    st.foreground_pgid = 0;
+}
 
 void serial_tty_init(void)
 {

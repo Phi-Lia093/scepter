@@ -8,6 +8,7 @@
 
 #include "fs/tmpfs.h"
 #include "fs/fs.h"
+#include "errno.h"
 #include "kernel/sched.h"
 #include "mm/slab.h"
 #include "lib/list.h"
@@ -544,7 +545,7 @@ static int tmpfs_utime(void *fs_private, const char *path,
 static int tmpfs_ioctl(void *file_private, uint32_t cmd, uint32_t arg)
 {
     (void)file_private; (void)cmd; (void)arg;
-    return -1;
+    return -ENOTTY;
 }
 
 static int tmpfs_poll(void *file_private)

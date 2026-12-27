@@ -181,7 +181,9 @@ loader that supplies no boot info.
   waiting (capped at nice -20), so low-priority tasks cannot starve.
 * `/dev/ttyS0` is a serial tty with canonical line editing, echo, signals and
   termios ioctls; `/dev/kmsg` now has its own device ID (16), separate from
-  the raw `serial0` device (10).
+  the raw `serial0` device (10).  `tty0`/`ttyS0` track controlling sessions
+  (`TIOCSCTTY`/`TIOCNOTTY`), enforce background `SIGTTIN` and `TOSTOP`
+  `SIGTTOU`, and hang up on session-leader exit.
 
 ## Source layout
 

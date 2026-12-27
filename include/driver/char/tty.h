@@ -100,6 +100,9 @@ void tty_set_foreground(int pgid);
  */
 int tty_get_foreground(void);
 
+/* Session leader exit: hang up this tty if it owns the session. */
+void tty_hangup_session(int sid);
+
 /**
  * Handle a raw input byte that may be an ISIG control character
  * (^C / ^\ / ^Z).  If ISIG is enabled and a foreground process exists,

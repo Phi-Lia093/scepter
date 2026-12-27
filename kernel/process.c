@@ -23,6 +23,8 @@
 #include "linux/dirent.h"
 #include "kernel/linux_abi.h"
 #include "driver/char/random.h"
+#include "driver/char/tty.h"
+#include "driver/char/serial.h"
 
 /* ============================================================================
  * Process Termination (exit)
@@ -48,6 +50,13 @@ void do_exit(int status)
         task->exit_code = (status - 128) & 0x7f;
     else
         task->exit_code = (status & 0xff) << 8;
+
+    /* A session leader exiting hangs up its controlling terminal and sends
+     * SIGHUP plus SIGCONT to the foreground process group. */
+    if (task->sid && task->sid == task->pid) {
+        tty_hangup_session((int)task->sid);
+        serial_tty_hangup_session((int)task->sid);
+    }
     
     /* Declare loop variables once for all uses */
     list_head_t *pos, *tmp;

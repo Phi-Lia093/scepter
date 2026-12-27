@@ -18,6 +18,7 @@
 
 #include "fs/procfs.h"
 #include "fs/fs.h"
+#include "errno.h"
 #include "kernel/sched.h"
 #include "kernel/syscall.h"
 #include "mm/buddy.h"
@@ -480,7 +481,7 @@ static int procfs_write(void *file_private, const void *buf, size_t count)
 static int procfs_ioctl(void *file_private, uint32_t cmd, uint32_t arg)
 {
     (void)file_private; (void)cmd; (void)arg;
-    return -1;
+    return -ENOTTY;
 }
 
 static int procfs_truncate(void *file_private, uint32_t length)

@@ -67,6 +67,7 @@ int serial_try_read(int port_id);
 
 /* /dev/ttyS0 line-discipline front end (driver/char/serial_tty.c). */
 void serial_tty_init(void);
+void serial_tty_hangup_session(int sid);
 void serial_tty_tick(void);     /* called from the PIT tick */
 
 /**

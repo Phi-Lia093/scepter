@@ -1,4 +1,5 @@
 #include "driver/char/kbd.h"
+#include "errno.h"
 #include "driver/char/char.h"
 #include "driver/char/tty.h"
 #include "irq.h"
@@ -190,7 +191,7 @@ static int kbd_write(int scnd_id, char c)
 static int kbd_ioctl(int prim_id, int scnd_id, unsigned int command, uint32_t arg)
 {
     (void)prim_id; (void)scnd_id; (void)command; (void)arg;
-    return -1;
+    return -ENOTTY;
 }
 
 /* =========================================================================

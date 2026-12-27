@@ -1,4 +1,5 @@
 #include "driver/video/fbdev.h"
+#include "errno.h"
 #include "driver/char/char.h"
 #include "fs/devfs.h"
 #include "kernel/syscall.h"
@@ -80,17 +81,17 @@ static int fbdev_ioctl(int prim_id, int scnd_id, unsigned int command,
         struct fb_var_screeninfo v;
         fbdev_var_screeninfo(&v);
         if (copy_to_user((void *)arg, &v, sizeof(v)) < 0)
-            return -1;
+            return -EFAULT;
         return 0;
     }
     case FBIOPUT_VSCREENINFO: {
         struct fb_var_screeninfo v;
         if (copy_from_user(&v, (void *)arg, sizeof(v)) < 0)
-            return -1;
+            return -EFAULT;
         /* Only accept a matching pixel format.  The buffer has no virtual
          * area (xres_virtual == xres), so clamp any panning offsets. */
         if (v.bits_per_pixel != fbdev_fb.bpp)
-            return -1;
+            return -EINVAL;
         return 0;
     }
     case FBIOGET_FSCREENINFO: {
@@ -110,13 +111,13 @@ static int fbdev_ioctl(int prim_id, int scnd_id, unsigned int command,
         f.mmio_len    = 0;
         f.accel       = 0;
         if (copy_to_user((void *)arg, &f, sizeof(f)) < 0)
-            return -1;
+            return -EFAULT;
         return 0;
     }
     case FBIO_WAITFORVSYNC:
         return 0;   /* no-op (single buffering) */
     default:
-        return -1;
+        return -ENOTTY;
     }
 }
 

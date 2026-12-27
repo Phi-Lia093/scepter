@@ -9,6 +9,7 @@
  * ============================================================================ */
 
 #include "driver/char/random.h"
+#include "errno.h"
 #include "driver/char/char.h"
 #include "fs/devfs.h"
 #include "lib/printk.h"
@@ -130,7 +131,7 @@ static int random_ioctl(int prim_id, int scnd_id, unsigned int command,
          * here (no copy_to_user), so report via the return value instead. */
         return (int)ent;
     }
-    return -1;
+    return -ENOTTY;
 }
 
 /* ----------------------------------------------------------------------------

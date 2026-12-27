@@ -6,6 +6,7 @@
 #include "fs/devfs.h"
 #include "kernel/signal.h"
 #include "kernel/sched.h"
+#include "errno.h"
 #include "lib/printk.h"
 #include <stdint.h>
 
@@ -50,6 +51,8 @@ static int tty_be_ready = 0;
 /* PID of the process group that owns the terminal (receives Ctrl-C etc.).
  * 0 = no owner yet; the shell sets it around each foreground child. */
 static volatile int tty_foreground_pgid = 0;
+/* Session that owns this tty as its controlling terminal (0 = none). */
+static volatile int tty_session = 0;
 
 /* =========================================================================
  * termios state + line discipline buffers
@@ -394,6 +397,18 @@ int tty_get_foreground(void)
     return tty_foreground_pgid;
 }
 
+void tty_hangup_session(int sid)
+{
+    if (!sid || tty_session != sid)
+        return;
+    if (tty_foreground_pgid > 0) {
+        send_signal_group(tty_foreground_pgid, SIGHUP);
+        send_signal_group(tty_foreground_pgid, SIGCONT);
+    }
+    tty_session = 0;
+    tty_foreground_pgid = 0;
+}
+
 /* Process one raw input byte through the termios state machine.
  * May echo, send a signal, or buffer the byte. */
 static void tty_process_byte(int c)
@@ -488,6 +503,12 @@ static int tty_read(int scnd_id)
 {
     (void)scnd_id;
 
+    if (tty_session && current->sid == tty_session &&
+        current->pgid != tty_foreground_pgid) {
+        send_signal_group(current->pgid, SIGTTIN);
+        return -EINTR;
+    }
+
     for (;;) {
         /* 1. Return bytes from a completed canonical line. */
         if (tty_line_ready) {
@@ -576,6 +597,12 @@ static int tty_poll(int scnd_id)
 static int tty_write_cb(int scnd_id, char c)
 {
     (void)scnd_id;
+    if ((tty_termios.c_lflag & TOSTOP) && tty_session &&
+        current->sid == tty_session &&
+        current->pgid != tty_foreground_pgid) {
+        send_signal_group(current->pgid, SIGTTOU);
+        return -EINTR;
+    }
     if ((tty_termios.c_oflag & OPOST) && (tty_termios.c_oflag & ONLCR) &&
         c == '\n') {
         tty_putchar('\r');
@@ -603,41 +630,63 @@ static int tty_ioctl(int prim_id, int scnd_id, unsigned int command, uint32_t ar
     case TCGETS:
         if (copy_to_user((void *)arg, &tty_termios,
                          sizeof(tty_termios)) < 0)
-            return -1;
+            return -EFAULT;
         return 0;
     case TCSETS:
     case TCSETSW:
         if (copy_from_user(&tty_termios, (void *)arg,
                            sizeof(tty_termios)) < 0)
-            return -1;
+            return -EFAULT;
         return 0;
     case TCSETSF:   /* flush input on change */
         if (copy_from_user(&tty_termios, (void *)arg,
                            sizeof(tty_termios)) < 0)
-            return -1;
+            return -EFAULT;
         tty_reset_input();
         return 0;
     case TIOCGWINSZ: {
         struct kernel_winsize ws = { tty.rows, tty.cols, 0, 0 };
         if (copy_to_user((void *)arg, &ws, sizeof(ws)) < 0)
-            return -1;
+            return -EFAULT;
         return 0;
     }
+    case TIOCSCTTY:
+        if (current->sid != current->pid)
+            return -EPERM;
+        if (tty_session && tty_session != current->sid)
+            return -EPERM;
+        tty_session = current->sid;
+        tty_foreground_pgid = current->pgid;
+        return 0;
+    case TIOCNOTTY:
+        if (!tty_session || tty_session != current->sid)
+            return -ENOTTY;
+        if (current->sid == current->pid) {
+            if (tty_foreground_pgid > 0) {
+                send_signal_group(tty_foreground_pgid, SIGHUP);
+                send_signal_group(tty_foreground_pgid, SIGCONT);
+            }
+            tty_session = 0;
+            tty_foreground_pgid = 0;
+        }
+        return 0;
     case TIOCSPGRP: {
         int pgid;
+        if (tty_session && tty_session != current->sid)
+            return -EPERM;
         if (copy_from_user(&pgid, (void *)arg, sizeof(pgid)) < 0)
-            return -1;
+            return -EFAULT;
         tty_set_foreground(pgid);
         return 0;
     }
     case TIOCGPGRP: {
         int pgid = tty_get_foreground();
         if (copy_to_user((void *)arg, &pgid, sizeof(pgid)) < 0)
-            return -1;
+            return -EFAULT;
         return 0;
     }
     default:
-        return -1;
+        return -ENOTTY;
     }
 }
 

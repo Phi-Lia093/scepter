@@ -13,6 +13,7 @@
 #include "sys/wait.h"
 #include "sys/stat.h"
 #include "sys/mount.h"
+#include "sys/ioctl.h"
 #include "errno.h"
 
 int main(int argc, char *argv[], char *envp[])
@@ -60,6 +61,8 @@ int main(int argc, char *argv[], char *envp[])
     }
     dup(0);
     dup(0);
+    if (ioctl(STDIN_FILENO, TIOCSCTTY, 0) < 0)
+        printf("init: TIOCSCTTY failed (errno=%d)\n", errno);
     write(STDOUT_FILENO, "\033[2J\033[H", 7);
 
     printf("Scepter OS - init running\n");

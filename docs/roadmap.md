@@ -264,6 +264,15 @@ win.
   with the original argument registers. A dynamic musl test verified that a
   blocked pipe read restarted after a handled signal and returned the data,
   while `nanosleep` correctly returned `EINTR` instead of restarting.
+- Controlling terminals now have tty session ownership on both `tty0` and
+  `ttyS0`, `TIOCSCTTY`/`TIOCNOTTY`, background-read `SIGTTIN`, `TOSTOP`
+  background-write `SIGTTOU`, session-leader exit hangup, and foreground
+  restoration. `init` claims its console with `TIOCSCTTY`; the shell sets its
+  own group as the foreground group at startup. A dynamic test verified the
+  foreground group, `TIOCSCTTY` `EPERM` from a non-leader, `SIGTTIN` and
+  `SIGTTOU` stops, a new session acquiring the free `tty0`, and reacquisition
+  after the first session leader exited. The ioctl layer was also fixed to
+  preserve driver errno values instead of flattening everything to `ENOTTY`.
 - Directory-fd `*at` resolution works. `open_file_t` records the resolved
   absolute path when a file is opened, and the `*at` wrappers resolve relative
   paths against the dirfd's path (rejecting non-directory fds with `ENOTDIR`).
@@ -284,18 +293,18 @@ win.
   remain unimplemented.
 - Syscall failure paths for signal delivery (`rt_sigreturn` with a malformed
   frame) return `EFAULT` instead of forcing a `SIGSEGV`.
-- Full controlling-terminal/session semantics are not complete: there is no
-  per-process controlling terminal, `TIOCSCTTY`, `SIGTTIN`/`SIGTTOU` or
-  background-read/write enforcement. Foreground group signaling and basic
-  shell job-group setup work.
+- Controlling-terminal coverage is partial: `O_NOCTTY` open assignment,
+  non-leader `TIOCNOTTY`/per-process detach, pgrp-session validation and the
+  full job-control test matrix remain. tty session ownership, `TIOCSCTTY`,
+  `TIOCNOTTY`, background `SIGTTIN`, `TOSTOP`/`SIGTTOU` and session-leader
+  hangup now work.
 - Additional shared-library coverage is still narrow: one `dlopen`/`dlsym`
   test has been run; broader library and dlclose/reload coverage remains.
 - The raw boot path, boot-info v2/initramfs handoff and CHS/E820 fallbacks
   work, but real VBE mode setting from stage 2 and boot-result/attempt-counter
   bookkeeping are still missing.
 - The buddy allocator manages at most `min(RAM/4, 896 MiB)`.
-- There are no Linux sockets, no threads/futex and no SMP; advanced
-  controlling-terminal/session checking is also still missing.
+- There are no Linux sockets, no threads/futex and no SMP.
 - The missing hardware support is detailed in section 2.3.
 
 ### 2.3 Hardware gaps
@@ -623,8 +632,7 @@ current `init`/coreutils.
 
 ## 8. Immediate next actions
 
-1. Finish the remaining Linux ABI: controlling-terminal/session semantics
-   (`TIOCSCTTY`/`SIGTTIN`/`SIGTTOU`).
+1. Run the POSIX test suites and fix the remaining Linux ABI edge cases.
 2. Expand shared-library coverage beyond the single `dlopen`/`dlsym` test,
    including partial `munmap` and `MAP_FIXED` interactions.
 3. Make the remaining old 16-bit uid/gid and `set*` compatibility calls

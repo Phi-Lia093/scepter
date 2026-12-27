@@ -5,6 +5,7 @@
  * ============================================================================ */
 
 #include "driver/char/rtc.h"
+#include "errno.h"
 #include "driver/char/char.h"
 #include "fs/devfs.h"
 #include "lib/printk.h"
@@ -192,7 +193,7 @@ static int rtc_ioctl(int prim_id, int scnd_id, unsigned int command,
     (void)prim_id; (void)scnd_id; (void)arg;
     if (command == IOCTL_RTC_GET_TIME)
         return (int)rtc_get_unix_time();
-    return -1;
+    return -ENOTTY;
 }
 
 /* =========================================================================

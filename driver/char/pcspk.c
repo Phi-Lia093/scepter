@@ -7,6 +7,7 @@
  * ============================================================================ */
 
 #include "driver/char/pcspk.h"
+#include "errno.h"
 #include "driver/char/char.h"
 #include "fs/devfs.h"
 #include "io.h"
@@ -106,7 +107,7 @@ static int pcspk_ioctl(int prim_id, int scnd_id, unsigned int command,
         case IOCTL_PCSPK_GET:
             return (int)current_freq;
         default:
-            return -1;
+            return -ENOTTY;
     }
 }
 

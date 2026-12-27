@@ -1020,6 +1020,7 @@ int main(int argc, char *argv[], char *envp[])
     /* Become a process-group leader so foreground job groups can be
      * independent of init's process group. */
     setpgid(0, 0);
+    tcsetpgrp(STDIN_FILENO, getpgrp());
 
     /* Sensible environment defaults. */
     if (!getenv("PATH"))

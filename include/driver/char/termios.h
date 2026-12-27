@@ -110,8 +110,10 @@ struct kernel_termios {
 #define TCSETSF   0x5404
 #define TCGETA    0x5405
 #define TCSETA    0x5406
+#define TIOCSCTTY 0x540E
 #define TIOCGPGRP 0x540F
 #define TIOCSPGRP 0x5410
+#define TIOCNOTTY 0x5422
 #define TIOCOUTQ  0x5411
 #define TIOCSTI   0x5412
 #define TIOCGWINSZ 0x5413

@@ -1,4 +1,5 @@
 #include "driver/char/mouse.h"
+#include "errno.h"
 #include "driver/char/char.h"
 #include "irq.h"
 #include "fs/devfs.h"
@@ -170,7 +171,7 @@ static int mouse_ioctl(int prim_id, int scnd_id, unsigned int command,
     (void)scnd_id;
     (void)command;
     (void)arg;
-    return -1;
+    return -ENOTTY;
 }
 
 /* -------------------------------------------------------------------------

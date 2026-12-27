@@ -345,7 +345,7 @@ static int devfs_truncate(void *file_private, uint32_t length)
 static int devfs_ioctl(void *file_private, uint32_t cmd, uint32_t arg)
 {
     devfs_file_t *f = (devfs_file_t *)file_private;
-    if (!f || !f->node) return -1;
+    if (!f || !f->node) return -ENOTTY;
 
     devfs_node_t *node = f->node;
 
@@ -354,7 +354,7 @@ static int devfs_ioctl(void *file_private, uint32_t cmd, uint32_t arg)
         return cioctl(node->dev_id, node->minor, cmd, arg);
     }
 
-    return -1;  /* Block devices don't support ioctl yet */
+    return -ENOTTY;  /* Block devices don't support ioctl yet */
 }
 
 /* ---- readdir ---- */
