@@ -561,8 +561,12 @@ static int do_builtin(command_t *c)
         }
         for (int i = 0; i < MAX_JOBS; i++)
             if (jobs[i] == p) jobs[i] = 0;
+        int fg = p;
+        ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
         int st;
         waitpid(p, &st, 0);
+        fg = 0;
+        ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
         return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
     }
 
@@ -682,6 +686,7 @@ static int run_simple(command_t *c)
         return -1;
     }
     if (pid == 0) {
+        setpgid(0, 0);
         if (setup_redirection(c) < 0)
             exit(1);
         if (is_builtin(c->argv[0])) {
@@ -692,6 +697,10 @@ static int run_simple(command_t *c)
         fprintf(stderr, "sh: %s: exec failed\n", c->argv[0]);
         exit(126);
     }
+
+    /* Put the child in its own process group.  Do it in both parent and
+     * child to close the fork/exec race. */
+    setpgid(pid, pid);
 
     if (c->background) {
         printf("[%d]\n", pid);
@@ -741,6 +750,11 @@ static int run_pipeline(command_t *cmds, int n)
         }
 
         if (pid == 0) {
+            /* All pipeline stages share the first stage's process group. */
+            if (i == 0)
+                setpgid(0, 0);
+            else
+                setpgid(0, pids[0]);
             /* child: wire up the pipe ends */
             if (prev_read >= 0) {
                 dup2(prev_read, STDIN_FILENO);
@@ -776,10 +790,14 @@ static int run_pipeline(command_t *cmds, int n)
         prev_read = fds[0];
         if (fds[1] >= 0) close(fds[1]);
         pids[i] = pid;
+        if (i == 0)
+            setpgid(pid, pid);
+        else
+            setpgid(pid, pids[0]);
     }
 
     if (!bg) {
-        int fg = pids[n - 1];
+        int fg = pids[0];
         ioctl(STDOUT_FILENO, TIOCSPGRP, (unsigned int)&fg);
         int status = 0;
         for (int i = 0; i < n; i++) {
@@ -998,6 +1016,10 @@ int main(int argc, char *argv[], char *envp[])
     (void)argc;
     (void)argv;
     (void)envp;
+
+    /* Become a process-group leader so foreground job groups can be
+     * independent of init's process group. */
+    setpgid(0, 0);
 
     /* Sensible environment defaults. */
     if (!getenv("PATH"))

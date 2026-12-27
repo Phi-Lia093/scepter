@@ -49,7 +49,7 @@ static int tty_be_ready = 0;
 
 /* PID of the process group that owns the terminal (receives Ctrl-C etc.).
  * 0 = no owner yet; the shell sets it around each foreground child. */
-static volatile int tty_foreground_pid = 0;
+static volatile int tty_foreground_pgid = 0;
 
 /* =========================================================================
  * termios state + line discipline buffers
@@ -324,7 +324,7 @@ int tty_handle_control(int ascii)
     if (!(tty_termios.c_lflag & ISIG))
         return 0;
 
-    int fg = tty_foreground_pid;
+    int fg = tty_foreground_pgid;
     int signum = 0;
 
     if (ascii == tty_termios.c_cc[VINTR])
@@ -338,8 +338,8 @@ int tty_handle_control(int ascii)
         return 0;
 
     if (fg > 0) {
-        extern int send_signal(uint32_t pid, int signum);
-        send_signal((uint32_t)fg, signum);
+        extern int send_signal_group(int pgid, int signum);
+        send_signal_group(fg, signum);
         return 1;    /* consumed: do not enqueue */
     }
     return 0;        /* no foreground process: let the reader see it */
@@ -382,16 +382,16 @@ static void tty_reset_input(void)
     tty_raw_pos = 0;
 }
 
-/* Set the foreground process PID (the one that receives Ctrl-C). */
-void tty_set_foreground(int pid)
+/* Set the foreground process group (the group that receives Ctrl-C). */
+void tty_set_foreground(int pgid)
 {
-    tty_foreground_pid = pid;
+    tty_foreground_pgid = pgid;
 }
 
-/* PID of the current foreground process, or 0 if none. */
+/* PGID of the current foreground process group, or 0 if none. */
 int tty_get_foreground(void)
 {
-    return tty_foreground_pid;
+    return tty_foreground_pgid;
 }
 
 /* Process one raw input byte through the termios state machine.

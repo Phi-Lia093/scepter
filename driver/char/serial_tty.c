@@ -32,7 +32,7 @@
 
 extern int copy_from_user(void *kernel_dst, const void *user_src, size_t n);
 extern int copy_to_user(void *user_dst, const void *kernel_src, size_t n);
-extern int send_signal(uint32_t pid, int signum);
+extern int send_signal_group(int pgid, int signum);
 
 static struct {
     struct kernel_termios termios;
@@ -43,7 +43,7 @@ static struct {
     char raw[SERIAL_TTY_LINE_MAX];
     int raw_len;
     int raw_pos;
-    volatile int foreground_pid;
+    volatile int foreground_pgid;
     int active;
     uint16_t cols;
     uint16_t rows;
@@ -128,9 +128,9 @@ static void tty_process_byte(int c)
         else if (c == st.termios.c_cc[VQUIT]) signum = SIGQUIT;
         else if (c == st.termios.c_cc[VSUSP]) signum = SIGTSTP;
         if (signum) {
-            int fg = st.foreground_pid;
+            int fg = st.foreground_pgid;
             if (fg > 0) {
-                send_signal((uint32_t)fg, signum);
+                send_signal_group(fg, signum);
                 if (lflag & ICANON)
                     st.line_len = 0;
                 return;
@@ -265,11 +265,19 @@ static int serial_tty_ioctl(int prim_id, int scnd_id, unsigned int command,
         struct kernel_winsize ws = { st.rows, st.cols, 0, 0 };
         return copy_to_user((void *)arg, &ws, sizeof(ws)) < 0 ? -1 : 0;
     }
-    case TIOCSPGRP:
-        st.foreground_pid = (int)arg;
+    case TIOCSPGRP: {
+        int pgid;
+        if (copy_from_user(&pgid, (void *)arg, sizeof(pgid)) < 0)
+            return -1;
+        st.foreground_pgid = pgid;
         return 0;
-    case TIOCGPGRP:
-        return st.foreground_pid;
+    }
+    case TIOCGPGRP: {
+        int pgid = st.foreground_pgid;
+        if (copy_to_user((void *)arg, &pgid, sizeof(pgid)) < 0)
+            return -1;
+        return 0;
+    }
     case TTY_IOCTL_CLEAR:
     case TIOCOUTQ:
         return 0;

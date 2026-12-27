@@ -142,6 +142,7 @@
 #define SYS_FLOCK    143    /* Apply/release an advisory lock on an open file */
 
 /* ---- utime (30) ---- */
+#define SYS_PAUSE    29     /* Wait for a signal */
 #define SYS_UTIME    30     /* Set file access/modification time */
 
 /* ---- personality (136) / fs creds (138..139) ---- */

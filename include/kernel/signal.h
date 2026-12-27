@@ -149,6 +149,7 @@ int sys_sigpending(sigset_t *user_set);
  * @return Never returns 0; returns -EINTR after a signal is caught
  */
 int sys_sigsuspend(sigset_t *user_mask);
+int sys_pause(void);
 
 /**
  * sys_kill - Send a signal to a process.

@@ -177,6 +177,14 @@ win.
   readlink returning the byte count instead of success and ext2 fast-symlink
   truncation/unlink, which had been treating target bytes in `i_block[]` as
   block pointers.
+- Both tty0 (VGA) and ttyS0 (serial) now store a foreground process group
+  and deliver ISIG signals to that group. `TIOCSPGRP`/`TIOCGPGRP` use the
+  pointer ABI on both devices. The shell puts simple commands and pipeline
+  stages in their own process groups (setting the group in both parent and
+  child to close the fork/exec race) and sets the foreground group around
+  foreground jobs. A dynamic musl test passed `tcsetpgrp`/`tcgetpgrp` and a
+  negative-PID `kill` that terminated a child process group. Shell pipelines
+  still work. `pause` (29) was also added because musl's `pause()` used it.
 
 ### 2.2 Not done yet
 
@@ -193,9 +201,10 @@ win.
   is no signal-driven syscall restart path yet.
 - Syscall failure paths for signal delivery (`rt_sigreturn` with a malformed
   frame) return `EFAULT` instead of forcing a `SIGSEGV`.
-- The tty still stores a foreground PID and signals that PID; full foreground
-  process-group signaling, controlling-terminal semantics and job control are
-  not complete.
+- Full controlling-terminal/session semantics are not complete: there is no
+  per-process controlling terminal, `TIOCSCTTY`, `SIGTTIN`/`SIGTTOU` or
+  background-read/write enforcement. Foreground group signaling and basic
+  shell job-group setup work.
 - Dynamic loading has only been exercised with the interpreter/libc itself;
   loading additional file-backed shared libraries is not yet tested. File-backed
   VMA lifetime (holding the backing open file across fd close) still needs
@@ -205,8 +214,8 @@ win.
   routed through the kernel panic path rather than delivered as signals. Full
   user exception delivery is part of the remaining signal work.
 - The buddy allocator manages at most `min(RAM/4, 896 MiB)`.
-- There are no Linux sockets, no threads/futex, no SMP and no Linux tty
-  foreground-process-group semantics.
+- There are no Linux sockets, no threads/futex and no SMP; advanced
+  controlling-terminal/session checking is also still missing.
 - The missing hardware support is detailed in section 2.3.
 
 ### 2.3 Hardware gaps
@@ -534,8 +543,8 @@ current `init`/coreutils.
 ## 8. Immediate next actions
 
 1. Finish the remaining Linux ABI: `rt_sigtimedwait`, relative `*at` through a
-   directory fd, and foreground-process-group/controlling-terminal tty
-   semantics.
+   directory fd, and controlling-terminal/session semantics
+   (`TIOCSCTTY`/`SIGTTIN`/`SIGTTOU`).
 2. Harden file-backed VMA lifetime and test additional shared libraries beyond
    the interpreter/libc. Verify `MAP_FIXED` and partial `munmap` under that use.
 3. Remove the legacy private syscall numbers from the kernel dispatcher now

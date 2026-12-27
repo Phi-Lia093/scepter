@@ -91,12 +91,12 @@ void tty_get_cursor(uint8_t *col, uint8_t *row);
 void tty_set_cursor(int col, int row);
 
 /**
- * Set the foreground process PID (receives Ctrl-C / terminal signals).
+ * Set the foreground process group (receives Ctrl-C / terminal signals).
  */
-void tty_set_foreground(int pid);
+void tty_set_foreground(int pgid);
 
 /**
- * Get the current foreground process PID (0 = none).
+ * Get the current foreground process group (0 = none).
  */
 int tty_get_foreground(void);
 

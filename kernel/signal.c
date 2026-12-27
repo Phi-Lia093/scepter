@@ -312,6 +312,14 @@ int sys_rt_sigpending(void *user_set, uint32_t sigsetsize)
  * Returns -EINTR once a signal wakes us (the signal is delivered by
  * do_signal at the syscall return).
  */
+int sys_pause(void)
+{
+    task_struct_t *task = current;
+    while (!(task->pending & ~task->blocked))
+        sleep_on(&task->wait);
+    return -EINTR;
+}
+
 static void sigsuspend_finish(task_struct_t *task)
 {
     if (task->sigsuspend_active) {

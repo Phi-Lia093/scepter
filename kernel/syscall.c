@@ -2267,6 +2267,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_SIGSUSPEND:
             return sys_sigsuspend((sigset_t *)arg1);
 
+        case SYS_PAUSE:
+            return sys_pause();
+
         case SYS_SIGPENDING:
             return sys_sigpending((sigset_t *)arg1);
 
