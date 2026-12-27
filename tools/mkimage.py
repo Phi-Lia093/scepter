@@ -9,7 +9,7 @@ The disk image is an MBR disk with two primary partitions:
     LBA 22528..end      ext2 root filesystem: /init, /bin/*
 
 The kernel comes from <project>/boot/kernel.elf; the userspace tree is the
-CMake output directory (build/crt/root by default).
+Musl userland output directory (build/musl-root by default).
 """
 
 from __future__ import annotations
@@ -126,7 +126,7 @@ def main() -> None:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     project = Path(__file__).resolve().parent.parent
     ap.add_argument("--kernel", type=Path, default=project / "boot" / "kernel.elf")
-    ap.add_argument("--crt-root", type=Path, default=project / "build" / "crt" / "root")
+    ap.add_argument("--crt-root", type=Path, default=project / "build" / "musl-root")
     ap.add_argument("--stage1", type=Path, default=project / "build" / "boot" / "stage1.bin")
     ap.add_argument("--stage2", type=Path, default=project / "build" / "boot" / "stage2.bin")
     ap.add_argument("--output", "-o", type=Path, default=project / "scepter.img")

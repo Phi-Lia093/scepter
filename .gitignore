@@ -1,7 +1,6 @@
 # CMake / Ninja build tree (kernel, bootloader, userspace, serial log)
 build/
 build-*/
-crt/build/
 .vscode/
 __pycache__/
 

@@ -63,7 +63,7 @@ make -j"$JOBS" AR=llvm-ar RANLIB=llvm-ranlib -k \
 # The 64-bit division and complex helpers are supplied by the project rather
 # than bundled with the compiler, matching the kernel's freestanding setup.
 clang --target=i386-linux-musl -march=i486 -O2 -ffreestanding -fPIC \
-    -c "$ROOT/crt/libc/compiler_rt.c" \
+    -c "$ROOT/runtime/compiler_rt.c" \
     -o "$ROOT/build-musl/compiler_rt.o"
 
 find obj/src obj/compat -name '*.lo' | sort > libc-objs.rsp

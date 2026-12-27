@@ -130,17 +130,28 @@ win.
   `c_cc[32]`, input/output speed). `TCGETS`/`TCSETS` and pointer-based
   `TIOCSPGRP`/`TIOCGPGRP` are supported. A dynamic musl `tcgetattr`/`tcsetattr`
   test passed, as did the custom `stty`.
-- The first all-musl userland boot works: dynamic musl `init` and `sh` built
-  from `userland/` at `/lib/ld-musl-i386.so.1`, ran `/etc/rc`, and reached an
-  interactive shell prompt. `tools/build_musl_userland.py` builds the
-  replacement root at `build/musl-root`.
-- The default custom image still builds and boots to the shell.
+- The default build now uses the musl userland. Dynamic musl `init`, `sh` and
+  all 69 surviving coreutils (including `[`) are built into `build/musl-root`
+  and boot to an interactive shell from the default `scepter.img`; the custom
+  crt/libc has been removed. A clean `scepter.py build` builds the musl sysroot
+  when missing, rebuilds the userland, and produces a bootable image.
+- A broad all-musl coreutils smoke run covered process launch, `stat`/`statx`,
+  directory I/O, `uname`, `df`/`statfs64`, `free`/`sysinfo`, `ps`, `date`,
+  `stty`, `sleep`, file copies, text filters, `xargs`, `id`, `hostname`,
+  `mount`, `true`/`false`, `which` and `poweroff` with no unknown syscalls.
+- Linux i386 compatibility calls needed by musl were added: `statfs64`/
+  `fstatfs64` (268/269), time64 `clock_gettime`/`clock_getres` (403/406),
+  `getuid32`/`getgid32`/`geteuid32`/`getegid32` (199..202), Linux `nanosleep`
+  (162), `utimensat` (320) and `_llseek` (140).
 
 ### 2.2 Not done yet
 
-- The default build still uses the custom crt/libc and its private ABI. Only
-  `init` and `sh` have been ported to `userland/`; the surviving coreutils are
-  not ported yet, so the default build has not been switched to musl.
+- Legacy private syscall numbers are still present in the kernel dispatcher,
+  but the default musl userland does not use them. They still need removal to
+  make the Linux i386 ABI the only user-visible ABI.
+- Some time64 compatibility calls (`clock_nanosleep_time64`,
+  `utimensat_time64`) are stubs that return `ENOSYS`; normal values use the
+  32-bit fallback. They need real implementations for post-2038 timestamps.
 - Linux `openat`, signal action/restorer and many other Linux syscalls are
   still missing or private.
 - The tty still stores a foreground PID and signals that PID; full foreground
@@ -245,7 +256,7 @@ FPU/SSE/POSIX validation described in section 6 passes.
 
 1. Build and install static and shared musl with target i486 and time64.
    Include the compiler runtime helpers in
-   [crt/libc/compiler_rt.c](../crt/libc/compiler_rt.c) or their final equivalent.
+   [runtime/compiler_rt.c](../runtime/compiler_rt.c).
 2. Provide a repeatable Windows path (MSYS2 make, Clang/LLD, response-file link
    workaround) and a native Linux/macOS path.
 3. Add the shared `libc.so` and `/lib/ld-musl-i386.so.1` interpreter to the
@@ -486,9 +497,8 @@ current `init`/coreutils.
    semantics.
 2. Harden file-backed VMA lifetime and test additional shared libraries beyond
    the interpreter/libc. Verify `MAP_FIXED` and partial `munmap` under that use.
-3. Port the surviving coreutils to `userland/`, then replace the default
-   custom userland; drop `ifconfig`, `ping` and `beep`; adapt the terminal
-   users. `init` and `sh` already boot dynamically from the musl root.
+3. Remove the legacy private syscall numbers from the kernel dispatcher now
+   that the default userland uses only the Linux i386 ABI.
 4. Start the raw boot redesign in parallel: control-block format, image-builder
    changes, stage 2 without FAT16, A/B slots and the boot manager.
 5. Implement x87/SSE context save/restore and the 486SX/no-FPU policy.

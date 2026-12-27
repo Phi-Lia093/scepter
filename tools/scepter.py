@@ -26,6 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = ROOT / "build"
+MUSL_BUILD = ROOT / "build-musl"
 IMAGE = ROOT / "scepter.img"
 KERNEL = ROOT / "boot" / "kernel.elf"
 SERIAL_LOG = BUILD / "serial.log"
@@ -171,11 +172,21 @@ def build() -> None:
         f"-DSCEPTER_LLD={lld}",
     ], check=True, env=env)
 
-    print("[scepter] building kernel, boot loader and userspace...")
+    print("[scepter] building kernel and boot loader...")
     subprocess.run([str(cmake), "--build", str(BUILD)], check=True, env=env)
     if not KERNEL.exists():
         raise SystemExit(f"error: build finished but {KERNEL} is missing")
     print(f"[scepter] kernel ready: {KERNEL}")
+
+    sysroot = MUSL_BUILD / "sysroot"
+    if not (sysroot / "usr" / "lib" / "libc.so").exists():
+        print("[scepter] building musl sysroot...")
+        subprocess.run([sys.executable, str(ROOT / "tools" / "build_musl.py")],
+                       check=True)
+    print("[scepter] building musl userland...")
+    subprocess.run([str(sys.executable),
+                    str(ROOT / "tools" / "build_musl_userland.py")],
+                   check=True)
 
 
 def image(cmdline: str = "") -> None:
@@ -308,7 +319,7 @@ def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool,
 
 
 def clean() -> None:
-    for target in (BUILD, IMAGE, KERNEL):
+    for target in (BUILD, MUSL_BUILD, IMAGE, KERNEL):
         try:
             if target.is_dir():
                 shutil.rmtree(target)
@@ -316,7 +327,7 @@ def clean() -> None:
                 target.unlink(missing_ok=True)
         except OSError as exc:
             print(f"warning: could not remove {target}: {exc}")
-    print("[scepter] cleaned build/, boot/kernel.elf and scepter.img")
+    print("[scepter] cleaned build/, build-musl/, boot/kernel.elf and scepter.img")
 
 
 def main() -> int:

@@ -29,4 +29,3 @@ add_link_options(-nostdlib -static -no-pie -fuse-ld=lld
 
 add_subdirectory(kernel)
 add_subdirectory(boot)
-add_subdirectory(crt)

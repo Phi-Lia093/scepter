@@ -18,7 +18,8 @@ The current ABI, CPU, boot and hardware plan is in
 | Python 3.9+ | build driver, FAT16/ext2 image writer |
 | CMake 3.22+ | build configuration |
 | Ninja | build backend |
-| LLVM: `clang` and `ld.lld` | kernel, boot loader, userspace |
+| LLVM: `clang` and `ld.lld` | kernel, boot loader, musl sysroot, userland |
+| MSYS2 (Windows) or POSIX `bash` + `make` | building the musl sysroot |
 | QEMU: `qemu-system-i386` | running the image |
 
 The driver searches `PATH` and the usual install locations (on Windows,
@@ -30,7 +31,7 @@ variables `SCEPTER_CLANG`, `SCEPTER_LLD`, `SCEPTER_CMAKE`, `SCEPTER_NINJA`,
 ## Musl sysroot
 
 The pinned musl source is vendored at `third_party/musl`.  The i486 static and
-shared sysroot for the Linux ABI migration is built into the ignored
+shared sysroot for the Linux ABI userland is built into the ignored
 `build-musl/` directory:
 
 ```text
@@ -41,21 +42,24 @@ The installed layout is `build-musl/sysroot/usr/include`,
 `build-musl/sysroot/usr/lib/libc.a`, `build-musl/sysroot/usr/lib/libc.so`, and
 `build-musl/sysroot/lib/ld-musl-i386.so.1`.
 
-The replacement userland tree is under `userland/`.  The dynamic musl `init`
-and `sh` can be built into the ignored `build/musl-root` rootfs:
+The userland tree is under `userland/`.  The dynamic musl `init`, shell and
+surviving coreutils are built into `build/musl-root`:
 
 ```text
 python tools/build_musl_userland.py
 ```
 
+`scepter.py build` builds the musl sysroot automatically when it is missing,
+then rebuilds `build/musl-root` on every build.
+
 ## Build and run
 
 ```text
 python tools/scepter.py            # build everything + make scepter.img
-python tools/scepter.py build      # CMake + Ninja: kernel, boot loader, crt
+python tools/scepter.py build      # CMake kernel/boot + musl userland
 python tools/scepter.py image      # make scepter.img from the last build
 python tools/scepter.py run        # build + image + boot QEMU (VGA window)
-python tools/scepter.py clean      # remove build/, boot/kernel.elf, scepter.img
+python tools/scepter.py clean      # remove build/, build-musl/, boot/kernel.elf, scepter.img
 ```
 
 `run` opens a normal QEMU window (the OS console is the VGA text/graphics
@@ -88,7 +92,8 @@ so the shell prompt and all userland output appear in `build/serial.log`
 (use QEMU's `-serial stdio` yourself for an interactive serial terminal).
 Without the option the console remains tty0.
 
-There is no `ARCH=` variable and no Makefile: the target is always i386.
+There is no `ARCH=` variable: the kernel target is always i386 (486 minimum)
+and the musl userland is built for i486.
 
 ## What the build produces
 
@@ -96,20 +101,22 @@ There is no `ARCH=` variable and no Makefile: the target is always i386.
 boot/kernel.elf          kernel ELF32 (copied here by the kernel target)
 build/boot/stage1.bin    512-byte MBR boot sector
 build/boot/stage2.bin    FAT16 + ELF32 loader (16-bit code, < 16 KiB)
-build/crt/root/init      userspace init
-build/crt/root/bin/*     coreutils (including the utility named "[")
+build/musl-root/init     dynamic musl init (PID 1)
+build/musl-root/bin/*    dynamic musl coreutils (including "[")
+build/musl-root/lib/*    musl interpreter and libc
 build/kernel.map         linker map
 scepter.img              bootable 128 MiB disk image
 ```
 
-Top-level `CMakeLists.txt` adds three subprojects:
+Top-level `CMakeLists.txt` adds two subprojects:
 
 * `kernel/CMakeLists.txt` — links the higher-half kernel at `0xC0100000`
   (physical load address `0x00100000`) and publishes it to `boot/kernel.elf`.
 * `boot/CMakeLists.txt` — builds the two raw boot-loader binaries with the
   boot-specific linker scripts.
-* `crt/CMakeLists.txt` — static freestanding libc plus every coreutil as a
-  static ELF32 `ET_EXEC` linked at `0x08000000`.
+
+The userland is built by `tools/build_musl.py` and
+`tools/build_musl_userland.py`; there is no custom crt/libc in the tree.
 
 The CMake toolchain file is `cmake/i386-toolchain.cmake`
 (`clang --target=i386-unknown-none-elf`, freestanding, no host libc).
@@ -178,9 +185,12 @@ include/        kernel headers; i386 headers (cpu.h, paging.h, io.h, …) now li
 kernel/         core kernel + the former arch/i386 files (boot.s, isr.s, cpu.c, paging.c, …)
 mm/ lib/        memory management, printk/string
 driver/ fs/ net/  device drivers, filesystems, networking
-crt/            freestanding libc, crt0, coreutils
-tools/          scepter.py (driver), mkimage.py, fat16.py, ext2.py
-CMakeLists.txt  top-level build
+userland/       musl-ported init, shell and coreutils
+runtime/        compiler runtime helpers (64-bit division, complex ops)
+third_party/    vendored musl 1.2.6
+tools/          scepter.py (driver), mkimage.py, fat16.py, ext2.py,
+                build_musl.py, build_musl_userland.py
+CMakeLists.txt  top-level kernel/boot build
 ```
 
 The former arch abstraction was flattened: i386 sources and headers are part
