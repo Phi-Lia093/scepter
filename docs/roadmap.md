@@ -126,13 +126,20 @@ win.
 - The ELF loader creates non-overlapping page-granular code VMAs from the
   per-page union of segment permissions. This fixed a COW fault on a `.bss` page
   shared with the preceding read-only segment.
+- The tty termios ABI now matches Linux i386 (60-byte layout with `c_line`,
+  `c_cc[32]`, input/output speed). `TCGETS`/`TCSETS` and pointer-based
+  `TIOCSPGRP`/`TIOCGPGRP` are supported. A dynamic musl `tcgetattr`/`tcsetattr`
+  test passed, as did the custom `stty`.
 - The default custom image still builds and boots to the shell.
 
 ### 2.2 Not done yet
 
 - The default build still uses the custom crt/libc and its private ABI.
-- Linux `openat`, termios, signal action/restorer and many other Linux syscalls
-  are still missing or private.
+- Linux `openat`, signal action/restorer and many other Linux syscalls are
+  still missing or private.
+- The tty still stores a foreground PID and signals that PID; full foreground
+  process-group signaling, controlling-terminal semantics and job control are
+  not complete.
 - Dynamic loading has only been exercised with the interpreter/libc itself;
   loading additional file-backed shared libraries is not yet tested. File-backed
   VMA lifetime (holding the backing open file across fd close) still needs
@@ -469,7 +476,8 @@ current `init`/coreutils.
 ## 8. Immediate next actions
 
 1. Finish the remaining Linux ABI: `openat`/`*at` paths, Linux signal action and
-   restorer frames, and termios/tty process groups.
+   restorer frames, and foreground-process-group/controlling-terminal tty
+   semantics.
 2. Harden file-backed VMA lifetime and test additional shared libraries beyond
    the interpreter/libc. Verify `MAP_FIXED` and partial `munmap` under that use.
 3. Build dynamic musl `init` and the surviving coreutils, then replace the
