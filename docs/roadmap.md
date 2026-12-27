@@ -111,8 +111,9 @@ win.
 - Linux `stat64`/`lstat64`/`fstat64`/`fstatat64` and `getdents64` are implemented
   and tested with static musl: `stat` and directory iteration work. `statx`
   currently returns `ENOSYS` so musl falls back to the 32-bit-time stat64 ABI.
-- `python tools/build_musl.py` reproducibly builds the static i486 musl sysroot
-  (including the response-file workaround and compiler runtime helpers).
+- `python tools/build_musl.py` reproducibly builds the static and shared i486
+  musl sysroot (including the response-file workarounds, compiler runtime
+  helpers, `libc.so` and `/lib/ld-musl-i386.so.1`).
 - The ELF loader now creates non-overlapping page-granular code VMAs from the
   per-page union of segment permissions. This fixed a COW fault on a `.bss` page
   shared with the preceding read-only segment.

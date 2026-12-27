@@ -29,13 +29,17 @@ variables `SCEPTER_CLANG`, `SCEPTER_LLD`, `SCEPTER_CMAKE`, `SCEPTER_NINJA`,
 
 ## Musl sysroot
 
-The pinned musl source is vendored at `third_party/musl`.  The static i486
-sysroot for the Linux ABI migration is built into the ignored `build-musl/`
-directory:
+The pinned musl source is vendored at `third_party/musl`.  The i486 static and
+shared sysroot for the Linux ABI migration is built into the ignored
+`build-musl/` directory:
 
 ```text
 python tools/build_musl.py
 ```
+
+The installed layout is `build-musl/sysroot/usr/include`,
+`build-musl/sysroot/usr/lib/libc.a`, `build-musl/sysroot/usr/lib/libc.so`, and
+`build-musl/sysroot/lib/ld-musl-i386.so.1`.
 
 ## Build and run
 
