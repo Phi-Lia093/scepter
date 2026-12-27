@@ -117,7 +117,8 @@ win.
 - The kernel loads `ET_DYN` executables and `PT_INTERP` interpreters, supplies
   `AT_BASE` and `AT_ENTRY`, and a dynamically linked musl test passed `stat`,
   directory iteration, `fork`/`wait`, and a 1 MiB `malloc` under Scepter.
-  The interpreter is loaded at `0xB0000000`.
+  The interpreter is loaded at `0xB0000000`. The same dynamic test passed on
+  QEMU `486` and `486,-fpu` as well as `pentium3`.
 - `MAP_FIXED`, VMA splitting for partial `mprotect`/`munmap`, and partial
   unmapping are implemented. This fixed an interpreter RELRO protection bug that
   made a libc data page read-only across `fork`.
