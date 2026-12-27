@@ -220,9 +220,11 @@ win.
 
 ### 2.2 Not done yet
 
-- Legacy private syscall numbers are still present in the kernel dispatcher,
-  but the default musl userland does not use them. They still need removal to
-  make the Linux i386 ABI the only user-visible ABI.
+- The non-Linux 900-series `SYS_NET_*` private ABI has been removed along with
+  the old `ifconfig`/`ping` userland commands. Some old Linux-number aliases
+  with Scepter-private layouts (old signal, stat/getdents/statfs, old mmap and
+  16-bit uid calls) remain in the dispatcher but are unused by the default
+  userland.
 - Some time64 compatibility calls (`clock_nanosleep_time64`,
   `utimensat_time64`) are stubs that return `ENOSYS`; normal values use the
   32-bit fallback. They need real implementations for post-2038 timestamps.
@@ -577,8 +579,8 @@ current `init`/coreutils.
    (`TIOCSCTTY`/`SIGTTIN`/`SIGTTOU`).
 2. Expand shared-library coverage beyond the single `dlopen`/`dlsym` test,
    including partial `munmap` and `MAP_FIXED` interactions.
-3. Remove the legacy private syscall numbers from the kernel dispatcher now
-   that the default userland uses only the Linux i386 ABI.
+3. Remove or make Linux-correct the remaining private-layout syscall aliases
+   (old signal, stat/getdents/statfs, old mmap and 16-bit uid calls).
 4. Finish the boot redesign: CHS/E820 fallbacks, real VBE mode setup,
    boot-info v2, initramfs and boot-result/attempt bookkeeping.
 5. Keep the 386 rejection guard and CPU detection; test only the 486-and-later

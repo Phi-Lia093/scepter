@@ -15,8 +15,8 @@
  *   - a minimal in-kernel protocol layer (ARP + IPv4/ICMP echo) that
  *     answers pings; everything else is queued for userspace.
  *
- * The driver-facing API is net_rx()/net_transmit(); user-facing access
- * goes through the SYS_NET_* syscalls (kernel/syscalls_net.c).
+ * The driver-facing API is net_rx()/net_transmit().  The old SYS_NET_*
+ * user ABI has been removed; Linux sockets are later work.
  * ========================================================================= */
 
 /* Maximum frame size carried through the subsystem. */
