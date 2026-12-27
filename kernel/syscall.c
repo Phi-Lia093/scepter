@@ -2116,6 +2116,10 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_sigaction((int)arg1, (sigaction_t *)arg2,
                                  (sigaction_t *)arg3);
 
+        case SYS_RT_SIGACTION:
+            return sys_rt_sigaction((int)arg1, (const void *)arg2,
+                                    (void *)arg3, (uint32_t)arg4);
+
         case SYS_SETREUID:
             return sys_setreuid(arg1, arg2);
 
@@ -2262,6 +2266,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_SIGRETURN:
             return sys_sigreturn(regs);
+
+        case SYS_RT_SIGRETURN:
+            return sys_rt_sigreturn(regs);
 
         case SYS_SETDOMAINNAME:
             return sys_setdomainname((const char *)arg1, (int)arg2);

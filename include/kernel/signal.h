@@ -46,8 +46,12 @@
 #define SIG_DFL 0
 #define SIG_IGN 1
 
-/* sigaction() flags (subset of Linux values) */
+/* sigaction() flags (Linux i386 values) */
 #define SA_NOCLDSTOP 0x00000001   /* do not generate SIGCHLD on child stop  */
+#define SA_NOCLDWAIT 0x00000002   /* do not turn children into zombies      */
+#define SA_SIGINFO   0x00000004   /* handler takes (sig, siginfo, ucontext) */
+#define SA_RESTORER  0x04000000   /* sa_restorer is valid                   */
+#define SA_ONSTACK   0x08000000   /* run handler on an alternate stack      */
 #define SA_RESTART   0x10000000   /* restart interrupted syscalls (accepted,
                                      not yet fully honoured)                */
 #define SA_NODEFER   0x40000000   /* do not block the signal in its handler */
@@ -61,9 +65,9 @@
 /* A signal mask (sigset_t on the user ABI is a plain 32-bit bitmask). */
 typedef uint32_t sigset_t;
 
-/* Kernel-ABI struct sigaction.  Field layout MUST match the user struct
- * in crt/include/signal.h (the kernel copies raw bytes to/from userspace):
- *   [0]  handler   [4]  mask   [8]  flags   [12]  restorer   -> 16 bytes */
+/* Legacy Scepter sigaction struct, kept only for the old SYS_SIGACTION
+ * syscall.  New code (musl) uses the Linux rt_sigaction layout in
+ * linux/signal.h. */
 typedef struct {
     uint32_t sa_handler;
     uint32_t sa_mask;
@@ -71,14 +75,15 @@ typedef struct {
     uint32_t sa_restorer;
 } sigaction_t;
 
-/* The sigreturn trampoline is written by the kernel into the top of the
- * user stack page (always mapped, above the initial ESP) just before a
- * catchable handler is entered.  It executes:
- *     mov  $SYS_SIGRETURN, %eax
- *     int  $0x80
- * which is 7 bytes:  B8 <imm32>  CD 80
+/* Legacy fallback restorers for callers that do not supply sa_restorer.
+ * Modern musl always supplies one with SA_RESTORER, so these are only used
+ * by the old SYS_SIGNAL/SYS_SIGACTION ABI.  They live in the top user-stack
+ * page (always mapped):
+ *   SIGNAL_TRAMPOLINE_VA:    popl %eax; mov $119,%eax; int $0x80
+ *   SIGNAL_RT_TRAMPOLINE_VA: mov $173,%eax; int $0x80
  */
 #define SIGNAL_TRAMPOLINE_VA 0xBFFFFFE0U
+#define SIGNAL_RT_TRAMPOLINE_VA 0xBFFFFFF0U
 
 /* =========================================================================
  * Signal API
@@ -100,6 +105,13 @@ int sys_signal(int signum, uint32_t handler);
  * @return 0 on success, -errno on error
  */
 int sys_sigaction(int signum, sigaction_t *user_new, sigaction_t *user_old);
+
+/* Linux i386 rt_sigaction(2). */
+int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
+                     uint32_t sigsetsize);
+
+/* Linux i386 rt_sigreturn(2), restoring the frame at the user stack. */
+int sys_rt_sigreturn(registers_t *regs);
 
 /**
  * sys_sigprocmask - Examine / change the blocked signal mask.

@@ -152,12 +152,7 @@ typedef struct task_struct {
     uint32_t      sig_handlers[NSIG]; /* user handler / SIG_DFL / SIG_IGN       */
     uint32_t      sig_hmask[NSIG];    /* extra signals blocked during handler   */
     uint32_t      sig_hflags[NSIG];   /* SA_* flags for each signal             */
-    int           sig_active;         /* 1 while a catchable handler is running */
-    int           sig_delivered;      /* the signal being handled               */
-    uintptr_t sig_saved_eip;      /* saved user context (handler entry)     */
-    uintptr_t sig_saved_esp;
-    uintptr_t sig_saved_eflags;
-    uint32_t      sig_saved_blocked;  /* blocked mask before handler entry      */
+    uint32_t      sig_restorer[NSIG]; /* Linux SA_RESTORER trampoline           */
 
     /* ---- Stop / Continue (job control) ---- */
     uint32_t      stop_sig;        /* signal that stopped us (0 = running)    */

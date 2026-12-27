@@ -23,6 +23,7 @@
 #include "kernel/signal.h"
 #include "kernel/sched.h"
 #include "kernel/process.h"
+#include "linux/signal.h"
 #include "lib/printk.h"
 #include "errno.h"
 #include "lib/string.h"
@@ -90,6 +91,7 @@ int sys_signal(int signum, uint32_t handler)
     task->sig_handlers[signum] = handler;
     task->sig_hmask[signum]    = 0;
     task->sig_hflags[signum]   = 0;
+    task->sig_restorer[signum] = 0;
     return (int)old;
 }
 
@@ -114,7 +116,7 @@ int sys_sigaction(int signum, sigaction_t *user_new, sigaction_t *user_old)
         old.sa_handler  = task->sig_handlers[signum];
         old.sa_mask     = task->sig_hmask[signum];
         old.sa_flags    = task->sig_hflags[signum];
-        old.sa_restorer = 0;
+        old.sa_restorer = task->sig_restorer[signum];
         if (copy_to_user(user_old, &old, sizeof(old)) < 0)
             return -EFAULT;
     }
@@ -130,6 +132,52 @@ int sys_sigaction(int signum, sigaction_t *user_new, sigaction_t *user_old)
         task->sig_handlers[signum] = n.sa_handler;
         task->sig_hmask[signum]    = n.sa_mask;
         task->sig_hflags[signum]   = n.sa_flags;
+        task->sig_restorer[signum] = n.sa_restorer;
+    }
+    return 0;
+}
+
+/**
+ * Linux i386 rt_sigaction(2).  musl installs SA_RESTORER and passes a
+ * 20-byte k_sigaction; the mask is 64-bit in the syscall even though this
+ * kernel currently represents 32 signals.
+ */
+int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
+                     uint32_t sigsetsize)
+{
+    if (signum < 1 || signum >= NSIG)
+        return -EINVAL;
+    if (signum == SIGKILL || signum == SIGSTOP)
+        return -EINVAL;
+    if (sigsetsize != 8)
+        return -EINVAL;
+
+    task_struct_t *task = current;
+
+    if (user_old) {
+        struct linux_sigaction old;
+        if (!valid_user_pointer(user_old, sizeof(old)))
+            return -EFAULT;
+        old.sa_handler  = task->sig_handlers[signum];
+        old.sa_flags    = task->sig_hflags[signum];
+        old.sa_restorer = task->sig_restorer[signum];
+        old.sa_mask[0]  = task->sig_hmask[signum];
+        old.sa_mask[1]  = 0;
+        if (copy_to_user(user_old, &old, sizeof(old)) < 0)
+            return -EFAULT;
+    }
+
+    if (user_new) {
+        struct linux_sigaction n;
+        if (!valid_user_pointer(user_new, sizeof(n)))
+            return -EFAULT;
+        if (copy_from_user(&n, user_new, sizeof(n)) < 0)
+            return -EFAULT;
+
+        task->sig_handlers[signum] = n.sa_handler;
+        task->sig_hflags[signum]   = n.sa_flags;
+        task->sig_restorer[signum] = n.sa_restorer;
+        task->sig_hmask[signum]    = n.sa_mask[0];
     }
     return 0;
 }
@@ -378,22 +426,104 @@ int sys_kill(int pid, int signum)
     return send_signal_group(-pid, signum) ? 0 : -ESRCH;
 }
 
+static void fill_sigcontext(struct linux_sigcontext *sc, registers_t *regs,
+                            uint32_t oldmask)
+{
+    memset(sc, 0, sizeof(*sc));
+    sc->gs = (uint16_t)regs->gs;
+    sc->fs = (uint16_t)regs->fs;
+    sc->es = (uint16_t)regs->es;
+    sc->ds = (uint16_t)regs->ds;
+    sc->edi = regs->edi;
+    sc->esi = regs->esi;
+    sc->ebp = regs->ebp;
+    sc->esp = REGS_USER_SP(regs);
+    sc->ebx = regs->ebx;
+    sc->edx = regs->edx;
+    sc->ecx = regs->ecx;
+    sc->eax = regs->eax;
+    sc->eip = REGS_IP(regs);
+    sc->cs = (uint16_t)REGS_CS(regs);
+    sc->eflags = REGS_FLAGS(regs);
+    sc->esp_at_signal = REGS_USER_SP(regs);
+    sc->ss = (uint16_t)REGS_SS(regs);
+    sc->oldmask = oldmask;
+}
+
+static int restore_sigcontext(registers_t *regs,
+                              const struct linux_sigcontext *sc)
+{
+    regs->gs = sc->gs;
+    regs->fs = sc->fs;
+    regs->es = sc->es;
+    regs->ds = sc->ds;
+    regs->edi = sc->edi;
+    regs->esi = sc->esi;
+    regs->ebp = sc->ebp;
+    regs->ebx = sc->ebx;
+    regs->edx = sc->edx;
+    regs->ecx = sc->ecx;
+    REGS_IP(regs) = sc->eip;
+    REGS_CS(regs) = sc->cs;
+    REGS_FLAGS(regs) = sc->eflags;
+    REGS_USER_SP(regs) = sc->esp;
+    REGS_SS(regs) = sc->ss;
+    return (int)sc->eax;
+}
+
+static void fill_siginfo(struct linux_siginfo *si, int sig)
+{
+    memset(si, 0, sizeof(*si));
+    si->si_signo = sig;
+    si->si_errno = 0;
+    si->si_code = LINUX_SI_USER;
+}
+
+static void fill_ucontext(struct linux_ucontext *uc, registers_t *regs,
+                          uint32_t oldmask)
+{
+    memset(uc, 0, sizeof(*uc));
+    uc->uc_sigmask[0] = oldmask;
+    fill_sigcontext(&uc->uc_mcontext, regs, oldmask);
+}
+
 /**
- * sys_sigreturn - Restore the user context saved at signal delivery.
+ * Linux i386 sigreturn(2): the old signal frame (SA_SIGINFO clear).  The
+ * caller's restorer has already popped the signal number, so the frame is
+ * eight bytes below the current user ESP.
  */
 int sys_sigreturn(registers_t *regs)
 {
-    task_struct_t *task = current;
-    if (!task->sig_active)
-        return -1;
+    uint32_t frame_addr = REGS_USER_SP(regs) - 8;
+    struct linux_sigframe frame;
 
-    task->sig_active = 0;
-    task->blocked    = task->sig_saved_blocked;
-    REGS_IP(regs)        = task->sig_saved_eip;
-    REGS_USER_SP(regs)   = task->sig_saved_esp;
-    REGS_FLAGS(regs)     = task->sig_saved_eflags;
-    REGS_RET(regs)        = 0;
-    return 0;
+    if (!valid_user_pointer((void *)frame_addr, sizeof(frame)))
+        return -EFAULT;
+    if (copy_from_user(&frame, (void *)frame_addr, sizeof(frame)) < 0)
+        return -EFAULT;
+
+    current->blocked = frame.sc.oldmask &
+                       ~((1u << SIGKILL) | (1u << SIGSTOP));
+    return restore_sigcontext(regs, &frame.sc);
+}
+
+/**
+ * Linux i386 rt_sigreturn(2): the SA_SIGINFO frame.  The restorer does not
+ * pop a stack word, so the frame is four bytes below the current user ESP.
+ */
+int sys_rt_sigreturn(registers_t *regs)
+{
+    uint32_t frame_addr = REGS_USER_SP(regs) - 4;
+    struct linux_rt_sigframe frame;
+
+    if (!valid_user_pointer((void *)frame_addr, sizeof(frame)))
+        return -EFAULT;
+    if (copy_from_user(&frame, (void *)frame_addr, sizeof(frame)) < 0)
+        return -EFAULT;
+
+    current->blocked = frame.uc.uc_sigmask[0] &
+                       ~((1u << SIGKILL) | (1u << SIGSTOP));
+    return restore_sigcontext(regs, &frame.uc.uc_mcontext);
 }
 
 /**
@@ -474,64 +604,91 @@ void do_signal(registers_t *regs)
             continue;                       /* default ignore: SIGCHLD, ... */
         }
 
-        /* Catchable handler.  If another handler is already running,
-         * re-queue this signal and deliver it after sigreturn. */
-        if (task->sig_active) {
-            task->pending |= mask;
-            continue;
-        }
-
-        /* SA_RESETHAND: reset to default before running the handler. */
+        /* Catchable handler. */
         if (task->sig_hflags[sig] & SA_RESETHAND)
             task->sig_handlers[sig] = SIG_DFL;
 
-        extern int copy_to_user(void *user_dst, const void *kernel_src, size_t n);
-
-        /* Write the sigreturn trampoline into the top of the stack page:
-         *   B8 <imm32>  CD 80     (mov $SYS_SIGRETURN,%eax ; int $0x80) */
-        uint8_t tramp[7] = {
-            0xB8,
-            (uint8_t)(SYS_SIGRETURN & 0xFF),
-            (uint8_t)((SYS_SIGRETURN >> 8) & 0xFF),
-            (uint8_t)((SYS_SIGRETURN >> 16) & 0xFF),
-            (uint8_t)((SYS_SIGRETURN >> 24) & 0xFF),
-            0xCD, 0x80
-        };
-        if (copy_to_user((void *)SIGNAL_TRAMPOLINE_VA, tramp, sizeof(tramp)) < 0)
-            continue;                   /* can't deliver right now */
-
-        /* Save the interrupted user context in the task struct.  Block the
-         * signal itself (unless SA_NODEFER) plus the action's sa_mask while
-         * the handler runs; sys_sigreturn restores the old mask. */
+        uint32_t flags = task->sig_hflags[sig];
         uint32_t old_blocked = task->blocked;
         uint32_t add = task->sig_hmask[sig];
-        if (!(task->sig_hflags[sig] & SA_NODEFER))
+        if (!(flags & SA_NODEFER))
             add |= mask;
-        task->blocked |= add;
 
-        task->sig_saved_eip     = REGS_IP(regs);
-        task->sig_saved_esp     = REGS_USER_SP(regs);
-        task->sig_saved_eflags  = REGS_FLAGS(regs);
-        task->sig_saved_blocked = old_blocked;
-        task->sig_active        = 1;
-        task->sig_delivered     = sig;
+        uint32_t old_esp = REGS_USER_SP(regs);
+        uint32_t restorer = task->sig_restorer[sig];
+        uint32_t frame_addr, frame_size;
+        uint32_t pinfo = 0, puc = 0;
 
-        /* Build the handler call frame on the user stack:
-         *   [esp]   return address = trampoline
-         *   [esp+4] arg = signum
-         * The handler is a C function void f(int); its ret pops the
-         * trampoline address, which then syscalls sigreturn. */
-        uint32_t new_esp = REGS_USER_SP(regs) - 8;
-        uint32_t frame[2] = { SIGNAL_TRAMPOLINE_VA, (uint32_t)sig };
-        if (copy_to_user((void *)new_esp, frame, sizeof(frame)) < 0) {
-            task->sig_active = 0;
-            task->blocked = old_blocked;
-            continue;
+        if (flags & SA_SIGINFO) {
+            struct linux_rt_sigframe rf;
+
+            frame_size = sizeof(rf);
+            frame_addr = old_esp - frame_size;
+            frame_addr = ((frame_addr + 4) & ~15u) - 4;
+            if (frame_addr < task->mm.stack_start)
+                continue;
+
+            if (!(flags & SA_RESTORER) || restorer == 0) {
+                uint8_t tramp[7] = {
+                    0xB8, 0xAD, 0x00, 0x00, 0x00, 0xCD, 0x80
+                };   /* mov $173,%eax ; int $0x80 */
+                if (copy_to_user((void *)SIGNAL_RT_TRAMPOLINE_VA,
+                                 tramp, sizeof(tramp)) < 0)
+                    continue;
+                restorer = SIGNAL_RT_TRAMPOLINE_VA;
+            }
+
+            memset(&rf, 0, sizeof(rf));
+            rf.pretcode = restorer;
+            rf.sig = sig;
+            rf.pinfo = frame_addr +
+                       offsetof(struct linux_rt_sigframe, info);
+            rf.puc = frame_addr +
+                     offsetof(struct linux_rt_sigframe, uc);
+            fill_siginfo(&rf.info, sig);
+            fill_ucontext(&rf.uc, regs, old_blocked);
+            if (copy_to_user((void *)frame_addr, &rf, sizeof(rf)) < 0)
+                continue;
+
+            pinfo = rf.pinfo;
+            puc = rf.puc;
+            regs->eax = (uint32_t)sig;
+            regs->edx = pinfo;
+            regs->ecx = puc;
+        } else {
+            struct linux_sigframe sf;
+
+            frame_size = sizeof(sf);
+            frame_addr = old_esp - frame_size;
+            frame_addr = ((frame_addr + 4) & ~15u) - 4;
+            if (frame_addr < task->mm.stack_start)
+                continue;
+
+            if (!(flags & SA_RESTORER) || restorer == 0) {
+                uint8_t tramp[8] = {
+                    0x58, 0xB8, 0x77, 0x00, 0x00, 0x00, 0xCD, 0x80
+                };   /* popl %eax ; mov $119,%eax ; int $0x80 */
+                if (copy_to_user((void *)SIGNAL_TRAMPOLINE_VA,
+                                 tramp, sizeof(tramp)) < 0)
+                    continue;
+                restorer = SIGNAL_TRAMPOLINE_VA;
+            }
+
+            memset(&sf, 0, sizeof(sf));
+            sf.pretcode = restorer;
+            sf.sig = sig;
+            fill_sigcontext(&sf.sc, regs, old_blocked);
+            if (copy_to_user((void *)frame_addr, &sf, sizeof(sf)) < 0)
+                continue;
+
+            regs->eax = (uint32_t)sig;
+            regs->edx = 0;
+            regs->ecx = 0;
         }
 
-        REGS_USER_SP(regs) = new_esp;
-        REGS_IP(regs)      = handler;
-        REGS_RET(regs)      = 0;
+        task->blocked |= add;
+        REGS_USER_SP(regs) = frame_addr;
+        REGS_IP(regs) = handler;
         return;
     }
 }

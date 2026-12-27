@@ -151,6 +151,15 @@ win.
   musl test passed x87 state across `fork`/`sleep` on QEMU `486` and `pentium`,
   and both x87 and SSE state on `pentium3`. QEMU `486,-fpu` still boots the
   integer userland to the shell and never executes x87 state instructions.
+- Linux i386 `rt_sigaction`/`rt_sigreturn` are implemented with the Linux
+  `k_sigaction` layout and per-action `sa_restorer`. Signal delivery now builds
+  Linux i386 `sigframe`/`rt_sigframe` frames on the user stack; musl's
+  `__restore` and `__restore_rt` trampolines return through the old sigreturn
+  and the new `rt_sigreturn` frames. `SA_SIGINFO` passes a filled `siginfo_t`
+  and `ucontext_t` (including the interrupted gregs). `SA_RESETHAND`,
+  `SA_NODEFER`, signal masks, nested handlers and old fallback trampolines are
+  preserved. A dynamic musl test passed both a simple handler and an
+  `SA_SIGINFO` handler that checked `si_signo`/`si_code` and `REG_EIP`.
 
 ### 2.2 Not done yet
 
@@ -160,8 +169,13 @@ win.
 - Some time64 compatibility calls (`clock_nanosleep_time64`,
   `utimensat_time64`) are stubs that return `ENOSYS`; normal values use the
   32-bit fallback. They need real implementations for post-2038 timestamps.
-- Linux `openat`, signal action/restorer and many other Linux syscalls are
-  still missing or private.
+- Linux `openat`/`*at`, `sigaltstack` (`SA_ONSTACK`), `rt_sigpending`,
+  `rt_sigsuspend`, `rt_sigtimedwait` and many other Linux syscalls are still
+  missing or use private numbers.
+- `SA_RESTART` is accepted but interrupted syscalls still return `EINTR`; there
+  is no signal-driven syscall restart path yet.
+- Syscall failure paths for signal delivery (`rt_sigreturn` with a malformed
+  frame) return `EFAULT` instead of forcing a `SIGSEGV`.
 - The tty still stores a foreground PID and signals that PID; full foreground
   process-group signaling, controlling-terminal semantics and job control are
   not complete.
@@ -502,9 +516,9 @@ current `init`/coreutils.
 
 ## 8. Immediate next actions
 
-1. Finish the remaining Linux ABI: `openat`/`*at` paths, Linux signal action and
-   restorer frames, and foreground-process-group/controlling-terminal tty
-   semantics.
+1. Finish the remaining Linux ABI: `openat`/`*at` paths, `sigaltstack`/
+   `rt_sigsuspend`/`rt_sigpending`, and foreground-process-group/controlling-
+   terminal tty semantics.
 2. Harden file-backed VMA lifetime and test additional shared libraries beyond
    the interpreter/libc. Verify `MAP_FIXED` and partial `munmap` under that use.
 3. Remove the legacy private syscall numbers from the kernel dispatcher now

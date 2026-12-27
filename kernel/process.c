@@ -238,9 +238,9 @@ int sys_fork(registers_t *regs)
     memcpy(child->sig_handlers, parent->sig_handlers, sizeof(child->sig_handlers));
     memcpy(child->sig_hmask,    parent->sig_hmask,    sizeof(child->sig_hmask));
     memcpy(child->sig_hflags,   parent->sig_hflags,   sizeof(child->sig_hflags));
+    memcpy(child->sig_restorer, parent->sig_restorer, sizeof(child->sig_restorer));
     child->pending    = 0;
     child->blocked    = 0;
-    child->sig_active = 0;
     child->stop_sig   = 0;
     child->stop_reported = 0;
     child->continued  = 0;
@@ -785,9 +785,9 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     memset(task->sig_handlers, 0, sizeof(task->sig_handlers));
     memset(task->sig_hmask,    0, sizeof(task->sig_hmask));
     memset(task->sig_hflags,   0, sizeof(task->sig_hflags));
+    memset(task->sig_restorer, 0, sizeof(task->sig_restorer));
     task->pending    = 0;
     task->blocked    = 0;
-    task->sig_active = 0;
     task->stop_sig   = 0;
     task->stop_reported = 0;
     task->continued  = 0;
