@@ -16,11 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SYSROOT = ROOT / "build-musl" / "sysroot"
 OUT = ROOT / "build" / "musl-root"
 
-# (source basename, destination directory)
-PROGRAMS = [
-    ("init", ""),
-    ("sh", "bin"),
-]
+# Every userland/*.c is a program (test.c and reboot.c are both standalone
+# programs and are also textually included by lbracket.c/poweroff.c/halt.c).
+PROGRAMS = sorted(p.stem for p in (ROOT / "userland").glob("*.c"))
 
 
 def find_clang() -> str:
@@ -65,10 +63,12 @@ def main() -> int:
     crti = libdir / "crti.o"
     crtn = libdir / "crtn.o"
 
-    for name, dest_dir in PROGRAMS:
+    for name in PROGRAMS:
+        dest_dir = "" if name == "init" else "bin"
+        out_name = "[" if name == "lbracket" else name
         src = ROOT / "userland" / f"{name}.c"
         obj = objdir / f"{name}.o"
-        dest = OUT / dest_dir / name if dest_dir else OUT / name
+        dest = OUT / dest_dir / out_name if dest_dir else OUT / out_name
         run([
             clang, "--target=i386-linux-musl", "-march=i486", "-O2",
             "-fno-pic", "-fno-pie", "-isystem", str(include),
@@ -84,11 +84,6 @@ def main() -> int:
             "-o", str(dest),
         ])
         print(f"built {name}")
-
-    rc = ROOT / "userland" / "etc" / "rc"
-    if rc.exists():
-        (OUT / "etc").mkdir(exist_ok=True)
-        shutil.copy2(rc, OUT / "etc" / "rc")
 
     print(f"musl userland root: {OUT}")
     return 0

@@ -1,0 +1,105 @@
+/* ls - list directory contents */
+#include "stdio.h"
+#include "string.h"
+#include "dirent.h"
+#include "sys/stat.h"
+
+static int long_fmt = 0;
+static int all = 0;
+
+static char type_char(mode_t m)
+{
+    if (S_ISDIR(m)) return 'd';
+    if (S_ISCHR(m)) return 'c';
+    if (S_ISBLK(m)) return 'b';
+    if (S_ISLNK(m)) return 'l';
+    return '-';
+}
+
+static void list_one(const char *dirpath, const char *name)
+{
+    char full[512];
+    if (strcmp(dirpath, "/") == 0)
+        snprintf(full, sizeof(full), "/%s", name);
+    else
+        snprintf(full, sizeof(full), "%s/%s", dirpath, name);
+
+    struct stat st;
+    if (lstat(full, &st) < 0) {
+        printf("%s\n", name);
+        return;
+    }
+
+    if (long_fmt) {
+        /* type + mode (r/w/x for u/g/o from st_mode) */
+        char mode[11];
+        mode[0] = type_char(st.st_mode);
+        mode[1] = (st.st_mode & 0400) ? 'r' : '-';
+        mode[2] = (st.st_mode & 0200) ? 'w' : '-';
+        mode[3] = (st.st_mode & 0100) ? 'x' : '-';
+        mode[4] = (st.st_mode & 0040) ? 'r' : '-';
+        mode[5] = (st.st_mode & 0020) ? 'w' : '-';
+        mode[6] = (st.st_mode & 0010) ? 'x' : '-';
+        mode[7] = (st.st_mode & 0004) ? 'r' : '-';
+        mode[8] = (st.st_mode & 0002) ? 'w' : '-';
+        mode[9] = (st.st_mode & 0001) ? 'x' : '-';
+        mode[10] = '\0';
+        printf("%s %8llu %s%s\n", mode, (unsigned long long)st.st_size, name,
+               S_ISDIR(st.st_mode) ? "/" : "");
+    } else {
+        printf("%s%s\n", name, S_ISDIR(st.st_mode) ? "/" : "");
+    }
+}
+
+static int list_dir(const char *path)
+{
+    DIR *d = opendir(path);
+    if (!d) {
+        fprintf(stderr, "ls: %s: no such directory\n", path);
+        return 1;
+    }
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!all && e->d_name[0] == '.')
+            continue;   /* skip hidden entries + . and .. */
+        list_one(path, e->d_name);
+    }
+    closedir(d);
+    return 0;
+}
+
+int main(int argc, char *argv[])
+{
+    int a = 1;
+    while (a < argc && argv[a][0] == '-' && argv[a][1]) {
+        for (const char *f = argv[a] + 1; *f; f++) {
+            if (*f == 'l') long_fmt = 1;
+            else if (*f == 'a') all = 1;
+            else {
+                fprintf(stderr, "ls: unknown option: -%c\n", *f);
+                return 1;
+            }
+        }
+        a++;
+    }
+
+    if (a >= argc) {
+        return list_dir(".");
+    }
+
+    int ret = 0;
+    for (int i = a; i < argc; i++) {
+        struct stat st;
+        if (stat(argv[i], &st) == 0 && S_ISDIR(st.st_mode)) {
+            if (argc - a > 1)
+                printf("%s:\n", argv[i]);
+            list_dir(argv[i]);
+        } else {
+            list_one(".", argv[i]);   /* works for bare names too */
+        }
+        if (i < argc - 1 && argc - a > 1)
+            printf("\n");
+    }
+    return ret;
+}
+
