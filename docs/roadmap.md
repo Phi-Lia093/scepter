@@ -108,9 +108,10 @@ win.
   implemented.
 - Linux open flags are translated at the syscall boundary for `open`, `creat`,
   `dup3`, `pipe2` and `fcntl`. Static musl programs can open and read files.
-- Linux `stat64`/`lstat64`/`fstat64`/`fstatat64` and `getdents64` are implemented
-  and tested with static musl: `stat` and directory iteration work. `statx`
-  currently returns `ENOSYS` so musl falls back to the 32-bit-time stat64 ABI.
+- Linux `stat64`/`lstat64`/`fstat64`/`fstatat64`, `statx` and `getdents64` are
+  implemented and tested with static and dynamic musl: `stat`, direct `statx`
+  and directory iteration work. `statx` supplies 64-bit timestamps; musl no
+  longer needs the 32-bit-time stat64 fallback.
 - `python tools/build_musl.py` reproducibly builds the static and shared i486
   musl sysroot (including the response-file workarounds, compiler runtime
   helpers, `libc.so` and `/lib/ld-musl-i386.so.1`).
@@ -130,8 +131,8 @@ win.
 ### 2.2 Not done yet
 
 - The default build still uses the custom crt/libc and its private ABI.
-- Linux `openat`, termios, signal action/restorer, time64/statx and many other
-  Linux syscalls are still missing or private.
+- Linux `openat`, termios, signal action/restorer and many other Linux syscalls
+  are still missing or private.
 - Dynamic loading has only been exercised with the interpreter/libc itself;
   loading additional file-backed shared libraries is not yet tested. File-backed
   VMA lifetime (holding the backing open file across fd close) still needs
@@ -468,7 +469,7 @@ current `init`/coreutils.
 ## 8. Immediate next actions
 
 1. Finish the remaining Linux ABI: `openat`/`*at` paths, Linux signal action and
-   restorer frames, termios/tty process groups, and time64/statx metadata.
+   restorer frames, and termios/tty process groups.
 2. Harden file-backed VMA lifetime and test additional shared libraries beyond
    the interpreter/libc. Verify `MAP_FIXED` and partial `munmap` under that use.
 3. Build dynamic musl `init` and the surviving coreutils, then replace the
