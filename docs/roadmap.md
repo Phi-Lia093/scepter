@@ -106,6 +106,13 @@ win.
 - Static musl programs have run under Scepter, including a fork/TLS test that
   ran parent and child and reaped the child. Linux i386 `rt_sigprocmask` is
   implemented.
+- Linux open flags are translated at the syscall boundary for `open`, `creat`,
+  `dup3`, `pipe2` and `fcntl`. Static musl programs can open and read files.
+- Linux `stat64`/`lstat64`/`fstat64`/`fstatat64` and `getdents64` are implemented
+  and tested with static musl: `stat` and directory iteration work. `statx`
+  currently returns `ENOSYS` so musl falls back to the 32-bit-time stat64 ABI.
+- `python tools/build_musl.py` reproducibly builds the static i486 musl sysroot
+  (including the response-file workaround and compiler runtime helpers).
 - The ELF loader now creates non-overlapping page-granular code VMAs from the
   per-page union of segment permissions. This fixed a COW fault on a `.bss` page
   shared with the preceding read-only segment.
@@ -114,8 +121,8 @@ win.
 ### 2.2 Not done yet
 
 - The default build still uses the custom crt/libc and its private ABI.
-- Linux open flags, `stat64`/`fstatat64`, `getdents64`, termios, signal frames,
-  time64 and many Linux syscalls are still missing or private.
+- Linux `openat`, termios, signal action/restorer, time64/statx and many other
+  Linux syscalls are still missing or private.
 - Dynamic `ET_DYN`/`PT_INTERP` loading and the musl interpreter are not
   implemented.
 - The boot loader still uses FAT16 and stage 2 still reads a file.
