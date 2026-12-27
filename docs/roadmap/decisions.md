@@ -59,6 +59,9 @@
    - After Milestone 1: use all usable low RAM, build the clock/timer
      abstraction and the IRQ/resource/DMA layer, then proceed to storage,
      networking, threads and wider hardware.
+   - The correctness phase manages all usable low RAM below the 896 MiB
+     direct-map ceiling and does not require PAE/highmem; RAM above the
+     ceiling is unmanaged for now.
    - Threads and SMP are separate milestones. Threads are a compatibility
      requirement; SMP is a scaling feature.
 

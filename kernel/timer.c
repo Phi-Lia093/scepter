@@ -23,6 +23,7 @@
  * ========================================================================= */
 
 static volatile uint32_t timer_ticks = 0;
+static uint32_t timer_hz = 100;
 
 /* Global wait queue for timer sleeps (nanosleep). timer_isr wakes it on
  * every tick; sleeping tasks re-check their deadline and re-sleep. */
@@ -31,6 +32,11 @@ wait_queue_head_t timer_wq;
 uint32_t timer_get_ticks(void)
 {
     return timer_ticks;
+}
+
+uint32_t timer_get_hz(void)
+{
+    return timer_hz;
 }
 
 /* Latch and read the free-running timer counter (implementation-defined
@@ -115,6 +121,7 @@ static int pit_write(int scnd_id, char c)
 
 void timer_init(uint32_t hz)
 {
+    timer_hz = hz;
     /* Calculate divisor, clamp to valid range [1, 65535] */
     uint32_t divisor = PIT_BASE_HZ / hz;
     if (divisor == 0)    divisor = 1;
@@ -128,7 +135,7 @@ void timer_init(uint32_t hz)
     /* Register IRQ0 handler through the generic IRQ dispatcher.
      * irq_init() already installed the IDT gate (vector 32); this just
      * records the handler and unmasks the IRQ on the active controller. */
-    irq_register(IRQ0, timer_isr);
+    irq_register_named(IRQ0, timer_isr, "pit");
 
     /* Initialize the timer wake-up queue used by nanosleep() */
     init_waitqueue_head(&timer_wq);

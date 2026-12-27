@@ -78,8 +78,11 @@
 #define PCI_BAR_MEMORY          0x00  /* Memory Space BAR */
 
 /* ============================================================================
- * PCI Device Structure
+ * PCI Device Structure + resource registry
  * ============================================================================ */
+
+/* Number of devices the built-in registry can track during enumeration. */
+#define PCI_MAX_DEVICES 64
 
 typedef struct {
     uint8_t bus;                /* PCI bus number (0-255) */
@@ -164,5 +167,33 @@ void pci_scan_devices(uint8_t class_code, uint8_t subclass,
  * Enable PCI command bits (I/O, Memory, Bus Master)
  */
 void pci_enable_device(uint8_t bus, uint8_t slot, uint8_t func, uint16_t command_bits);
+
+/* ============================================================================
+ * Resource tracking and interrupt routing
+ * ============================================================================ */
+
+/* Built-in registry populated by pci_init(). */
+int  pci_get_device_count(void);
+int  pci_get_device(int index, pci_device_t *out);
+int  pci_find_device(uint16_t vendor, uint16_t device, pci_device_t *out);
+
+/* Size in bytes of a Base Address Register (0 if absent/invalid). */
+uint32_t pci_bar_size(uint8_t bus, uint8_t slot, uint8_t func, int bar);
+
+/* Claim/release a BAR for a driver; requires the device be in the registry. */
+int pci_claim_bar(const pci_device_t *dev, int bar);
+void pci_release_bar(const pci_device_t *dev, int bar);
+
+/* Resolve INTx: use the BIOS-programmed Interrupt Line, or fall back to the
+ * PIIX/ICH PIRQ link registers (config 0x60..0x63 on the ISA bridge).
+ * Returns the IRQ (0-15) or -1. */
+int pci_assign_irq(pci_device_t *dev);
+
+/* Locate a PCI capability (e.g. 0x05 MSI, 0x11 MSI-X), or 0. */
+uint8_t pci_find_capability(const pci_device_t *dev, uint8_t cap_id);
+
+/* Program a device's MSI capability with the given vector (the caller must
+ * have enabled memory decoding and bus mastering).  Returns 0 on success. */
+int pci_msi_enable(const pci_device_t *dev, uint8_t vector);
 
 #endif /* PCI_H */

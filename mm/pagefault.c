@@ -187,6 +187,47 @@ static int cow_handle_fault(task_struct_t *task, uint32_t fault_addr)
     return 1;
 }
 
+/*
+ * Kernel-side equivalent of a user write fault for one page.  syscalls copy
+ * into user buffers through copy_to_user() while the kernel is running, so
+ * the hardware never raises a user write fault for those addresses.  Fault in
+ * a missing page or break a private COW mapping before the copy; otherwise a
+ * forked child would get EFAULT when a syscall writes into a buffer that is
+ * still shared read-only after fork.
+ */
+int mm_prepare_user_write(uint32_t addr)
+{
+    task_struct_t *task = current;
+    uint32_t vaddr = PAGE_ALIGN_DOWN(addr);
+    uint32_t pdi = vaddr >> 22;
+    uint32_t pti = (vaddr >> 12) & 0x3FF;
+    uint32_t *pt, pte;
+    vma_t *vma;
+
+    if (!task || pdi >= 768)
+        return -1;
+
+    vma = vma_find(task, addr);
+    if (!vma)
+        return -1;
+    if (!(vma->vm_flags & VM_WRITE))
+        return -1;
+
+    pt = task->mm.mmu.page_tables[pdi];
+    pte = pt ? pt[pti] : 0;
+    if (!(pte & 0x1))
+        return allocate_page(task, addr, vma);
+
+    if (!(pte & 0x2)) {
+        /* Read-only PTE.  Only a private writable VMA may be COW-broken. */
+        if ((vma->vm_flags & VM_IO) || vma->vm_shared)
+            return -1;
+        if (!cow_handle_fault(task, addr))
+            return -1;
+    }
+    return 0;
+}
+
 void page_fault_handler(uint32_t error_code, uint32_t fault_addr)
 {
     task_struct_t *task = current;

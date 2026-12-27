@@ -253,7 +253,7 @@ static void rtl8139_init_device(pci_device_t *dev)
     /* Clear any pending interrupt, then enable and register the IRQ. */
     rtl_outw(RTL_REG_IntrStatus, 0xFFFF);
     rtl_outw(RTL_REG_IntrMask, RTL_IMR_DEFAULT);
-    irq_register(dev->interrupt_line, rtl8139_irq);
+    irq_register_named(dev->interrupt_line, rtl8139_irq, "rtl8139");
 
     uint16_t bmsr = rtl_inw(RTL_REG_BMSR);
     printk("[RTL8139] %02x:%02x.%x eth0 MAC %02x:%02x:%02x:%02x:%02x:%02x"

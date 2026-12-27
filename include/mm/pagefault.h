@@ -26,4 +26,13 @@ void page_fault_handler(uint32_t error_code, uint32_t fault_addr);
  */
 void pagefault_init(void);
 
+/**
+ * Prepare the current task's page containing *addr* for a kernel write
+ * (copy_to_user / signal frame setup).  Faults in a not-present page and
+ * breaks a private copy-on-write mapping when needed, exactly like a user
+ * write fault would.  Returns 0 on success, -1 if the address is not
+ * writable user memory.
+ */
+int mm_prepare_user_write(uint32_t addr);
+
 #endif /* PAGEFAULT_H */

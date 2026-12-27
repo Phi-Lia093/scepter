@@ -63,6 +63,12 @@ void irq_init(void);
 void irq_register(int irq, irq_handler_t handler);
 
 /**
+ * Register an IRQ handler with an owner name for the resource table.
+ * A line already owned by a different handler is not overwritten.
+ */
+void irq_register_named(int irq, irq_handler_t handler, const char *name);
+
+/**
  * Dispatch an IRQ to its registered handler and then send EOI.
  * Called from the i386 IRQ stubs.
  * @param irq IRQ number

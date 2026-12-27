@@ -98,7 +98,9 @@ struct sched_param_k {
 /* sys_time - Seconds since epoch (wall clock). */
 int sys_time(int *user_tloc)
 {
-    uint32_t now = rtc_get_boot_unix_time() + timer_get_ticks() / 100;
+    uint64_t ns;
+    (void)clock_get_ns(KERNEL_CLOCK_REALTIME, &ns);
+    uint32_t now = (uint32_t)(ns / 1000000000ULL);
 
     if (user_tloc) {
         if (!valid_user_pointer(user_tloc, sizeof(int)))
@@ -131,7 +133,8 @@ int sys_settimeofday(struct timeval *user_tv, void *user_tz)
     if (tv.tv_usec < 0 || tv.tv_usec >= 1000000)
         return -EINVAL;
 
-    uint32_t now = rtc_get_real_boot_unix_time() + timer_get_ticks() / 100;
+    uint32_t now = rtc_get_real_boot_unix_time() +
+                   (uint32_t)(clock_monotonic_ns() / 1000000000ULL);
     int32_t  delta = tv.tv_sec - (int32_t)now;
     rtc_set_time_offset(delta);
 
@@ -152,7 +155,7 @@ int sys_utimes_kernel(const char *path, void *user_times)
         atime = (uint32_t)tv[0].tv_sec;
         mtime = (uint32_t)tv[1].tv_sec;
     } else {
-        uint32_t now = (uint32_t)rtc_get_boot_unix_time() + timer_get_ticks() / 100;
+        uint32_t now = clock_realtime_sec();
         atime = mtime = now;
     }
 
@@ -188,36 +191,44 @@ int sys_clock_nanosleep(int clockid, int flags, void *user_rqtp,
 
     if (clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC)
         return -EINVAL;
-
-    if (flags & 1) {   /* TIMER_ABSTIME */
-        /* remaining = target - now */
-        uint32_t now_ms = timer_get_ticks() * 10;   /* ms since boot */
-        uint32_t target_ms = (uint32_t)rqtp.tv_sec * 1000
-                           + (uint32_t)rqtp.tv_nsec / 1000000;
-        if ((int32_t)(now_ms - target_ms) >= 0)
-            return 0;   /* already passed */
-        rqtp.tv_sec  = (target_ms - now_ms) / 1000;
-        rqtp.tv_nsec = (target_ms - now_ms) % 1000 * 1000000;
-    }
-
-    /* Sleep for the requested interval.  (Implemented here, not by
-     * delegating to sys_nanosleep: that entry validates its pointers as
-     * user pointers, while rqtp is a kernel-side copy.) */
     if (rqtp.tv_sec < 0 || rqtp.tv_nsec < 0 || rqtp.tv_nsec >= 1000000000L)
         return -EINVAL;
 
-    uint32_t total_ticks = (uint32_t)rqtp.tv_sec * 100UL
-                         + (uint32_t)((rqtp.tv_nsec + 9999999L) / 10000000L);
-    uint32_t target = timer_get_ticks() + total_ticks;
+    int kclock = (clockid == CLOCK_REALTIME) ? KERNEL_CLOCK_REALTIME
+                                             : KERNEL_CLOCK_MONOTONIC;
+    uint64_t req_ns = (uint64_t)rqtp.tv_sec * 1000000000ULL +
+                      (uint64_t)rqtp.tv_nsec;
+    uint64_t now, deadline;
 
-    while (timer_get_ticks() < target) {
-        extern wait_queue_head_t timer_wq;
-        sleep_on(&timer_wq);
-        if (current->pending)
-            return -EINTR;
+    clock_get_ns(kclock, &now);
+    if (flags & 1) {   /* TIMER_ABSTIME: req_ns is the absolute target */
+        if (req_ns <= now)
+            return 0;
+        deadline = req_ns;
+    } else {
+        deadline = now + req_ns;
     }
 
-    /* Remaining time is zero (full duration slept). */
+    for (;;) {
+        clock_get_ns(kclock, &now);
+        if (now >= deadline)
+            break;
+        extern wait_queue_head_t timer_wq;
+        sleep_on(&timer_wq);
+        if (current->pending) {
+            clock_get_ns(kclock, &now);
+            uint64_t left = deadline > now ? deadline - now : 0;
+            if (user_rmtp && valid_user_pointer(user_rmtp, sizeof(timespec_t))) {
+                timespec_t rem = {
+                    (int32_t)(left / 1000000000ULL),
+                    (int32_t)(left % 1000000000ULL)
+                };
+                copy_to_user(user_rmtp, &rem, sizeof(rem));
+            }
+            return -EINTR;
+        }
+    }
+
     if (user_rmtp && valid_user_pointer(user_rmtp, sizeof(timespec_t))) {
         timespec_t rem = { 0, 0 };
         copy_to_user(user_rmtp, &rem, sizeof(rem));
@@ -577,7 +588,7 @@ int sys_sysinfo(void *user_info)
         return -EFAULT;
 
     struct sysinfo_k info;
-    info.uptime   = timer_get_ticks() / 100;
+    info.uptime   = (uint32_t)(clock_monotonic_ns() / 1000000000ULL);
     info.loads[0] = info.loads[1] = info.loads[2] = 0;
     info.totalram = buddy_total_pages() * 4096U;
     info.freeram  = buddy_free_pages() * 4096U;

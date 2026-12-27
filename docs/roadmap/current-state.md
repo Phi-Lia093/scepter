@@ -236,11 +236,25 @@
 - `TIOCSPGRP` now validates that the new foreground process group exists in
   the caller's session; `rt_sigreturn`/`sigreturn` force `SIGSEGV` on a
   malformed frame instead of returning `EFAULT`.
+- The legacy 16-bit uid/gid syscall numbers have been removed.  musl's
+  `SYS_getuid32`/`SYS_setuid32`/group/chown/fsuid fixups all dispatch; the
+  kernel now also implements the 32-bit `getgroups32`/`setgroups32`,
+  `lchown32`/`fchown32`/`chown32` and `setfsuid32`/`setfsgid32` calls that
+  musl selects.  A dedicated identity test passed.
+- Correctness-foundation phase 5.1 is complete: the buddy allocator uses all
+  usable low RAM below the 896 MiB direct-map ceiling (no PAE/highmem; RAM
+  above the ceiling is not managed), with a `MEM_DMA` zone and a 64 KiB ISA
+  bounce-buffer pool; the clocksource is HPET, calibrated TSC, or PIT
+  fallback with unified realtime/monotonic clocks and deadline-based
+  nanosleep; PCI devices are registered with BAR claiming/conflict checks,
+  INTx/PIRQ routing, MSI programming and ISA IRQ/DMA ownership; and
+  `copy_to_user` faults in missing pages and breaks COW mappings.  Details
+  and deferrals are in [After Milestone 1](after-milestone-1.md#51-correctness-foundation-highest-priority).
 
 ### 2.2 Known limitations
 
-Milestone 1 exit criteria are met.  The following are non-blocking and
-remain as follow-up work:
+Milestone 1 exit criteria and the correctness foundation (5.1) are met.  The
+following are non-blocking and remain as follow-up work:
 
 - `libc-test` math: about 20 of 199 tests fail because the test binaries are
   compiled for i386/x87 and compare an 80-bit excess-precision intermediate
@@ -255,16 +269,20 @@ remain as follow-up work:
   matrix covers session ownership, `TIOCSCTTY`/`TIOCNOTTY`, `SIGTTIN`,
   `TOSTOP`/`SIGTTOU`, foreground pgrp, session-leader hangup, pgrp-session
   validation and reacquisition.
-- The old 16-bit uid/gid and old `set*` compatibility calls still exist
-  alongside the 32-bit Linux identity calls; the 32-bit identity calls are the
-  supported path.
 - Some less-common Linux syscalls and the socket/thread/session subsystems
   remain unimplemented.
-- The buddy allocator manages at most `min(RAM/4, 896 MiB)`.
+- The periodic scheduler tick is still the PIT IRQ; the LAPIC timer is not
+  used as a clocksource (it stays part of the APIC/SMP work), and full ACPI
+  AML `_PRT` evaluation is not implemented (PIIX/ICH PIRQ routing is the
+  fallback).  Shared PCI INTx lines still have one handler in the dispatch
+  table.
+- PAE/highmem is deliberately not required: RAM above the 896 MiB direct-map
+  ceiling is not managed.
 - There are no Linux sockets, no threads/futex and no SMP.
-- The QEMU matrix smoke tests cover the four CPUs, 128 MiB and the default
-  IDE/VGA/VBE paths; `isapc`, other RAM sizes, AHCI and the remaining device
-  combinations have not all been re-run on this revision.
+- The QEMU matrix smoke tests cover the four CPUs at 128 MiB, plus
+  `486,-fpu` at 512 MiB and 1 GiB, and the `isapc` TSC/PIT clocksource
+  fallbacks; AHCI and the remaining device combinations have not all been
+  re-run on this revision.
 - The missing hardware support is detailed in section 2.3.
 
 ### 2.3 Hardware gaps
@@ -272,10 +290,10 @@ remain as follow-up work:
 | Subsystem | Present | Material gap |
 | --- | --- | --- |
 | Boot | BIOS MBR, LBA INT 13h + CHS fallback, raw boot volume BCB/A-B slots with boot-result/attempt bookkeeping and bootctl manager, ELF32 stage 2, E820/E801/AH=88 fallback, v2/initramfs handoff, INT 10h VBE + DISPI fallback | No El Torito, floppy/USB boot, or UEFI |
-| CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/FXSR context | No SMP, no PAE/highmem; 486+ only |
-| Memory | E820, 4 KiB paging, buddy/slab, COW, 3 GiB/1 GiB split | Only a quarter of RAM is managed; no DMA zone or highmem |
-| Timers | PIT at 100 Hz, RTC, APIC timer infrastructure | No calibrated TSC/LAPIC/HPET clocksource, no POSIX timers |
-| Interrupts | PIC and I/O APIC, PCI INTx lines, IRQ registration | No PIRQ/ACPI `_PRT`, PCI resource manager, MSI/MSI-X or ISA PnP |
+| CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/FXSR context | No SMP; 486+ only |
+| Memory | E820, 4 KiB paging, buddy/slab, COW, all low RAM to 896 MiB, DMA zone + 64 KiB bounce pool, 3 GiB/1 GiB split | No PAE/highmem; RAM above 896 MiB unmanaged |
+| Timers | PIT tick at 100 Hz, RTC, HPET/TSC/PIT clocksource, APIC timer infrastructure | LAPIC timer not used as clocksource; no POSIX timers |
+| Interrupts | PIC and I/O APIC, PCI INTx via config/PIRQ, MSI programming, ISA IRQ/DMA ownership, BAR claiming/conflicts | No full AML `_PRT`, MSI-X or ISA PnP; shared INTx single handler |
 | Console/video | VGA text; stage-2 INT 10h VBE BIOS linear mode; DISPI VBE fallback | Real VBE card coverage beyond QEMU not validated |
 | Input | PS/2 keyboard and mouse, serial console | No USB HID, serial mouse or touchpad-specific support |
 | Storage | IDE PIO LBA28, AHCI, MBR | No ATA DMA, ATAPI CD, floppy, SCSI, USB storage, LBA48 or GPT |

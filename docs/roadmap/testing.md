@@ -55,3 +55,10 @@ except `strptime` (musl 1.2.6 vs newer test expectations); regression and API
 pass; math has 20 of 199 failures from i386/x87 excess precision in the
 test-vendor build (not a kernel fault).  Open POSIX Test Suite and LTP are not
 vendored yet.
+
+Correctness-foundation checks on this revision: the selected clocksource was
+HPET on the default 486/486,-fpu/512 MiB/1 GiB runs, calibrated TSC on an
+`isapc` Pentium III run, and PIT on an `isapc` 486,-fpu run; each booted to
+the shell.  A dedicated test passed for syscall writes into a forked COW
+buffer and into a never-touched page, and the 32-bit identity syscall set
+(`getuid32`/`setuid32`/groups/chown/fsuid) passed its identity test.

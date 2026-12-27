@@ -183,3 +183,10 @@ int acpi_is_available(void)
 {
     return g_acpi_available;
 }
+
+uint32_t acpi_find_table_phys(const char *signature)
+{
+    if (!g_rsdt || !signature)
+        return 0;
+    return acpi_find_table(g_rsdt, signature);
+}

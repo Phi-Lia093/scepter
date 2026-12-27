@@ -24,6 +24,44 @@ void timer_init(uint32_t hz);
 uint32_t timer_get_ticks(void);
 
 /**
+ * timer_get_hz - Periodic timer interrupt frequency (e.g. 100).
+ */
+uint32_t timer_get_hz(void);
+
+/* =========================================================================
+ * Clocksource abstraction
+ *
+ * Monotonic nanoseconds from HPET when the ACPI table and hardware are
+ * present, otherwise a TSC calibrated against the periodic timer, otherwise
+ * the PIT tick count.  CLOCK_REALTIME is the boot RTC value plus monotonic.
+ * ========================================================================= */
+
+#define KERNEL_CLOCK_REALTIME           0
+#define KERNEL_CLOCK_MONOTONIC          1
+#define KERNEL_CLOCK_PROCESS_CPUTIME_ID 2
+
+/* Detect/calibrate the clocksource.  Call after the timer interrupt and ACPI
+ * are initialized. */
+void clock_init(void);
+
+/* Name of the selected clocksource: "HPET", "TSC" or "PIT". */
+const char *clock_source_name(void);
+
+/* Monotonic nanoseconds since boot; realtime is RTC boot time + monotonic. */
+uint64_t clock_monotonic_ns(void);
+uint64_t clock_realtime_ns(void);
+
+/* Realtime seconds since the Unix epoch (same source as time()/gettimeofday). */
+uint32_t clock_realtime_sec(void);
+
+/* Fill *ns for CLOCK_REALTIME / CLOCK_MONOTONIC / CLOCK_PROCESS_CPUTIME_ID.
+ * Returns 0 on success, -EINVAL for an unsupported clock. */
+int clock_get_ns(int clockid, uint64_t *ns);
+
+/* Busy-wait for at least the given number of nanoseconds. */
+void clock_busy_wait_ns(uint64_t ns);
+
+/**
  * timer_read_count - Read the free-running timer counter.
  * @return Current counter value (implementation-defined units).  Used by
  *         drivers for short busy-waits while interrupts are disabled.

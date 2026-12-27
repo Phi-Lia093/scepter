@@ -100,4 +100,10 @@ void acpi_enum_devices(void);
  */
 int acpi_is_available(void);
 
+/**
+ * Return the physical address of an ACPI table with the given 4-character
+ * signature (e.g. "HPET"), or 0 if not present.
+ */
+uint32_t acpi_find_table_phys(const char *signature);
+
 #endif /* ACPI_H */

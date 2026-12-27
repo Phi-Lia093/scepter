@@ -72,29 +72,33 @@ static inline int bitmap_test(uint32_t page_idx)
     return (allocator.bitmap[word_idx] & (1U << bit_idx)) != 0;
 }
 
-/* Find N consecutive free pages in bitmap, returns starting page index or -1 */
-static int find_free_pages(uint32_t count)
+/* Find N consecutive free pages in bitmap, searching only page indices
+ * below *limit* (a DMA-zoned allocation passes the 16 MiB boundary). */
+static int find_free_pages(uint32_t count, uint32_t limit)
 {
     uint32_t consecutive = 0;
     uint32_t start_idx = 0;
-    
-    for (uint32_t i = 0; i < allocator.total_pages; i++) {
+
+    if (limit > allocator.total_pages)
+        limit = allocator.total_pages;
+
+    for (uint32_t i = 0; i < limit; i++) {
         if (!bitmap_test(i)) {
             /* Free page */
             if (consecutive == 0) {
                 start_idx = i;
             }
             consecutive++;
-            
+
             if (consecutive == count) {
-                return start_idx;
+                return (int)start_idx;
             }
         } else {
             /* Allocated page, reset counter */
             consecutive = 0;
         }
     }
-    
+
     return -1;  /* Not enough consecutive pages */
 }
 
@@ -192,8 +196,21 @@ void *page_alloc_flags(size_t size, uint32_t flags)
         return NULL;  /* Not enough free pages */
     }
     
+    /* DMA allocations must fit below the 16 MiB ISA DMA limit. */
+    uint32_t limit = allocator.total_pages;
+    if (flags & MEM_DMA) {
+        uintptr_t base = allocator.base_phys;
+        uint32_t dma_pages = 0;
+        if (base < ISA_DMA_LIMIT)
+            dma_pages = (uint32_t)((ISA_DMA_LIMIT - base) >> PAGE_SHIFT);
+        if (dma_pages < limit)
+            limit = dma_pages;
+        if (pages_needed > limit)
+            return NULL;
+    }
+
     /* Find consecutive free pages */
-    int start_idx = find_free_pages(pages_needed);
+    int start_idx = find_free_pages(pages_needed, limit);
     if (start_idx < 0) {
         return NULL;  /* No consecutive block large enough */
     }
@@ -218,6 +235,11 @@ void *page_alloc_flags(size_t size, uint32_t flags)
         /* Note: All pages in buddy allocator are pre-mapped by mm_init */
         return phys_to_virt(phys);
     }
+}
+
+void *page_alloc_dma(size_t size)
+{
+    return page_alloc_flags(size, MEM_MAP | MEM_DMA);
 }
 
 /* =========================================================================

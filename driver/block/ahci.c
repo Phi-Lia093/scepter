@@ -691,7 +691,7 @@ static void ahci_pci_callback(pci_device_t *pci_dev)
      * command time).  Fall back to polling if the IRQ is unusable. */
     if (g_hba.irq < IRQ_COUNT &&
         g_hba.irq != 0 && g_hba.irq != 1 && g_hba.irq != 12) {
-        irq_register(g_hba.irq, ahci_isr);
+        irq_register_named(g_hba.irq, ahci_isr, "ahci");
         hba_write(AHCI_HBA_GHC, hba_read(AHCI_HBA_GHC) | AHCI_GHC_IE);
         g_use_irq = 1;
     } else {

@@ -207,7 +207,7 @@ void kbd_init(void)
     kbd_state.caps_lock     = 0;
 
     /* Register IRQ1 handler through the generic IRQ dispatcher. */
-    irq_register(IRQ1, kbd_isr);
+    irq_register_named(IRQ1, kbd_isr, "ps2-kbd");
 
     char_ops_t ops = { .read = kbd_read, .write = kbd_write, .poll = kbd_poll, .ioctl = kbd_ioctl };
     register_char_device(3, &ops);

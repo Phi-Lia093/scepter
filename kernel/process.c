@@ -513,27 +513,36 @@ int sys_nanosleep(timespec_t *user_req, timespec_t *user_rem)
         return -EINVAL;
     }
     
-    /* Convert to PIT ticks (100 Hz): 1 tick = 10 ms */
-    uint32_t total_ticks = (uint32_t)req.tv_sec * 100UL;
-    total_ticks += (uint32_t)((req.tv_nsec + 9999999L) / 10000000L);
-    
-    uint32_t target = timer_get_ticks() + total_ticks;
-    
-    /* Sleep until the target tick. The timer IRQ wakes us each tick; we
-     * re-check and go back to sleep until the deadline.  A pending signal
-     * aborts the sleep with EINTR. */
-    while (timer_get_ticks() < target) {
+    /* Absolute monotonic deadline: sleep in ticks, but measure remaining
+     * time against the clocksource so the result is not tied to the PIT
+     * tick phase or to 32-bit tick wrap. */
+    uint64_t req_ns = (uint64_t)req.tv_sec * 1000000000ULL +
+                      (uint64_t)req.tv_nsec;
+    uint64_t deadline = clock_monotonic_ns() + req_ns;
+
+    for (;;) {
+        if (clock_monotonic_ns() >= deadline)
+            break;
         sleep_on(&timer_wq);
-        if (current->pending)
+        if (current->pending) {
+            uint64_t now = clock_monotonic_ns();
+            uint64_t left = deadline > now ? deadline - now : 0;
+            if (user_rem && valid_user_pointer(user_rem, sizeof(timespec_t))) {
+                timespec_t rem = {
+                    (int32_t)(left / 1000000000ULL),
+                    (int32_t)(left % 1000000000ULL)
+                };
+                copy_to_user(user_rem, &rem, sizeof(rem));
+            }
             return -EINTR;
+        }
     }
-    
-    /* Remaining time is zero (we slept the full requested duration) */
+
     if (user_rem && valid_user_pointer(user_rem, sizeof(timespec_t))) {
         timespec_t rem = { 0, 0 };
         copy_to_user(user_rem, &rem, sizeof(rem));
     }
-    
+
     return 0;
 }
 

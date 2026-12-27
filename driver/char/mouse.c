@@ -207,7 +207,7 @@ void mouse_init(void)
     ps2_send_aux_cmd(AUX_CMD_ENABLE_REPORT);
 
     /* Register IRQ12 handler through the generic IRQ dispatcher. */
-    irq_register(IRQ_MOUSE, mouse_isr);
+    irq_register_named(IRQ_MOUSE, mouse_isr, "ps2-mouse");
 
     char_ops_t ops = {
         .read  = mouse_read,

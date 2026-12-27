@@ -817,10 +817,11 @@ static int sys_gettimeofday(struct timeval *user_tv, void *user_tz)
         return -EFAULT;
 
     struct timeval tv;
-    uint32_t ticks = timer_get_ticks();
+    uint64_t ns;
 
-    tv.tv_sec  = (int32_t)rtc_get_boot_unix_time() + (int32_t)(ticks / 100);
-    tv.tv_usec = (int32_t)((ticks % 100) * 10000);   /* 10 ms per tick */
+    (void)clock_get_ns(KERNEL_CLOCK_REALTIME, &ns);
+    tv.tv_sec  = (int32_t)(ns / 1000000000ULL);
+    tv.tv_usec = (int32_t)((ns % 1000000000ULL) / 1000ULL);
 
     if (copy_to_user(user_tv, &tv, sizeof(struct timeval)) < 0)
         return -EFAULT;
@@ -1536,13 +1537,6 @@ struct utimbuf_k {
     int32_t modtime;
 };
 
-/* Ticks -> timespec. The PIT runs at 100 Hz (10 ms/tick). */
-static void ticks_to_timespec(int32_t *sec, int32_t *nsec, uint32_t ticks)
-{
-    *sec  = (int32_t)(ticks / 100);
-    *nsec = (int32_t)((ticks % 100) * 10000000);
-}
-
 /* timespec -> ticks, rounding up so a nonzero request sleeps at least 1 tick */
 static uint32_t timespec_to_ticks(int32_t sec, int32_t nsec)
 {
@@ -1556,23 +1550,13 @@ static uint32_t timespec_to_ticks(int32_t sec, int32_t nsec)
 
 static int clock_gettime_core(int clockid, timespec_t *ts)
 {
-    uint32_t ticks = timer_get_ticks();
-
-    switch (clockid) {
-        case CLOCK_REALTIME:
-            ticks_to_timespec(&ts->tv_sec, &ts->tv_nsec, ticks);
-            ts->tv_sec += (int32_t)rtc_get_boot_unix_time();
-            return 0;
-        case CLOCK_MONOTONIC:
-            ticks_to_timespec(&ts->tv_sec, &ts->tv_nsec, ticks);
-            return 0;
-        case CLOCK_PROCESS_CPUTIME_ID:
-            ticks = current->uticks + current->sticks;
-            ticks_to_timespec(&ts->tv_sec, &ts->tv_nsec, ticks);
-            return 0;
-        default:
-            return -EINVAL;
-    }
+    uint64_t ns;
+    int r = clock_get_ns(clockid, &ns);
+    if (r < 0)
+        return r;
+    ts->tv_sec = (int32_t)(ns / 1000000000ULL);
+    ts->tv_nsec = (int32_t)(ns % 1000000000ULL);
+    return 0;
 }
 
 static int sys_clock_gettime(int clockid, timespec_t *user_ts)
@@ -1596,14 +1580,14 @@ static int sys_clock_gettime64(int clockid,
     if (!valid_user_pointer(user_ts, sizeof(*user_ts)))
         return -EFAULT;
 
-    timespec_t ts;
-    int r = clock_gettime_core(clockid, &ts);
+    uint64_t ns;
+    int r = clock_get_ns(clockid, &ns);
     if (r < 0)
         return r;
 
     struct linux_timespec64 out;
-    out.tv_sec = (int64_t)ts.tv_sec;
-    out.tv_nsec = (int64_t)ts.tv_nsec;
+    out.tv_sec = (int64_t)(ns / 1000000000ULL);
+    out.tv_nsec = (int64_t)(ns % 1000000000ULL);
     if (copy_to_user(user_ts, &out, sizeof(out)) < 0)
         return -EFAULT;
     return 0;
@@ -1864,7 +1848,7 @@ static int sys_utime(const char *user_path, struct utimbuf_k *user_times)
         atime = (uint32_t)ut.actime;
         mtime = (uint32_t)ut.modtime;
     } else {
-        uint32_t now = rtc_get_boot_unix_time() + timer_get_ticks() / 100;
+        uint32_t now = clock_realtime_sec();
         atime = mtime = now;
     }
 
@@ -1901,8 +1885,7 @@ static int utimensat_common(int dirfd, const char *user_path, void *user_times,
                             int flags, int times64)
 {
     char path[MAX_PATH_LEN];
-    uint64_t now = (uint64_t)rtc_get_boot_unix_time() +
-                   timer_get_ticks() / 100;
+    uint64_t now = (uint64_t)clock_realtime_sec();
     uint64_t atime, mtime;
     stat_t old;
     open_file_t *f = NULL;
@@ -2238,7 +2221,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_CHMOD:
             return sys_chmod((const char *)arg1, arg2);
 
-        case SYS_LCHOWN:
+        case SYS_LCHOWN32:
             return sys_lchown((const char *)arg1, arg2, arg3);
 
         case SYS_LSEEK:
@@ -2259,11 +2242,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_UMOUNT:
             return sys_umount((const char *)arg1);
 
-        case SYS_SETUID:
         case SYS_SETUID32:
             return sys_setuid(arg1);
 
-        case SYS_GETUID:
         case SYS_GETUID32:
             return sys_getuid();
 
@@ -2306,19 +2287,15 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_BRK:
             return sys_brk(arg1);
 
-        case SYS_SETGID:
         case SYS_SETGID32:
             return sys_setgid(arg1);
 
-        case SYS_GETGID:
         case SYS_GETGID32:
             return sys_getgid();
 
-        case SYS_GETEUID:
         case SYS_GETEUID32:
             return sys_geteuid();
 
-        case SYS_GETEGID:
         case SYS_GETEGID32:
             return sys_getegid();
 
@@ -2354,11 +2331,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_rt_sigaction((int)arg1, (const void *)arg2,
                                     (void *)arg3, (uint32_t)arg4);
 
-        case SYS_SETREUID:
         case SYS_SETREUID32:
             return sys_setreuid(arg1, arg2);
 
-        case SYS_SETREGID:
         case SYS_SETREGID32:
             return sys_setregid(arg1, arg2);
 
@@ -2397,10 +2372,10 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_SYSINFO:
             return sys_sysinfo((void *)arg1);
 
-        case SYS_GETGROUPS:
+        case SYS_GETGROUPS32:
             return sys_getgroups((int)arg1, (void *)arg2);
 
-        case SYS_SETGROUPS:
+        case SYS_SETGROUPS32:
             return sys_setgroups((int)arg1, (void *)arg2);
 
         case SYS_SELECT:
@@ -2433,7 +2408,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_FCHMOD:
             return sys_fchmod((int)arg1, arg2);
 
-        case SYS_FCHOWN:
+        case SYS_FCHOWN32:
             return sys_fchown((int)arg1, arg2, arg3);
 
         case SYS_GETPRIORITY:
@@ -2574,10 +2549,10 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_UTIME:
             return sys_utime((const char *)arg1, (struct utimbuf_k *)arg2);
 
-        case SYS_SETFSUID:
+        case SYS_SETFSUID32:
             return sys_setfsuid(arg1);
 
-        case SYS_SETFSGID:
+        case SYS_SETFSGID32:
             return sys_setfsgid(arg1);
 
         case SYS_GETDENTS64:
@@ -2725,23 +2700,19 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_CLOSE_RANGE:
             return sys_close_range(arg1, arg2, (int)arg3);
 
-        case SYS_SETRESUID:
         case SYS_SETRESUID32:
             return sys_setresuid(arg1, arg2, arg3);
 
-        case SYS_GETRESUID:
         case SYS_GETRESUID32:
             return sys_getresuid((void *)arg1, (void *)arg2, (void *)arg3);
 
-        case SYS_SETRESGID:
         case SYS_SETRESGID32:
             return sys_setresgid(arg1, arg2, arg3);
 
-        case SYS_GETRESGID:
         case SYS_GETRESGID32:
             return sys_getresgid((void *)arg1, (void *)arg2, (void *)arg3);
 
-        case SYS_CHOWN:
+        case SYS_CHOWN32:
             return sys_chown((const char *)arg1, arg2, arg3);
 
         default:

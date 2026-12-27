@@ -4,6 +4,7 @@
 
 #include "paging.h"
 #include "uaccess.h"
+#include "mm/pagefault.h"
 #include "kernel/sched.h"
 #include "lib/string.h"
 #include <stddef.h>
@@ -100,12 +101,25 @@ int copy_from_user(void *kernel_dst, const void *user_src, size_t n)
  */
 int copy_to_user(void *user_dst, const void *kernel_src, size_t n)
 {
-    /* Validate user pointer AND writability (page-table walk) */
-    if (!check_user_range(user_dst, n, 1)) {
+    uint32_t addr = (uint32_t)user_dst;
+    uint32_t end;
+
+    if (n == 0)
+        return 0;
+
+    /* Reject kernel space and wraparound before touching any page. */
+    if (addr >= KERNEL_VMA || n > KERNEL_VMA - addr)
         return -1;
+    end = addr + (uint32_t)n;
+
+    /* A syscall writing into user memory must fault in missing pages and
+     * break a private COW mapping, just as a user-mode write fault would.
+     * (The old check_user_range(need_write) rejected both cases.) */
+    for (uint32_t a = addr & ~0xFFFu; a < end; a += 0x1000) {
+        if (mm_prepare_user_write(a) < 0)
+            return -1;
     }
 
-    /* Copy data */
     memcpy(user_dst, kernel_src, n);
     return 0;
 }

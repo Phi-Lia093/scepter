@@ -7,6 +7,45 @@ the roadmap after it.
 
 ### 5.1 Correctness foundation (highest priority)
 
+**Status: complete (2026-12-27) for the supported 486+ PC platform**, with
+the two deferrals noted below.  What landed:
+
+- **Memory.** The buddy allocator now manages all usable low RAM below the
+  896 MiB direct-map ceiling instead of one quarter of RAM.  The decision is
+  **no PAE/highmem for now**: RAM above the ceiling is not managed, and the
+  highmem/PAE threshold stays a separate future ABI decision.  A `MEM_DMA`
+  zone restricts allocations to physical memory below 16 MiB, and a 64 KiB
+  ISA bounce-buffer pool is carved from that zone at boot
+  ([mm/dma.c](../../mm/dma.c), [mm/buddy.c](../../mm/buddy.c)).
+- **Time.** [kernel/clock.c](../../kernel/clock.c) provides monotonic and
+  realtime nanosecond clocks: HPET first (ACPI HPET table), a TSC calibrated
+  against the PIT interrupt, PIT tick fallback last.  All wall-clock paths
+  (`clock_gettime`/`clock_gettime64`, `time`, `gettimeofday`, file timestamp
+  "now" and `settimeofday`) share the same realtime source.  `nanosleep` and
+  `clock_nanosleep` use absolute monotonic deadlines, support `TIMER_ABSTIME`
+  and report remaining time on `EINTR` without 32-bit tick wrap.  The PIT
+  interrupt remains the scheduler tick/wait-queue source.
+- **Resources.** PCI devices are registered with BAR sizing, per-device
+  claim/release and cross-device BAR conflict checks; INTx uses the
+  BIOS-programmed line or a PIIX/ICH PIRQ-link fallback; MSI capability
+  discovery/programming is available (`pci_find_capability`,
+  `pci_msi_enable`).  ISA IRQ lines and DMA channels have a named ownership
+  table; `irq_register_named` claims the line and refuses to replace an
+  existing single-handler registration.
+- **Kernel write-to-user COW.** `copy_to_user` now faults in missing pages
+  and breaks private COW mappings (via `mm_prepare_user_write`) instead of
+  rejecting read-only PTEs with `EFAULT`.  Verified with a forked test where
+  the child performs syscall writes (gettimeofday) into a shared COW page and
+  into a never-touched page; the parent's data remains unchanged.
+
+**Deferred details:** the periodic tick is still the PIT IRQ rather than the
+LAPIC timer (the LAPIC is initialized for APIC mode; using it as a per-CPU
+clocksource belongs with the SMP work), and full AML `_PRT` evaluation is not
+implemented — the PIIX/ICH PIRQ router fallback covers the supported platform.
+Shared PCI INTx lines still have only one handler in the dispatch table.
+
+The historical plan for this phase was:
+
 - Make the buddy allocator use all usable low RAM below the direct-map ceiling;
   decide whether PAE/highmem is required. Add a DMA zone and ISA bounce-buffer
   pool before ISA DMA drivers.

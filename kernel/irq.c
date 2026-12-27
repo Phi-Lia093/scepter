@@ -11,6 +11,7 @@
 #include "io.h"
 #include "driver/acpi/acpi.h"
 #include "driver/acpi/tables.h"
+#include "kernel/resource.h"
 #include "lib/printk.h"
 
 /* ============================================================================
@@ -264,15 +265,30 @@ void irq_init(void)
     }
 }
 
-void irq_register(int irq, irq_handler_t handler)
+void irq_register_named(int irq, irq_handler_t handler, const char *name)
 {
     if (irq < 0 || irq >= IRQ_COUNT || !handler)
+        return;
+
+    /* Shared PCI INTx lines are not supported by the single-handler
+     * dispatch table; refuse to silently replace an existing handler. */
+    if (g_irq_handlers[irq] && g_irq_handlers[irq] != handler) {
+        printk("[INT] IRQ %d already has a handler; refusing %s\n",
+               irq, name ? name : "new handler");
+        return;
+    }
+    if (resource_claim_irq(irq, name) < 0)
         return;
 
     g_irq_handlers[irq] = handler;
 
     /* Unmask on the active controller (PIC or I/O APIC). */
     interrupt_enable_irq((uint8_t)irq);
+}
+
+void irq_register(int irq, irq_handler_t handler)
+{
+    irq_register_named(irq, handler, "irq");
 }
 
 void irq_dispatch(uint32_t irq, uint32_t cs)

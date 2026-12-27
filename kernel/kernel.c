@@ -13,6 +13,7 @@
 #include "driver/char/pcspk.h"
 #include "driver/char/mouse.h"
 #include "kernel/kmsg.h"
+#include "kernel/resource.h"
 #include "driver/pci/pci.h"
 #include "driver/block/block.h"
 #include "driver/block/ide.h"
@@ -271,6 +272,7 @@ void kernel_main(boot_info_t *boot)
      * ------------------------------------------------------------------ */
     pagefault_init();
     sched_init();
+    resource_init();
     cache_init();
 
     /* ------------------------------------------------------------------
@@ -299,6 +301,10 @@ void kernel_main(boot_info_t *boot)
      * Interrupt Controller (APIC or PIC)
      * ------------------------------------------------------------------ */
     interrupt_init();      /* Detect and initialize APIC (or fallback to PIC) */
+
+    /* Clocksource: HPET, calibrated TSC, or the PIT tick count.  Needs the
+     * ACPI tables and the timer interrupt, both initialized above. */
+    clock_init();
 
     /* ------------------------------------------------------------------
      * PCI Bus Enumeration

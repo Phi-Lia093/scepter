@@ -6,6 +6,7 @@
 #include "mm/slab.h"
 #include "mm/mm.h"
 #include "mm/vmalloc.h"
+#include "mm/dma.h"
 #include "mem.h"
 #include "lib/printk.h"
 #include "bootinfo.h"
@@ -51,23 +52,17 @@ void mm_init(void)
     }
     printk("[MM] ✓ Low memory check passed (kernel above 1MB)\n");
 
-    /* Calculate direct-mapped region size (Linux-style):
-     * - Map 1/4 of total physical RAM
-     * - Minimum: 32 MB
-     * - Maximum: 896 MB (to reserve upper 128 MB for vmalloc/ioremap)
-     */
-    mem_direct_map_size = total_phys / 4;
-    
-    /* Enforce minimum of 32 MB */
-    if (mem_direct_map_size < 32 * 1024 * 1024) {
-        mem_direct_map_size = 32 * 1024 * 1024;
-    }
-    
-    /* Enforce maximum of 896 MB */
+    /* Use all usable low RAM below the direct-map ceiling.  This is the
+     * 32-bit kernel's direct map: everything up to KERNEL_DIRECT_MAP_LIMIT
+     * (896 MB) is managed by the page allocator.  RAM above that ceiling is
+     * not managed; highmem/PAE is deliberately not required for the 486+
+     * target matrix and can be revisited as a separate ABI decision. */
+    mem_direct_map_size = total_phys;
     if (mem_direct_map_size > KERNEL_DIRECT_MAP_LIMIT) {
         mem_direct_map_size = KERNEL_DIRECT_MAP_LIMIT;
+        printk("[MM] RAM above the 896 MB direct-map ceiling is not managed\n");
     }
-    
+
     /* Also cap by detected RAM */
     if (mem_direct_map_size > total_phys) {
         mem_direct_map_size = total_phys;
@@ -186,6 +181,9 @@ void mm_init(void)
     
     /* Initialize vmalloc/ioremap subsystem */
     vmalloc_init();
+
+    /* Reserve the ISA DMA bounce-buffer pool before any driver runs. */
+    dma_pool_init();
     
     printk("[MM] Memory management initialized\n\n");
 }

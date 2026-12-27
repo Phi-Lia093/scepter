@@ -12,8 +12,10 @@
   permanent boot designs.  Boot-result/attempt bookkeeping, the boot manager,
   the INT 10h VBE path with the DISPI/text fallbacks, and the CHS/E820
   fallbacks are in place.
-- **Highmem/PAE touches memory, DMA and user ABI.** Decide it in the correctness
-  phase, before many drivers exist.
+- **Highmem/PAE touches memory, DMA and user ABI.** The correctness phase
+  decided against PAE/highmem for now: all usable low RAM below the 896 MiB
+  direct-map ceiling is managed and RAM above it is unmanaged.  Revisit the
+  decision in phase 5.5 only if a memory requirement justifies the ABI cost.
 - **Do not revive the removed raw `SYS_NET_*` API.** Sockets need a Linux
   socket/protocol layer and readiness integration.
 - **Threads and SMP are separate.** Threads are needed for broad POSIX software;
@@ -25,18 +27,19 @@
 
 ## 8. Immediate next actions
 
-Milestone 1 is complete.  The correctness foundation in
-[After Milestone 1](after-milestone-1.md#51-correctness-foundation-highest-priority)
-is the next active work.  Known non-blocking follow-ups:
+Milestone 1 and the correctness foundation (5.1) are complete.  The next
+active phase is 5.2 Storage, install media and real VBE in
+[After Milestone 1](after-milestone-1.md#52-storage-install-media-and-real-vbe).
+Known non-blocking follow-ups:
 
-1. Start the correctness foundation: use all usable low RAM in the buddy
-   allocator, define the clock/timer abstraction, add PCI/IRQ/DMA resource
-   tracking, and finish the remaining COW paths.
-2. libc-test triage: the x87 excess-precision math failures (test-vendor
+1. libc-test triage: the x87 excess-precision math failures (test-vendor
    version) and `strptime` (musl 1.2.6 vs newer test expectations).  Add the
    Open POSIX Test Suite and LTP subsets.
-3. Add `O_NOCTTY` open assignment and non-leader `TIOCNOTTY` per-process detach
+2. Add `O_NOCTTY` open assignment and non-leader `TIOCNOTTY` per-process detach
    (needs per-process controlling-tty ownership).
+3. Correctness-foundation deferrals: LAPIC timer as a clocksource (SMP phase),
+   full AML `_PRT` evaluation beyond the PIIX/ICH PIRQ fallback, and shared
+   PCI INTx-line handlers.
 4. Re-run the wider QEMU matrix (isapc, other RAM sizes, AHCI, VGA text) on
    the current revision.
 5. Keep the 386 rejection guard and CPU detection; test only the 486-and-later

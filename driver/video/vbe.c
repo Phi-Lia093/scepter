@@ -34,7 +34,7 @@ static vbe_display_t vbe_found;
 
 /* Size of a PCI memory BAR (standard sizing protocol: write all-ones, read
  * back the decode mask, restore).  Returns 0 for I/O BARs / zero-sized. */
-static uint32_t pci_bar_size(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset)
+static uint32_t vbe_bar_size(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset)
 {
     uint32_t orig = pci_config_read_dword(bus, slot, func, offset);
     pci_config_write_dword(bus, slot, func, offset, 0xFFFFFFFF);
@@ -56,7 +56,7 @@ static void vbe_scan_callback(pci_device_t *device)
     for (int i = 0; i < 6; i++) {
         if (device->bar[i] & PCI_BAR_IO)
             continue;
-        uint32_t size = pci_bar_size(device->bus, device->slot, device->func,
+        uint32_t size = vbe_bar_size(device->bus, device->slot, device->func,
                                      PCI_REG_BAR0 + (uint8_t)(i * 4));
         uint32_t base = device->bar[i] & 0xFFFFFFF0;
         if (base == 0 || size == 0 || size < 64 * 1024)

@@ -34,7 +34,6 @@
 #define SYS_TIME    13   /* Get seconds since epoch */
 #define SYS_MKNOD   14   /* Create a device node */
 #define SYS_CHMOD   15   /* Change permission bits */
-#define SYS_LCHOWN  16   /* Change owner of a symlink (no follow) */
 
 /* ---- Misc syscalls (19..34) ---- */
 #define SYS_LSEEK   19   /* Reposition file offset (legacy 32-bit) */
@@ -42,8 +41,6 @@
 #define SYS_GETPID  20   /* Get process ID */
 #define SYS_MOUNT   21   /* Mount a filesystem */
 #define SYS_UMOUNT  22   /* Unmount a filesystem */
-#define SYS_SETUID  23   /* Set real + effective user id */
-#define SYS_GETUID  24   /* Get real user id */
 #define SYS_ALARM   27   /* Schedule SIGALRM after N seconds */
 #define SYS_ACCESS  33   /* Check file accessibility */
 #define SYS_NICE    34   /* Adjust the calling process's priority */
@@ -59,26 +56,27 @@
 #define SYS_PIPE    42   /* Create an anonymous pipe */
 #define SYS_TIMES   43   /* Get process and system times */
 #define SYS_BRK     45
-#define SYS_SETGID  46   /* Set real + effective group id */
-#define SYS_GETGID  47   /* Get real group id */
-#define SYS_GETEUID 49   /* Get effective user id */
-#define SYS_GETEGID 50   /* Get effective group id */
 
-/* Linux i386 32-bit identity compatibility calls. */
-#define SYS_GETUID32  199
-#define SYS_GETGID32  200
-#define SYS_GETEUID32 201
-#define SYS_GETEGID32 202
-
-/* Linux i386 32-bit set/reserved identity calls. */
+/* Linux i386 32-bit identity calls (the 16-bit legacy calls are removed). */
+#define SYS_LCHOWN32    198
+#define SYS_GETUID32    199
+#define SYS_GETGID32    200
+#define SYS_GETEUID32   201
+#define SYS_GETEGID32   202
 #define SYS_SETREUID32  203
 #define SYS_SETREGID32  204
+#define SYS_GETGROUPS32 205
+#define SYS_SETGROUPS32 206
+#define SYS_FCHOWN32    207
 #define SYS_SETRESUID32 208
 #define SYS_GETRESUID32 209
 #define SYS_SETRESGID32 210
 #define SYS_GETRESGID32 211
+#define SYS_CHOWN32     212
 #define SYS_SETUID32    213
 #define SYS_SETGID32    214
+#define SYS_SETFSUID32  215
+#define SYS_SETFSGID32  216
 #define SYS_UMOUNT2 52   /* Unmount with flags */
 #define SYS_IOCTL   54   /* I/O control */
 #define SYS_FCNTL   55   /* File control (fcntl) */
@@ -92,8 +90,6 @@
 #define SYS_GETPGRP 65   /* Get process group of calling process */
 #define SYS_SETSID  66   /* Create a new session */
 
-#define SYS_SETREUID 70  /* Set real + effective user id (separately) */
-#define SYS_SETREGID 71  /* Set real + effective group id (separately) */
 
 /* ---- Hostname / rlimits / time (74..79) ---- */
 #define SYS_SETHOSTNAME 74   /* Set the hostname */
@@ -105,8 +101,6 @@
 #define SYS_SYSINFO   116    /* Get system information */
 
 /* ---- Groups / select / links (80..88) ---- */
-#define SYS_GETGROUPS 80     /* Get supplementary group list */
-#define SYS_SETGROUPS 81     /* Set supplementary group list */
 #define SYS_SELECT   82      /* Synchronous I/O multiplexing */
 #define SYS_SYMLINK  83      /* Create a symbolic link */
 #define SYS_READLINK 85      /* Read a symbolic link */
@@ -118,7 +112,6 @@
 #define SYS_TRUNCATE 92     /* Truncate a file by path */
 #define SYS_FTRUNCATE 93    /* Truncate an open file */
 #define SYS_FCHMOD   94     /* Change permissions of an open fd */
-#define SYS_FCHOWN   95     /* Change owner of an open fd */
 #define SYS_GETPRIORITY 96  /* Get scheduling priority (nice) */
 #define SYS_SETPRIORITY 97  /* Set scheduling priority (nice) */
 
@@ -149,8 +142,6 @@
 
 /* ---- personality (136) / fs creds (138..139) ---- */
 #define SYS_PERSONALITY 136  /* Get/set execution domain */
-#define SYS_SETFSUID 138    /* Set filesystem user id */
-#define SYS_SETFSGID 139    /* Set filesystem group id */
 
 /* ---- getdents / readv (141..148) ---- */
 #define SYS_READV    145    /* Vector read */
@@ -263,11 +254,6 @@
 #define SYS_UTIMES   271    /* Set atime/mtime with timevals */
 
 /* ---- setresuid family (164..171) / chown (182) ---- */
-#define SYS_SETRESUID 164
-#define SYS_GETRESUID 165
-#define SYS_SETRESGID 170
-#define SYS_GETRESGID 171
-#define SYS_CHOWN     182
 
 /* ---- syncfs (306) ---- */
 #define SYS_SYNCFS   344

@@ -50,6 +50,14 @@ void     page_ref_inc(uintptr_t phys_addr);
  *          Use for normal kernel allocations (default behavior) */
 #define MEM_MAP  0x0002
 
+/* MEM_DMA: Restrict the allocation to the ISA DMA zone (physical memory
+ *          below 16 MiB, reachable by the 8237 DMA controller).  Combine
+ *          with MEM_MAP or MEM_PHY for the returned address form. */
+#define MEM_DMA  0x0004
+
+/* ISA DMA controllers can only address the first 16 MiB of physical RAM. */
+#define ISA_DMA_LIMIT 0x01000000U
+
 /* =========================================================================
  * Allocation and Deallocation
  * ========================================================================= */
@@ -66,6 +74,11 @@ void *page_alloc_flags(size_t size, uint32_t flags);
 static inline void *page_alloc(size_t size) {
     return page_alloc_flags(size, MEM_MAP);
 }
+
+/* Allocate physically contiguous, DMA-reachable (< 16 MiB) pages.
+ * Returns a direct-mapped virtual address (or NULL).  The caller can turn
+ * it into a physical address with VIRT_TO_PHYS(). */
+void *page_alloc_dma(size_t size);
 
 /* Free physical memory previously allocated with page_alloc().
  * addr: address returned by page_alloc() or page_alloc_flags()
