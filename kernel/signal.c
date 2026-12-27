@@ -670,6 +670,20 @@ static void fill_ucontext(struct linux_ucontext *uc, registers_t *regs,
     fill_sigcontext(&uc->uc_mcontext, regs, oldmask);
 }
 
+/*
+ * A malformed signal frame (a sigreturn with an unmapped/truncated frame,
+ * or a restore_sigcontext failure) is fatal to the faulting process on
+ * Linux: force SIGSEGV instead of returning EFAULT to a restorer that would
+ * then return to garbage.  The pending SIGSEGV is delivered by do_signal on
+ * the way back to user mode.
+ */
+static int sigreturn_force_segv(registers_t *regs)
+{
+    (void)regs;
+    current->pending |= (1u << SIGSEGV);
+    return -EFAULT;
+}
+
 /**
  * Linux i386 sigreturn(2): the old signal frame (SA_SIGINFO clear).  The
  * caller's restorer has already popped the signal number, so the frame is
@@ -681,15 +695,17 @@ int sys_sigreturn(registers_t *regs)
     struct linux_sigframe frame;
 
     if (!valid_user_pointer((void *)frame_addr, sizeof(frame)))
-        return -EFAULT;
+        return sigreturn_force_segv(regs);
     if (copy_from_user(&frame, (void *)frame_addr, sizeof(frame)) < 0)
-        return -EFAULT;
+        return sigreturn_force_segv(regs);
 
     current->blocked = linux_mask_to_kernel(frame.sc.oldmask) &
                        ~((1u << SIGKILL) | (1u << SIGSTOP));
     int r = restore_sigcontext(regs, &frame.sc);
     restore_signal_fpu(&frame.sc);
-    return r;
+    if (r < 0)
+        return sigreturn_force_segv(regs);
+    return 0;
 }
 
 /**
@@ -702,16 +718,18 @@ int sys_rt_sigreturn(registers_t *regs)
     struct linux_rt_sigframe frame;
 
     if (!valid_user_pointer((void *)frame_addr, sizeof(frame)))
-        return -EFAULT;
+        return sigreturn_force_segv(regs);
     if (copy_from_user(&frame, (void *)frame_addr, sizeof(frame)) < 0)
-        return -EFAULT;
+        return sigreturn_force_segv(regs);
 
     current->blocked = linux_mask_to_kernel(frame.uc.uc_sigmask[0]) &
                        ~((1u << SIGKILL) | (1u << SIGSTOP));
     apply_altstack(current, &frame.uc.uc_stack);
     int r = restore_sigcontext(regs, &frame.uc.uc_mcontext);
     restore_signal_fpu(&frame.uc.uc_mcontext);
-    return r;
+    if (r < 0)
+        return sigreturn_force_segv(regs);
+    return 0;
 }
 
 /**

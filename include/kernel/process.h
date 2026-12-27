@@ -157,6 +157,7 @@ int sys_getpgid(int pid);
 int sys_getpgrp(void);
 int sys_setsid(void);
 int sys_getsid(int pid);
+int process_group_in_session(int pgid, int sid);
 
 /* =========================================================================
  * User / group ids

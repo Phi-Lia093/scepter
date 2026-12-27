@@ -215,7 +215,7 @@ static int sys_dup(int oldfd)
 {
     int r = fs_dup_min(oldfd, 0, 0);
     if (r < 0)
-        return -EBADF;
+        return r;
     return r;
 }
 
@@ -272,26 +272,25 @@ static int sys_getppid(void)
  */
 static int sys_lseek(int fd, int32_t offset, int whence)
 {
-    int r = fs_seek(fd, offset, whence);
+    int64_t r = fs_seek(fd, offset, whence);
     if (r < 0)
         return -EINVAL;
-    return r;
+    return (int)r;
 }
 
 static int sys_llseek(int fd, uint32_t off_hi, uint32_t off_lo,
                       int64_t *user_result, int whence)
 {
-    if (off_hi != 0)
-        return -EINVAL;
     if (!valid_user_pointer(user_result, sizeof(int64_t)))
         return -EFAULT;
 
-    int r = fs_seek(fd, (int32_t)off_lo, whence);
+    /* Linux i386 _llseek: the 64-bit offset is off_hi:off_lo. */
+    int64_t offset = ((int64_t)(int32_t)off_hi << 32) | off_lo;
+    int64_t r = fs_seek(fd, offset, whence);
     if (r < 0)
         return -EINVAL;
 
-    int64_t result = (int64_t)r;
-    if (copy_to_user(user_result, &result, sizeof(result)) < 0)
+    if (copy_to_user(user_result, &r, sizeof(r)) < 0)
         return -EFAULT;
     return 0;
 }
@@ -1045,7 +1044,7 @@ static int sys_fcntl(int fd, int cmd, uint32_t arg)
         case F_DUPFD: {
             int r = fs_dup_min(fd, (int)arg, 0);
             if (r < 0)
-                return -EBADF;
+                return r;
             return r;
         }
         case F_GETFD: {
@@ -2684,6 +2683,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
          * musl falls back to the 32-bit call on ENOSYS. */
         case SYS_CLOCK_NANOSLEEP_TIME64:
             return -ENOSYS;
+
+        case SYS_TKILL:
+            return sys_tkill((int)arg1, (int)arg2);
 
         case SYS_TGKILL:
             return sys_tgkill((int)arg1, (int)arg2, (int)arg3);

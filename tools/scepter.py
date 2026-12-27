@@ -190,7 +190,8 @@ def build() -> None:
 
 
 def image(cmdline: str = "", initramfs: str | None = None,
-          force_chs: bool = False, force_e820: bool = False) -> None:
+          force_chs: bool = False, force_e820: bool = False,
+          fresh: bool = False) -> None:
     cmd = [sys.executable, str(ROOT / "tools" / "mkimage.py")]
     if cmdline:
         cmd += ["--cmdline", cmdline]
@@ -200,6 +201,8 @@ def image(cmdline: str = "", initramfs: str | None = None,
         cmd += ["--force-chs"]
     if force_e820:
         cmd += ["--force-e820"]
+    if fresh:
+        cmd += ["--fresh"]
     subprocess.run(cmd, check=True)
 
 
@@ -209,10 +212,11 @@ def image(cmdline: str = "", initramfs: str | None = None,
 
 def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool,
         cmdline: str = "", initramfs: str | None = None,
-        force_chs: bool = False, force_e820: bool = False) -> int:
+        force_chs: bool = False, force_e820: bool = False,
+        fresh: bool = False) -> int:
     if not no_build:
         build()
-        image(cmdline, initramfs, force_chs, force_e820)
+        image(cmdline, initramfs, force_chs, force_e820, fresh)
     elif not IMAGE.exists():
         raise SystemExit("error: no scepter.img (run without --no-build first)")
 
@@ -364,6 +368,8 @@ def main() -> int:
                        help="test flag: force stage-2 CHS disk reads")
     p_run.add_argument("--force-e820", action="store_true",
                        help="test flag: force E801/AH=88 memory fallback")
+    p_run.add_argument("--fresh", action="store_true",
+                       help="test flag: leave the control block unchanged by boots")
     p_run.add_argument("--serial-console", action="store_true",
                        help="set cmdline 'console=ttyS0' (shell on the serial port; "
                             "output goes to build/serial.log)")
@@ -378,6 +384,8 @@ def main() -> int:
                          help="test flag: force stage-2 CHS disk reads")
     p_image.add_argument("--force-e820", action="store_true",
                          help="test flag: force E801/AH=88 memory fallback")
+    p_image.add_argument("--fresh", action="store_true",
+                         help="test flag: leave the control block unchanged by boots")
 
     args = ap.parse_args()
     cmd = args.command or "all"
@@ -390,7 +398,8 @@ def main() -> int:
         elif cmd == "image":
             image(getattr(args, "cmdline", ""), getattr(args, "initramfs", None),
                   getattr(args, "force_chs", False),
-                  getattr(args, "force_e820", False))
+                  getattr(args, "force_e820", False),
+                  getattr(args, "fresh", False))
         elif cmd == "run":
             boot_cmdline = args.cmdline
             if args.serial_console:
@@ -398,7 +407,8 @@ def main() -> int:
             return run(args.headless, args.timeout, args.gdb, args.no_build,
                        boot_cmdline, getattr(args, "initramfs", None),
                        getattr(args, "force_chs", False),
-                       getattr(args, "force_e820", False))
+                       getattr(args, "force_e820", False),
+                       getattr(args, "fresh", False))
         elif cmd == "clean":
             clean()
     except subprocess.CalledProcessError as exc:

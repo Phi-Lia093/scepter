@@ -294,7 +294,7 @@ typedef struct ext2_file_info {
     ext2_fs_info_t *fs;
     uint32_t inode_num;
     struct ext2_inode inode;            /* Cached inode data */
-    uint32_t offset;                    /* Current read/write position */
+    int64_t  offset;                    /* Current read/write position */
     uint32_t dir_pos;                   /* Byte offset within directory */
     int dirty;                          /* Inode needs write-back */
 } ext2_file_info_t;

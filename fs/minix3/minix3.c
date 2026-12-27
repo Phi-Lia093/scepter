@@ -262,24 +262,24 @@ static int minix3_vfs_write(void *file_private, const void *buf, size_t count)
  * VFS Callback: seek
  * ============================================================================ */
 
-static int minix3_vfs_seek(void *file_private, int32_t offset, int whence,
-                           uint32_t *new_offset)
+static int minix3_vfs_seek(void *file_private, int64_t offset, int whence,
+                           int64_t *new_offset)
 {
     if (!file_private || !new_offset) return -1;
     
     minix3_file_info_t *file = (minix3_file_info_t *)file_private;
     
-    int32_t target;
+    int64_t target;
     
     switch (whence) {
     case SEEK_SET:
         target = offset;
         break;
     case SEEK_CUR:
-        target = file->offset + offset;
+        target = (int64_t)file->offset + offset;
         break;
     case SEEK_END:
-        target = file->inode.i_size + offset;
+        target = (int64_t)file->inode.i_size + offset;
         break;
     default:
         return -1;
@@ -295,7 +295,7 @@ static int minix3_vfs_seek(void *file_private, int32_t offset, int whence,
     }
 
     file->offset = (uint32_t)target;
-    *new_offset = file->offset;
+    *new_offset = target;
     return 0;
 }
 

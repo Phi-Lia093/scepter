@@ -27,6 +27,16 @@
 /* Test/force flags in the control block.  Normal images leave these clear. */
 #define BOOT_FLAG_FORCE_CHS   (1U << 0)
 #define BOOT_FLAG_FORCE_E820  (1U << 1)
+/* Test flag: do not rewrite the control block (no attempt counting). */
+#define BOOT_FLAG_FRESH       (1U << 2)
+
+/* Per-slot boot result values (boot_slot_t.boot_result).  0 = unknown. */
+#define BOOT_RESULT_UNKNOWN   0U
+#define BOOT_RESULT_OK        1U  /* kernel reached init; slot is good       */
+#define BOOT_RESULT_FAIL      2U  /* bounded retries failed while loading    */
+
+/* Number of failed boot attempts before stage 2 gives up on a slot. */
+#define BOOT_MAX_ATTEMPTS     3U
 
 #define BOOT_KERNEL_CMDLINE_LEN 256U
 

@@ -1,0 +1,286 @@
+# Scepter current state
+
+## 2. Current state
+
+### 2.1 Working
+
+- CPU detection in [kernel/cpu_detect.c](../../kernel/cpu_detect.c); the kernel is
+  compiled i386 and the x87/MMX/SSE code generators are disabled.
+- CPU tiers from CPUID and the 486 alignment-check probe; APIC/ACPI paths are
+  feature-gated; 486 uses PIC/PIT.
+- AHCI is disabled when the CPU has no usable TSC.
+- QEMU checks pass for `486,-fpu`, `486`, `pentium` and `pentium3`, including the
+  expected PIC/APIC choice.
+- musl 1.2.6 is vendored at [third_party/musl](../../third_party/musl).
+- Linux-style initial stacks with auxv: `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`,
+  `AT_PAGESZ`, `AT_BASE`, `AT_ENTRY`, credentials, `AT_RANDOM` and `AT_EXECFN`.
+- i386 `set_thread_area`/`get_thread_area`, per-task TLS state, GDT slot 6, TLS
+  reload on task switch and TLS inheritance across `fork`; see
+  [kernel/tls.c](../../kernel/tls.c).
+- Static musl programs have run under Scepter, including a fork/TLS test that
+  ran parent and child and reaped the child. Linux i386 `rt_sigprocmask` is
+  implemented.
+- Linux open flags are translated at the syscall boundary for `open`, `creat`,
+  `dup3`, `pipe2` and `fcntl`. Static musl programs can open and read files.
+- Linux `stat64`/`lstat64`/`fstat64`/`fstatat64`, `statx` and `getdents64` are
+  implemented and tested with static and dynamic musl: `stat`, direct `statx`
+  and directory iteration work. `statx` supplies 64-bit timestamps; musl no
+  longer needs the 32-bit-time stat64 fallback.
+- `python tools/build_musl.py` reproducibly builds the static and shared i486
+  musl sysroot (including the response-file workarounds, compiler runtime
+  helpers, `libc.so` and `/lib/ld-musl-i386.so.1`).
+- The kernel loads `ET_DYN` executables and `PT_INTERP` interpreters, supplies
+  `AT_BASE` and `AT_ENTRY`, and a dynamically linked musl test passed `stat`,
+  directory iteration, `fork`/`wait`, and a 1 MiB `malloc` under Scepter.
+  The interpreter is loaded at `0xB0000000`. The same dynamic test passed on
+  QEMU `486` and `486,-fpu` as well as `pentium3`.
+- `MAP_FIXED`, VMA splitting for partial `mprotect`/`munmap`, and partial
+  unmapping are implemented. This fixed an interpreter RELRO protection bug that
+  made a libc data page read-only across `fork`.
+- The ELF loader creates non-overlapping page-granular code VMAs from the
+  per-page union of segment permissions. This fixed a COW fault on a `.bss` page
+  shared with the preceding read-only segment.
+- The tty termios ABI now matches Linux i386 (60-byte layout with `c_line`,
+  `c_cc[32]`, input/output speed). `TCGETS`/`TCSETS` and pointer-based
+  `TIOCSPGRP`/`TIOCGPGRP` are supported. A dynamic musl `tcgetattr`/`tcsetattr`
+  test passed, as did the custom `stty`.
+- The default build now uses the musl userland. Dynamic musl `init`, `sh` and
+  all 69 surviving coreutils (including `[`) are built into `build/musl-root`
+  and boot to an interactive shell from the default `scepter.img`; the custom
+  crt/libc has been removed. A clean `scepter.py build` builds the musl sysroot
+  when missing, rebuilds the userland, and produces a bootable image.
+- A broad all-musl coreutils smoke run covered process launch, `stat`/`statx`,
+  directory I/O, `uname`, `df`/`statfs64`, `free`/`sysinfo`, `ps`, `date`,
+  `stty`, `sleep`, file copies, text filters, `xargs`, `id`, `hostname`,
+  `mount`, `true`/`false`, `which` and `poweroff` with no unknown syscalls.
+- Linux i386 compatibility calls needed by musl were added: `statfs64`/
+  `fstatfs64` (268/269), time64 `clock_gettime`/`clock_getres` (403/406),
+  `getuid32`/`getgid32`/`geteuid32`/`getegid32` (199..202), Linux `nanosleep`
+  (162), `utimensat` (320) and `_llseek` (140).
+- Per-task x87/FXSR state is switched at every context switch. CPUs without
+  FXSR use `FNSAVE`/`FRSTOR`; FXSR/SSE CPUs use `FXSAVE`/`FXRSTOR` after
+  enabling `CR4.OSFXSR` and, when SSE exists, `CR4.OSXMMEXCPT`. The CR4 feature
+  itself is now gated to family 5 and later, not 486. `fork` inherits the live
+  x87/FXSR state, `exec` resets it, and `schedule` swaps it eagerly. A dynamic
+  musl test passed x87 state across `fork`/`sleep` on QEMU `486` and `pentium`,
+  and both x87 and SSE state on `pentium3`. QEMU `486,-fpu` still boots the
+  integer userland to the shell and never executes x87 state instructions.
+- Signal delivery now carries the Linux i386 `_fpstate_32` (624 bytes): the
+  112-byte legacy FPU header plus the 512-byte FXSAVE image on FXSR CPUs, or
+  the legacy header built from FNSAVE on older FPUs. `sigcontext.fpstate`
+  points at it, and old `sigreturn`/`rt_sigreturn` restore the saved state
+  after the handler returns. A handler that clobbers ST0/XMM0 no longer
+  destroys the interrupted process's FPU/SSE state. Dynamic musl tests passed
+  x87 state and the `_fpstate` legacy ST on `486`, `pentium` and `pentium3`,
+  plus XMM0 state and the `_fpstate` XMM area on `pentium3`; `486,-fpu`
+  reports no FPU context and skips.
+- Linux i386 `rt_sigaction`/`rt_sigreturn` are implemented with the Linux
+  `k_sigaction` layout and per-action `sa_restorer`. Signal delivery now builds
+  Linux i386 `sigframe`/`rt_sigframe` frames on the user stack; musl's
+  `__restore` and `__restore_rt` trampolines return through the old sigreturn
+  and the new `rt_sigreturn` frames. `SA_SIGINFO` passes a filled `siginfo_t`
+  and `ucontext_t` (including the interrupted gregs). `SA_RESETHAND`,
+  `SA_NODEFER`, signal masks, nested handlers and old fallback trampolines are
+  preserved. A dynamic musl test passed both a simple handler and an
+  `SA_SIGINFO` handler that checked `si_signo`/`si_code` and `REG_EIP`.
+- Linux `rt_sigpending`/`rt_sigsuspend` and `sigaltstack`/`SA_ONSTACK` are
+  implemented. Linux `sigset_t` uses bit `N-1` for signal N while the kernel
+  stores bit N; all Linux signal syscall masks now convert at the boundary.
+  `sigsuspend` defers restoring the saved mask until the pending signal has
+  been delivered, and restores it if the signal is ignored or stops the task.
+  A dynamic musl test passed a signal on an alternate stack, a blocked pending
+  signal, and `sigsuspend` delivering an already-pending signal (handler ran,
+  `sigsuspend` returned `EINTR`).
+- Linux i386 `openat`, `mkdirat`, `fchownat`, `unlinkat`, `renameat`,
+  `renameat2`, `linkat`, `symlinkat`, `readlinkat`, `fchmodat` and `faccessat`
+  are implemented for absolute paths and `AT_FDCWD` relative paths. Relative
+  paths through another directory fd still return `ENOSYS`. A dynamic musl
+  test passed directory creation, file creation, access/chmod/chown, rename,
+  hard and symbolic links, readlink, fstatat and unlink/rmdir. This also fixed
+  readlink returning the byte count instead of success and ext2 fast-symlink
+  truncation/unlink, which had been treating target bytes in `i_block[]` as
+  block pointers.
+- Both tty0 (VGA) and ttyS0 (serial) now store a foreground process group
+  and deliver ISIG signals to that group. `TIOCSPGRP`/`TIOCGPGRP` use the
+  pointer ABI on both devices. The shell puts simple commands and pipeline
+  stages in their own process groups (setting the group in both parent and
+  child to close the fork/exec race) and sets the foreground group around
+  foreground jobs. A dynamic musl test passed `tcsetpgrp`/`tcgetpgrp` and a
+  negative-PID `kill` that terminated a child process group. Shell pipelines
+  still work. `pause` (29) was also added because musl's `pause()` used it.
+- File-backed VMAs now hold a refcounted `open_file_t` reference instead of
+  relying on the original fd number. `fork` and `vma_split_at` take additional
+  references, page faults read through the held file, and shared writeback on
+  `munmap`/exit uses it. A dynamic musl test mmapped a file, closed the fd,
+  reopened a different file (which took the same fd number), then faulted the
+  old mapping; the page still came from the original file. fd allocation also
+  now chooses the lowest free descriptor, matching Linux and exercising the
+  reuse case.
+- A real additional musl shared library (`libfoo.so`) loaded through
+  `dlopen("/lib/libfoo.so", RTLD_NOW)`, resolved `dlsym(handle, "foo")` and
+  returned 42 for `foo(21)` on QEMU 486. This exercises file-backed mmap
+  lifetime, the interpreter's loader, `MAP_FIXED`/`mprotect` and `dlclose`
+  beyond the interpreter/libc itself.
+- The FAT16 boot path is gone. The disk now has a raw type-`0xDA` boot volume
+  at LBA 2048 with a 4 KiB primary and backup Boot Control Block, CRC32, and
+  two 4 MiB kernel slots at `+0x10000`/`+0x410000`; the ext2 root is partition
+  2. Stage 2 reads the MBR, validates the primary or backup BCB, checks the
+  selected slot's kernel CRC32, loads the ELF32 image and jumps to it. A
+  corrupt active slot falls back to the previous-good slot. The raw path,
+  primary/backup BCB fallback and active-slot-to-B fallback were tested on
+  QEMU 486; the temporary FAT16 fallback was tested before removal and is no
+  longer in the image or stage 2.
+- Boot protocol v2 adds slot/generation, boot-volume LBA/size and initramfs
+  address/size/CRC fields and is accepted by the kernel alongside v1. Stage 2
+  CRC-checks and loads an optional raw initramfs after the kernel (at physical
+  0x00800000) and hands it through boot info; the kernel reserves the range
+  from the buddy allocator. A 2 MiB initramfs boot on QEMU 486 verified the
+  stage-2 CRC/load, the v2 fields, and the `[MM] initramfs reserved` range.
+  The default image boots to the shell with v2 and no initramfs.
+- The 486-era boot fallbacks are implemented and tested. Stage 1 and stage 2
+  read through INT 13h LBA first and fall back to CHS geometry when LBA is
+  unavailable. Stage 2 also falls back to E801 and then INT 15h AH=88 when
+  E820 returns nothing. Test-only switches force the paths on QEMU:
+  `--force-chs`/`--force-e820` in the Boot Control Block, and
+  `-DSCEPTER_FORCE_STAGE1_CHS=ON` for stage 1. Forced stage-1 CHS, forced
+  stage-2 CHS and forced E801 all booted to the shell on QEMU 486. A `-vga
+  none` boot leaves VBE absent and the kernel keeps 80x25 text mode.
+- User-mode CPU exceptions are converted to Linux signals instead of killing
+  the kernel. `#UD` maps to `SIGILL`, `#DE`/`#NM`/`#MF`/`#XF` to `SIGFPE`,
+  `#DB`/`#BP` to `SIGTRAP`, `#AC` to `SIGBUS`, and `#GP`/`#SS`/`#NP`/`#TS` and
+  related faults to `SIGSEGV`. The exception frame is translated to the
+  syscall/IRQ frame shape for `do_signal`, then the rewritten user context is
+  copied back before `iret`. A dynamic musl test confirmed `ud2` delivers
+  `SIGILL`, division by zero delivers `SIGFPE`, and an x87 instruction on
+  QEMU `486,-fpu` delivers `SIGFPE` instead of panicking the kernel.
+- The non-Linux 900-series `SYS_NET_*` private ABI and the old `ifconfig`/`ping`
+  commands are gone. The private-layout legacy syscalls were also removed:
+  legacy signal action/mask/suspend/pending, old stat/fstat/lstat,
+  statfs/fstatfs, getdents, old mmap and old nanosleep. `SYS_SIGRETURN` 119
+  remains because musl's non-SA_SIGINFO restorer uses it. The 32-bit identity
+  calls (`setreuid32`, `setregid32`, `setresuid32`/`getresuid32`,
+  `setresgid32`/`getresgid32`, `setuid32`/`setgid32`) now dispatch; a dynamic
+  musl test dropped to uid 1234/gid 4321 and confirmed the 32-bit get/set
+  path, while privileged set attempts failed as expected.
+- `rt_sigtimedwait` (Linux 177 and time64 421), `sigwaitinfo` and `sigwait`
+  are implemented. The kernel consumes one pending signal from the requested
+  set, fills the Linux siginfo, supports a NULL timeout (wait forever) and a
+  PIT-based relative timeout, and returns `EAGAIN` on timeout or `EINTR` when
+  another deliverable signal arrives. `send_signal` now also wakes the timer
+  wait queue, so signal waits and `nanosleep` react without waiting for the
+  next tick. A dynamic musl test passed `sigwaitinfo`, a 30 ms timeout on an
+  empty set and `sigwait`.
+- `SA_RESTART` is now honored for `read`, `write`, `readv`, `writev`,
+  `waitpid`, `wait4` and `ioctl`. The syscall entry records the number and
+  post-`int 0x80` EIP; on a catchable `SA_RESTART` signal with an `-EINTR`
+  return, the saved signal frame is rewound to the 2-byte syscall instruction
+  with the original argument registers. A dynamic musl test verified that a
+  blocked pipe read restarted after a handled signal and returned the data,
+  while `nanosleep` correctly returned `EINTR` instead of restarting.
+- Controlling terminals now have tty session ownership on both `tty0` and
+  `ttyS0`, `TIOCSCTTY`/`TIOCNOTTY`, background-read `SIGTTIN`, `TOSTOP`
+  background-write `SIGTTOU`, session-leader exit hangup, and foreground
+  restoration. `init` claims its console with `TIOCSCTTY`; the shell sets its
+  own group as the foreground group at startup. A dynamic test verified the
+  foreground group, `TIOCSCTTY` `EPERM` from a non-leader, `SIGTTIN` and
+  `SIGTTOU` stops, a new session acquiring the free `tty0`, and reacquisition
+  after the first session leader exited. The ioctl layer was also fixed to
+  preserve driver errno values instead of flattening everything to `ENOTTY`.
+- Directory-fd `*at` resolution works. `open_file_t` records the resolved
+  absolute path when a file is opened, and the `*at` wrappers resolve relative
+  paths against the dirfd's path (rejecting non-directory fds with `ENOTDIR`).
+  `openat`, `fstatat`, `statx`, `utimensat`, `mkdirat`, `mknodat`,
+  `fchownat`, `unlinkat`, `renameat`, `linkat`, `symlinkat`, `readlinkat`,
+  `fchmodat`, `faccessat` and `futimesat` were exercised through a directory
+  fd on ext2, including dot-dot traversal, hard links, symlinks, FIFOs and
+  timestamp updates.
+- Boot-result bookkeeping is implemented.  Stage 2 increments the selected
+  slot's `attempt_counter` (written to both the primary and backup control
+  block, CRC refreshed), marks a slot bad and falls back after
+  `BOOT_MAX_ATTEMPTS` boots or a kernel/initramfs CRC mismatch, and the
+  kernel marks the booted slot good (`boot_result = OK`, counter cleared) in
+  both control blocks once init has been spawned (`kernel/kernel.c`).
+  Verified on QEMU 486: a slot at the attempt limit is marked bad and the
+  previous-good slot boots; a corrupt active slot falls back to the other
+  slot; a corrupt primary control block falls back to the backup; a normal
+  boot ends with slot A `boot_result=ok`, attempts 0.  Test tools:
+  `tools/bootctl.py` (inspect/edit slot state/result/attempts, active slot)
+  and `mkimage.py --show-bcb`, `--fresh`/`--set-flag`.
+- Stage-2 VBE handoff works.  Stage 2 first tries the real INT 10h VBE BIOS
+  (controller info, mode scan, SetMode with the linear-framebuffer bit) using
+  low-memory buffers and the E820-style real-mode call; if that is absent or
+  unusable it falls back to the VBE DISPI port pair (0x01CE/0x01CF) at the
+  display device's PCI memory BAR.  Mode, framebuffer address, pitch, bpp and
+  colour masks pass through the v2 boot info (`boot_mode`, `fb_*`).
+  `video_init()` uses that framebuffer directly; with no stage-2 mode it
+  tries the DISPI path itself and otherwise keeps 80x25 text mode.  QEMU
+  reports `stage2: VBE INT10 0400x0300x20` and `[VIDEO] boot VBE 1024x768x32`;
+  with `-vga none` both VBE paths are absent and the kernel keeps 80x25 text
+  mode.  `486`, `486,-fpu`, `pentium` and `pentium3` all reach the shell.
+- `tools/bootctl.py` is the boot manager: `--install KERNEL` writes the
+  inactive slot, validates its CRC/ELF header, then switches
+  active/previous-good (bumping generation); `--rollback` and `--validate`
+  work and keep the previous slot as the rollback target.  `--show`,
+  `--set`, `--active` remain for bookkeeping tests.  A B-slot install and
+  rollback were boot-tested on QEMU 486.
+- The libc-test harness (`tools/run_libc_test.py`) now runs plain and static
+  functional twins (107 tests), regression (54), API and math.  Functional
+  passes except `strptime` (musl 1.2.6 vs newer test-suite expectations); the
+  syscall/regression/API suites pass, including `dlopen`/`dlsym`/`dlclose`.
+  `daemon-failure` exposed a missing `RLIMIT_NOFILE` check in `dup()`/`open()`
+  (now enforced); `lseek-large` led to 64-bit file offsets
+  (`open_file_t.offset`, `fs_seek`, per-fs offsets, `_llseek`); `execle-env`
+  led to quote/brace-aware `;` splitting and `{ ...; }` groups in `sh`;
+  `raise-race` needed `tkill` (238) and was then excluded as a pthreads/RT
+  signal test.
+- `TIOCSPGRP` now validates that the new foreground process group exists in
+  the caller's session; `rt_sigreturn`/`sigreturn` force `SIGSEGV` on a
+  malformed frame instead of returning `EFAULT`.
+
+### 2.2 Known limitations
+
+Milestone 1 exit criteria are met.  The following are non-blocking and
+remain as follow-up work:
+
+- `libc-test` math: about 20 of 199 tests fail because the test binaries are
+  compiled for i386/x87 and compare an 80-bit excess-precision intermediate
+  as a double (`-ffloat-store` is ignored by clang; `fenv` and `sqrt` fail this
+  way).  This is a test-vendor/compiler precision issue, not a kernel fault.
+  `strptime` fails on `%s`/short `%z` (newer test-suite behavior musl 1.2.6
+  does not implement).  Open POSIX Test Suite and LTP subsets are not in the
+  tree and have not been run.
+- Controlling-terminal coverage still omits `O_NOCTTY` open assignment and
+  non-leader `TIOCNOTTY` per-process detach; the current model has
+  session-level (not per-process) controlling-tty ownership.  The tested
+  matrix covers session ownership, `TIOCSCTTY`/`TIOCNOTTY`, `SIGTTIN`,
+  `TOSTOP`/`SIGTTOU`, foreground pgrp, session-leader hangup, pgrp-session
+  validation and reacquisition.
+- The old 16-bit uid/gid and old `set*` compatibility calls still exist
+  alongside the 32-bit Linux identity calls; the 32-bit identity calls are the
+  supported path.
+- Some less-common Linux syscalls and the socket/thread/session subsystems
+  remain unimplemented.
+- The buddy allocator manages at most `min(RAM/4, 896 MiB)`.
+- There are no Linux sockets, no threads/futex and no SMP.
+- The QEMU matrix smoke tests cover the four CPUs, 128 MiB and the default
+  IDE/VGA/VBE paths; `isapc`, other RAM sizes, AHCI and the remaining device
+  combinations have not all been re-run on this revision.
+- The missing hardware support is detailed in section 2.3.
+
+### 2.3 Hardware gaps
+
+| Subsystem | Present | Material gap |
+| --- | --- | --- |
+| Boot | BIOS MBR, LBA INT 13h + CHS fallback, raw boot volume BCB/A-B slots with boot-result/attempt bookkeeping and bootctl manager, ELF32 stage 2, E820/E801/AH=88 fallback, v2/initramfs handoff, INT 10h VBE + DISPI fallback | No El Torito, floppy/USB boot, or UEFI |
+| CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/FXSR context | No SMP, no PAE/highmem; 486+ only |
+| Memory | E820, 4 KiB paging, buddy/slab, COW, 3 GiB/1 GiB split | Only a quarter of RAM is managed; no DMA zone or highmem |
+| Timers | PIT at 100 Hz, RTC, APIC timer infrastructure | No calibrated TSC/LAPIC/HPET clocksource, no POSIX timers |
+| Interrupts | PIC and I/O APIC, PCI INTx lines, IRQ registration | No PIRQ/ACPI `_PRT`, PCI resource manager, MSI/MSI-X or ISA PnP |
+| Console/video | VGA text; stage-2 INT 10h VBE BIOS linear mode; DISPI VBE fallback | Real VBE card coverage beyond QEMU not validated |
+| Input | PS/2 keyboard and mouse, serial console | No USB HID, serial mouse or touchpad-specific support |
+| Storage | IDE PIO LBA28, AHCI, MBR | No ATA DMA, ATAPI CD, floppy, SCSI, USB storage, LBA48 or GPT |
+| Filesystems | ext2, minix3, tmpfs, devfs, procfs | No kernel FAT32, ISO9660, ext3 journal or root-by-UUID |
+| Networking | RTL8139; raw frames; ARP/ICMP echo | No NE2000/3c90x/e1000, TCP/UDP/DHCP/DNS or socket API |
+| Audio | PC speaker | No SB16/AdLib/AC'97/OSS-style PCM |
+| Power | ACPI shutdown | No APM fallback, sleep states or battery/thermal interface |
+| Laptop/bus | PCI | No CardBus/PCMCIA or docking support |

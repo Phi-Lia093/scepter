@@ -6,6 +6,7 @@
 #include "fs/devfs.h"
 #include "kernel/signal.h"
 #include "kernel/sched.h"
+#include "kernel/process.h"
 #include "errno.h"
 #include "lib/printk.h"
 #include <stdint.h>
@@ -676,6 +677,8 @@ static int tty_ioctl(int prim_id, int scnd_id, unsigned int command, uint32_t ar
             return -EPERM;
         if (copy_from_user(&pgid, (void *)arg, sizeof(pgid)) < 0)
             return -EFAULT;
+        if (pgid <= 0 || !process_group_in_session(pgid, (int)current->sid))
+            return -EPERM;
         tty_set_foreground(pgid);
         return 0;
     }

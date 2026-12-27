@@ -1011,6 +1011,32 @@ static int expand_word(const char *word, char *out[], int max)
 /* Run a single command (simple or pipeline). Returns the exit status. */
 static int run_subsegment(char *seg)
 {
+    /* '{ list; }' compound group: strip the braces and run the inner list. */
+    char *s = seg;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '{') {
+        char *open = s;
+        char *end = seg + strlen(seg);
+        while (end > open + 1 && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if (end[-1] == '}') {
+            *open = ' ';          /* blank out the brace characters */
+            end[-1] = '\0';
+            run_line(open + 1);
+            return last_status;
+        }
+    }
+    if (*s == '(' ) {
+        char *open = s;
+        char *end = seg + strlen(seg);
+        while (end > open + 1 && (end[-1] == ' ' || end[-1] == '\t')) end--;
+        if (end[-1] == ')') {
+            *open = ' ';
+            end[-1] = '\0';
+            run_line(open + 1);
+            return last_status;
+        }
+    }
+
     char *words[MAX_WORDS];
     int n = tokenize(seg, words, MAX_WORDS);
     if (n == 0)
@@ -1067,11 +1093,27 @@ static int run_segment(char *seg)
     return status;
 }
 
+/* Find the next unquoted, non-brace-grouped ';' in *p. */
+static char *find_semicolon(char *p)
+{
+    int quote = 0, braces = 0;
+    for (; *p; p++) {
+        if (*p == '\'' && quote != 2)       quote = quote ? 0 : 1;
+        else if (*p == '"' && quote != 1)    quote = quote ? 0 : 2;
+        else if (*p == '\\' && quote != 1)   p++;
+        else if (quote == 0 && *p == '{')    braces++;
+        else if (quote == 0 && *p == '}' && braces > 0) braces--;
+        else if (quote == 0 && *p == ';' && braces == 0)
+            return p;
+    }
+    return NULL;
+}
+
 static void run_line(char *line)
 {
     char *p = line;
     while (p) {
-        char *semi = strchr(p, ';');
+        char *semi = find_semicolon(p);
         if (semi) *semi = '\0';
         last_status = run_segment(p);
         if (!semi) break;

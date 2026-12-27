@@ -1099,6 +1099,25 @@ int sys_getsid(int pid)
     return (int)task->sid;
 }
 
+/*
+ * Return 1 if a process group *pgid* exists in session *sid*.  Used by the
+ * tty TIOCSPGRP check (Linux: EPERM when the pgrp is not in the caller's
+ * session).
+ */
+int process_group_in_session(int pgid, int sid)
+{
+    list_head_t *head = task_list_head();
+    list_head_t *pos;
+    if (pgid <= 0)
+        return 0;
+    list_for_each(pos, head) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if ((int)t->pgid == pgid && (int)t->sid == sid)
+            return 1;
+    }
+    return 0;
+}
+
 /* ============================================================================
  * User / group ids
  * ============================================================================ */

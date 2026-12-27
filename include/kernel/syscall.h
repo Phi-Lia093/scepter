@@ -257,7 +257,8 @@
 #define SYS_UTIMENSAT 320
 #define SYS_UTIMENSAT_TIME64 412
 
-/* ---- tgkill / utimes (270..271) ---- */
+/* ---- tkill / tgkill / utimes (238, 270..271) ---- */
+#define SYS_TKILL    238    /* Send a signal to a thread (tid, sig) */
 #define SYS_TGKILL   270    /* Kill a thread (same as kill without threads) */
 #define SYS_UTIMES   271    /* Set atime/mtime with timevals */
 

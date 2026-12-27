@@ -26,6 +26,7 @@
 #include "lib/string.h"
 #include "kernel/signal.h"
 #include "kernel/sched.h"
+#include "kernel/process.h"
 #include "errno.h"
 #include <stdint.h>
 
@@ -306,6 +307,8 @@ static int serial_tty_ioctl(int prim_id, int scnd_id, unsigned int command,
             return -EPERM;
         if (copy_from_user(&pgid, (void *)arg, sizeof(pgid)) < 0)
             return -EFAULT;
+        if (pgid <= 0 || !process_group_in_session(pgid, (int)current->sid))
+            return -EPERM;
         st.foreground_pgid = pgid;
         return 0;
     }

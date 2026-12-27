@@ -9,6 +9,8 @@
 #include "mm/vmalloc.h"
 #include "paging.h"
 #include "lib/printk.h"
+#include "io.h"
+#include "bootinfo.h"
 #include <stddef.h>
 
 /* Snapshot of the 80x25 text screen taken before leaving text mode, so the
@@ -19,11 +21,132 @@ static uint16_t boot_text_snapshot[80 * 25];
  * the graphics console keeps a pointer to it. */
 static fb_info_t fb;
 
+/*
+ * Put the VGA text console back into a clean 80x25 state.  Stage 2 may have
+ * left the card in a real-mode VBE linear graphics mode; when that mode is
+ * not usable (no framebuffer description, unsupported depth, mapping
+ * failure) the kernel falls back to text and must be able to display it.
+ * The standard VGA register sequence is a no-op on a card already in
+ * text mode.
+ */
+static void vga_restore_text_mode(void)
+{
+    static const uint8_t crtc[] = {
+        0x38, 0x28, 0x2D, 0x0A, 0x1F, 0x06, 0x19, 0x1C,
+        0x02, 0x07, 0x06, 0x07, 0x00, 0x00, 0x00, 0x00,
+    };
+    int i;
+
+    /* No VGA hardware present (-vga none): programing the ports is
+     * harmless but there is nothing to restore. */
+    if (inb(0x3CC) == 0xFF)
+        return;
+
+    /* Sequencer: reset, then the standard text-mode registers. */
+    outb(0x3C4, 0x00); outb(0x3C5, 0x01);
+    outb(0x3C4, 0x01); outb(0x3C5, 0x00);
+    outb(0x3C4, 0x02); outb(0x3C5, 0x03);
+    outb(0x3C4, 0x03); outb(0x3C5, 0x00);
+    outb(0x3C4, 0x04); outb(0x3C5, 0x02);
+    outb(0x3C4, 0x00); outb(0x3C5, 0x03);
+
+    /* CRTC */
+    outb(0x3D4, 0x11); outb(0x3D5, inb(0x3D5) & 0x7F);
+    outb(0x3D4, 0x01); outb(0x3D5, 0x4F);
+    outb(0x3D4, 0x02); outb(0x3D5, 0x4F);
+    outb(0x3D4, 0x03); outb(0x3D5, 0x8F);
+    outb(0x3D4, 0x07); outb(0x3D5, 0x1F);
+    for (i = 0; i < 16; i++) {
+        outb(0x3D4, (uint8_t)i);
+        outb(0x3D5, crtc[i]);
+    }
+
+    /* Graphics controller: text mode, map B8000, odd/even. */
+    outb(0x3CE, 0x06); outb(0x3CF, 0x00);
+    outb(0x3CE, 0x05); outb(0x3CF, 0x10);
+    outb(0x3CE, 0x04); outb(0x3CF, 0x00);
+    outb(0x3CE, 0x03); outb(0x3CF, 0x00);
+    outb(0x3CE, 0x02); outb(0x3CF, 0x00);
+    outb(0x3CE, 0x01); outb(0x3CF, 0x00);
+    outb(0x3CE, 0x08); outb(0x3CF, 0x00);
+
+    /* Attribute controller: text attribute mode. */
+    outb(0x3C0, 0x20);
+    outb(0x3C0, 0x10); outb(0x3C0, 0x00);
+    outb(0x3C0, 0x30); outb(0x3C0, 0x00);
+    outb(0x3C0, 0x34); outb(0x3C0, 0x00);
+    outb(0x3C0, 0x14); outb(0x3C0, 0x00);
+}
+
+/*
+ * Try to use the linear framebuffer stage 2 set up in real mode.  Returns 0
+ * when a usable framebuffer is exposed and the graphics console owns the
+ * screen, -1 when the kernel keeps the VGA text console.
+ */
+static int video_init_from_bootinfo(void)
+{
+    boot_info_t *bi = g_boot_info;
+    int w, h, bpp;
+
+    if (!bi || bi->magic != BOOT_INFO_MAGIC || bi->version < 2 ||
+        bi->boot_mode != 1 || bi->fb_addr == 0)
+        return -1;
+    w = (int)bi->fb_width;
+    h = (int)bi->fb_height;
+    bpp = (int)bi->fb_bpp;
+    if (w <= 0 || h <= 0 || bi->fb_pitch == 0 ||
+        (bpp != 16 && bpp != 24 && bpp != 32) ||
+        bi->fb_pitch < (uint32_t)w * (uint32_t)(bpp / 8))
+        return -1;
+
+    uint8_t *virt = ioremap(bi->fb_addr, bi->fb_pitch * (uint32_t)h);
+    if (!virt) {
+        printk("[VIDEO] Failed to ioremap boot framebuffer 0x%08x\n",
+               bi->fb_addr);
+        return -1;
+    }
+
+    fb.phys   = bi->fb_addr;
+    fb.virt   = virt;
+    fb.width  = (uint32_t)w;
+    fb.height = (uint32_t)h;
+    fb.pitch  = bi->fb_pitch;
+    fb.bpp    = (uint8_t)bpp;
+    fb.type   = FB_TYPE_RGB;
+    fb.r_mask = bi->fb_red_mask ? bi->fb_red_mask
+                                : (bpp == 16 ? 0xF800 : 0xFF0000);
+    fb.g_mask = bi->fb_green_mask ? bi->fb_green_mask
+                                  : (bpp == 16 ? 0x07E0 : 0x00FF00);
+    fb.b_mask = bi->fb_blue_mask ? bi->fb_blue_mask
+                                 : (bpp == 16 ? 0x001F : 0x0000FF);
+
+    gfxcon_init(&fb);
+    tty_backend_t be;
+    gfxcon_fill_tty_backend(&be);
+    tty_attach_backend(&be);
+    console_set_putchar(gfxcon_putchar);
+
+    printk("[VIDEO] boot VBE %dx%dx%d, LFB phys 0x%08x -> virt 0x%08x\n",
+           w, h, bpp, bi->fb_addr, (uint32_t)virt);
+    fbdev_init(&fb);
+    return 0;
+}
+
 void video_init(void)
 {
     vbe_display_t disp;
     int w = 0, h = 0, bpp = 0;
 
+    /* If stage 2 set a VBE mode in real mode, use its framebuffer.  The
+     * text console is restored if the description is unusable. */
+    if (video_init_from_bootinfo() == 0)
+        return;
+
+    /* A real-mode VBE mode that stage 2 could not describe, or any other
+     * leftover graphics state, must not hide the text console. */
+    vga_restore_text_mode();
+
+    /* No stage-2 framebuffer: try the DISPI interface (dynamic switch). */
     if (!vbe_find_display(&disp)) {
         printk("[VIDEO] No VBE-capable display controller found - "
                "keeping 80x25 text mode\n");

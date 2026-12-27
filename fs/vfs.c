@@ -306,17 +306,17 @@ static int fs_file_io_at(open_file_t *file, void *buf, size_t count,
     if (!ops->seek || (write_op ? !ops->write : !ops->read))
         return -1;
 
-    uint32_t saved = file->offset;
-    uint32_t new_offset = 0;
-    if (ops->seek(file->file_private, (int32_t)offset, SEEK_SET,
+    int64_t saved = file->offset;
+    int64_t new_offset = 0;
+    if (ops->seek(file->file_private, (int64_t)offset, SEEK_SET,
                   &new_offset) != 0)
         return -1;
 
     int n = write_op ? ops->write(file->file_private, buf, count)
                      : ops->read(file->file_private, buf, count);
 
-    uint32_t restore_off = 0;
-    ops->seek(file->file_private, (int32_t)saved, SEEK_SET, &restore_off);
+    int64_t restore_off = 0;
+    ops->seek(file->file_private, saved, SEEK_SET, &restore_off);
     file->offset = saved;
     return n;
 }
@@ -528,6 +528,16 @@ int fs_open(const char *path, int flags, uint32_t mode)
 {
     if (!path) return -1;
 
+    /* Check the descriptor limit before touching the filesystem: Linux
+     * returns EMFILE and does not create/open the file. */
+    if (current->rlimit_cur[RLIMIT_NOFILE] != RLIM_INFINITY) {
+        int n = 0;
+        fd_entry_t *e;
+        list_for_each_entry(e, &current->files, node) n++;
+        if (n >= (int)current->rlimit_cur[RLIMIT_NOFILE])
+            return -EMFILE;
+    }
+
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
 
@@ -718,7 +728,7 @@ int fs_write(int fd, const void *buf, size_t count)
     return n;
 }
 
-int fs_seek(int fd, int32_t offset, int whence)
+int64_t fs_seek(int fd, int64_t offset, int whence)
 {
     fd_entry_t *fde = find_fd_entry(fd);
     if (!fde || !fde->file) return -1;
@@ -726,23 +736,23 @@ int fs_seek(int fd, int32_t offset, int whence)
     open_file_t *file = fde->file;
 
     if (fs_drivers[file->fs_id].ops.seek) {
-        uint32_t new_offset = 0;
+        int64_t new_offset = 0;
         if (fs_drivers[file->fs_id].ops.seek(file->file_private, offset,
                                               whence, &new_offset) != 0)
             return -1;
-        file->offset = new_offset;  /* Shared offset updated! */
-        return (int)new_offset;
+        file->offset = (uint32_t)new_offset;  /* Shared offset updated! */
+        return new_offset;
     }
 
     /* Generic fallback – only SEEK_SET / SEEK_CUR supported without FS help */
-    int32_t new_off;
+    int64_t new_off;
     switch (whence) {
     case SEEK_SET:
         if (offset < 0) return -1;
         new_off = offset;
         break;
     case SEEK_CUR:
-        new_off = (int32_t)file->offset + offset;
+        new_off = (int64_t)file->offset + offset;
         if (new_off < 0) return -1;
         break;
     case SEEK_END:
@@ -752,7 +762,7 @@ int fs_seek(int fd, int32_t offset, int whence)
         return -1;
     }
     file->offset = (uint32_t)new_off;  /* Shared offset updated! */
-    return (int)file->offset;
+    return new_off;
 }
 
 int fs_truncate(int fd, uint32_t length)
@@ -1137,7 +1147,17 @@ int fs_dup_min(int oldfd, int minfd, int cloexec)
 {
     fd_entry_t *old_fde = find_fd_entry(oldfd);
     if (!old_fde || !old_fde->file)
-        return -1;
+        return -EBADF;
+
+    /* Enforce RLIMIT_NOFILE: the duplicate itself needs one more slot, and
+     * t_fdfill-style loops rely on dup() failing with EMFILE once full. */
+    if (current->rlimit_cur[RLIMIT_NOFILE] != RLIM_INFINITY) {
+        int n = 0;
+        fd_entry_t *e;
+        list_for_each_entry(e, &current->files, node) n++;
+        if (n >= (int)current->rlimit_cur[RLIMIT_NOFILE])
+            return -EMFILE;
+    }
 
     /* Find the lowest free fd >= minfd. */
     int newfd = minfd;
@@ -1157,7 +1177,7 @@ int fs_dup_min(int oldfd, int minfd, int cloexec)
 
     fd_entry_t *new_fde = (fd_entry_t *)kalloc(sizeof(fd_entry_t));
     if (!new_fde)
-        return -1;
+        return -ENOMEM;
 
     new_fde->fd      = newfd;
     new_fde->file    = old_fde->file;
@@ -1313,11 +1333,11 @@ int fs_pread(int fd, void *buf, size_t count, uint32_t offset)
     if (fde->file->pipe)
         return -1;   /* ESPIPE: pread is invalid on pipes */
 
-    uint32_t saved = fde->file->offset;
-    if (fs_seek(fd, (int32_t)offset, SEEK_SET) < 0)
+    int64_t saved = fde->file->offset;
+    if (fs_seek(fd, (int64_t)offset, SEEK_SET) < 0)
         return -1;
     int n = fs_read(fd, buf, count);
-    fs_seek(fd, (int32_t)saved, SEEK_SET);
+    fs_seek(fd, saved, SEEK_SET);
     return n;
 }
 
@@ -1332,11 +1352,11 @@ int fs_pwrite(int fd, const void *buf, size_t count, uint32_t offset)
     if (fde->file->pipe)
         return -1;   /* ESPIPE */
 
-    uint32_t saved = fde->file->offset;
-    if (fs_seek(fd, (int32_t)offset, SEEK_SET) < 0)
+    int64_t saved = fde->file->offset;
+    if (fs_seek(fd, (int64_t)offset, SEEK_SET) < 0)
         return -1;
     int n = fs_write(fd, buf, count);
-    fs_seek(fd, (int32_t)saved, SEEK_SET);
+    fs_seek(fd, saved, SEEK_SET);
     return n;
 }
 

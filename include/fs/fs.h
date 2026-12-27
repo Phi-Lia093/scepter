@@ -116,9 +116,10 @@ typedef struct fs_ops {
     int (*write)(void *file_private, const void *buf, size_t count);
 
     /* ---- Seek / truncate ---- */
-    /* seek: returns new offset in *new_offset; returns 0 on success */
-    int (*seek)(void *file_private, int32_t offset, int whence,
-                uint32_t *new_offset);
+    /* seek: 64-bit offsets (lseek off_t); returns new offset in *new_offset
+     * and 0 on success.  int64_t so >2 GiB offsets round-trip. */
+    int (*seek)(void *file_private, int64_t offset, int whence,
+                int64_t *new_offset);
     int (*truncate)(void *file_private, uint32_t length);
     
     /* ---- I/O control ---- */
@@ -202,7 +203,7 @@ typedef struct open_file {
     int          fs_id;         /* index into fs_drivers[]                 */
     void        *fs_private;    /* filesystem-level mount data             */
     void        *file_private;  /* file-specific data (inode, etc.)        */
-    uint32_t     offset;        /* current read/write position (SHARED!)   */
+    int64_t      offset;        /* current read/write position (SHARED!)   */
     char         path[MAX_PATH_LEN]; /* resolved absolute path when opened  */
     int          flags;         /* open flags (O_RDONLY, etc.)             */
     int          owner;         /* F_SETOWN owner pid (SIGIO not yet sent) */
@@ -286,11 +287,11 @@ int fs_read(int fd, void *buf, size_t count);
 int fs_write(int fd, const void *buf, size_t count);
 
 /**
- * Reposition the file offset.
+ * Reposition the file offset (64-bit, lseek off_t).
  * whence: SEEK_SET / SEEK_CUR / SEEK_END
- * Returns new absolute offset on success, -1 on error.
+ * Returns new absolute offset on success, -1 on error (or -errno).
  */
-int fs_seek(int fd, int32_t offset, int whence);
+int64_t fs_seek(int fd, int64_t offset, int whence);
 
 /**
  * Truncate/extend an open file to exactly length bytes.

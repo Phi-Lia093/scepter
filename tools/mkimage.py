@@ -59,6 +59,71 @@ BCB_FLAGS_OFFSET = 636
 
 BOOT_FLAG_FORCE_CHS = 1
 BOOT_FLAG_FORCE_E820 = 2
+BOOT_FLAG_FRESH = 4
+
+# Boot result values mirrored from include/boot_control_block.h.
+BOOT_RESULT_NAMES = {0: "unknown", 1: "ok", 2: "fail"}
+
+
+def read_control_block(disk: Path, part_lba: int, backup: bool = False) -> bytes:
+    """Read one Boot Control Block from *disk* (primary or backup)."""
+    base = (part_lba + (BOOT_CONTROL_BLOCK_BACKUP // SECTOR if backup else 0)) * SECTOR
+    with disk.open("rb") as f:
+        f.seek(base)
+        return f.read(BOOT_CONTROL_BLOCK_SIZE)
+
+
+def _bcb_checksum_ok(bcb: bytes) -> bool:
+    if len(bcb) != BOOT_CONTROL_BLOCK_SIZE:
+        return False
+    saved = struct.unpack_from("<I", bcb, BCB_CRC_OFFSET)[0]
+    raw = bytearray(bcb)
+    struct.pack_into("<I", raw, BCB_CRC_OFFSET, 0)
+    return (zlib.crc32(raw) & 0xFFFFFFFF) == saved
+
+
+def set_bcb_flags(disk: Path, part_lba: int, flags: int) -> None:
+    """Rewrite the boot_flags word of both control blocks (test helper)."""
+    for backup in (False, True):
+        base = (part_lba + (BOOT_CONTROL_BLOCK_BACKUP // SECTOR
+                            if backup else 0)) * SECTOR
+        with disk.open("r+b") as f:
+            f.seek(base)
+            bcb = bytearray(f.read(BOOT_CONTROL_BLOCK_SIZE))
+            if len(bcb) != BOOT_CONTROL_BLOCK_SIZE:
+                raise SystemExit("short read of control block")
+            struct.pack_into("<I", bcb, BCB_FLAGS_OFFSET, flags)
+            struct.pack_into("<I", bcb, BCB_CRC_OFFSET, 0)
+            struct.pack_into("<I", bcb, BCB_CRC_OFFSET,
+                             zlib.crc32(bcb) & 0xFFFFFFFF)
+            f.seek(base)
+            f.write(bcb)
+
+
+def print_control_block(disk: Path, part_lba: int) -> None:
+    """Print the primary (and backup) control block: generation, slots,
+    boot results and attempt counters.  Used to verify boot bookkeeping."""
+    for backup in (False, True):
+        bcb = read_control_block(disk, part_lba, backup)
+        label = "backup " if backup else "primary"
+        magic, version, header_size, generation, active, prev_good, root, \
+            slot_size = struct.unpack_from("<8I", bcb, 0)
+        flags = struct.unpack_from("<I", bcb, BCB_FLAGS_OFFSET)[0]
+        ok = _bcb_checksum_ok(bcb)
+        print(f"BCB {label}: magic=0x{magic:08x} version={version} "
+              f"header={header_size} generation={generation} active={active} "
+              f"previous_good={prev_good} root_partition={root} "
+              f"slot_size=0x{slot_size:x} flags=0x{flags:x} crc={'ok' if ok else 'BAD'}")
+        for i in range(2):
+            off = BCB_SLOTS_OFFSET + i * BCB_SLOT_STRUCT_SIZE
+            state, stype, koff, ksize, kcrc, ioff, isize, icrc = \
+                struct.unpack_from("<8I", bcb, off)
+            result, attempts = struct.unpack_from("<2I", bcb, off + 288)
+            print(f"  slot {'AB'[i]}: state={state} type={stype} "
+                  f"kernel=+0x{koff:x}/{ksize} crc=0x{kcrc:08x} "
+                  f"initramfs=+0x{ioff:x}/{isize} "
+                  f"boot_result={result}({BOOT_RESULT_NAMES.get(result, '?')}) "
+                  f"attempts={attempts}")
 
 
 def _part_entry(status: int, ptype: int, start_lba: int, sectors: int) -> bytes:
@@ -232,12 +297,27 @@ def main() -> None:
                     help="test flag: force stage-2 CHS disk reads")
     ap.add_argument("--force-e820", action="store_true",
                     help="test flag: force the E801/AH=88 memory fallback")
+    ap.add_argument("--fresh", action="store_true",
+                    help="test flag: leave the control block unchanged by boots")
+    ap.add_argument("--show-bcb", type=Path, default=None, metavar="IMAGE",
+                    help="print the Boot Control Block of IMAGE and exit")
+    ap.add_argument("--set-flag", type=int, default=None, metavar="MASK",
+                    help="set the boot_flags word of an existing image and exit")
     args = ap.parse_args()
+    if args.show_bcb:
+        print_control_block(args.show_bcb, PART1_START)
+        return
+    if getattr(args, "set_flag", None) is not None:
+        set_bcb_flags(args.output, PART1_START, args.set_flag)
+        print(f"boot_flags set to 0x{args.set_flag:x} in {args.output}")
+        return
     flags = 0
     if args.force_chs:
         flags |= BOOT_FLAG_FORCE_CHS
     if args.force_e820:
         flags |= BOOT_FLAG_FORCE_E820
+    if args.fresh:
+        flags |= BOOT_FLAG_FRESH
     build_image(args.kernel, args.crt_root, args.stage1, args.stage2, args.output,
                 args.cmdline, args.initramfs, flags)
 

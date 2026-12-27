@@ -23,7 +23,7 @@ static int          devfs_node_count = 0;
 
 typedef struct devfs_file {
     devfs_node_t *node;     /* pointer into devfs_nodes[]          */
-    uint32_t      offset;   /* byte offset (block devices)         */
+    int64_t       offset;   /* byte offset (block devices)         */
     int           dir_pos;  /* readdir: next node index to return  */
     int           nonblock; /* O_NONBLOCK was requested            */
 } devfs_file_t;
@@ -299,8 +299,8 @@ static int devfs_write(void *file_private, const void *buf, size_t count)
 
 /* ---- seek ---- */
 
-static int devfs_seek(void *file_private, int32_t offset, int whence,
-                      uint32_t *new_offset)
+static int devfs_seek(void *file_private, int64_t offset, int whence,
+                      int64_t *new_offset)
 {
     devfs_file_t *f = (devfs_file_t *)file_private;
     if (!f || !f->node) return -1;
@@ -308,14 +308,14 @@ static int devfs_seek(void *file_private, int32_t offset, int whence,
     /* seek is meaningful only for block devices */
     if (f->node->type != DT_BLKDEV) return -1;
 
-    int32_t pos;
+    int64_t pos;
     switch (whence) {
     case SEEK_SET:
         if (offset < 0) return -1;
         pos = offset;
         break;
     case SEEK_CUR:
-        pos = (int32_t)f->offset + offset;
+        pos = (int64_t)f->offset + offset;
         if (pos < 0) return -1;
         break;
     case SEEK_END:
@@ -326,7 +326,7 @@ static int devfs_seek(void *file_private, int32_t offset, int whence,
     }
 
     f->offset   = (uint32_t)pos;
-    *new_offset = f->offset;
+    *new_offset = pos;
     return 0;
 }
 

@@ -36,9 +36,128 @@
 #include "net/net.h"
 #include "driver/net/rtl8139.h"
 #include "bootinfo.h"
+#include "boot_control_block.h"
 #include "paging.h"
 
 extern char boot_stack_guard[];
+
+/* CRC32 (ISO-HDLC, same polynomial as the boot control block). */
+static uint32_t boot_crc32(const void *data, uint32_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t crc = 0xFFFFFFFFu;
+    uint32_t i;
+    int bit;
+
+    for (i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (bit = 0; bit < 8; bit++)
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+/*
+ * Mark the slot we booted from as good: boot_result = OK and the attempt
+ * counter cleared, written to both the primary and backup control block.
+ * Called once init has started; a boot that never reaches this point leaves
+ * the attempt counted so stage 2 can give up on the slot after
+ * BOOT_MAX_ATTEMPTS boots.
+ *
+ * The boot volume's MBR partition device is tried as both IDE (4..7) and
+ * AHCI (12..15) partition devices; lba offsets are relative to the partition
+ * and both layouts store the BCB at partition offset 0.
+ */
+static void bootctl_mark_slot_good(void)
+{
+    static const int candidates[] = { 4, 5, 6, 7, 12, 13, 14, 15 };
+    boot_control_block_t *bcb;
+    int part_idx;
+    uint32_t slot;
+    int i;
+    int ok = 0;
+
+    if (!g_boot_info || g_boot_info->magic != BOOT_INFO_MAGIC ||
+        g_boot_info->version < 2)
+        return;
+    if (!g_boot_info->boot_volume_lba || !g_boot_info->boot_volume_sectors)
+        return;
+    /* Test flag: the loader keeps the control block untouched on purpose. */
+    if (g_boot_info->boot_flags & BOOT_FLAG_FRESH) {
+        printk("[BOOT] fresh flag: slot %u left unmarked\n", g_boot_info->boot_slot);
+        return;
+    }
+    slot = g_boot_info->boot_slot;
+    if (slot >= BOOT_CONTROL_BLOCK_SLOTS)
+        return;
+    part_idx = (int)g_boot_info->boot_partition - 1;
+    if (part_idx < 0 || part_idx > 3)
+        return;
+
+    bcb = (boot_control_block_t *)kalloc(BOOT_CONTROL_BLOCK_SIZE);
+    if (!bcb) {
+        printk("[BOOT] out of memory while marking slot %u good\n", slot);
+        return;
+    }
+
+    for (i = 0; i < (int)(sizeof(candidates) / sizeof(candidates[0])); i++) {
+        int dev = candidates[i];
+        int part = part_idx + 1;    /* partition devices use scnd_id 1..4 */
+        uint32_t saved;
+        int r;
+
+        r = bread(dev, part, bcb, 0, BOOT_CONTROL_BLOCK_SIZE / 512);
+        if (r < 0) {
+            if (i == 0)
+                printk("[BOOT] probe dev %d part %d: read failed (%d)\n",
+                       dev, part, r);
+            continue;
+        }
+        if (bcb->magic != BOOT_CONTROL_BLOCK_MAGIC ||
+            bcb->version != BOOT_CONTROL_BLOCK_VERSION ||
+            bcb->header_size != BOOT_CONTROL_BLOCK_SIZE) {
+            printk("[BOOT] dev %d/%d: not a control block (magic 0x%x)\n",
+                   dev, part, bcb->magic);
+            continue;
+        }
+        if (bcb->generation != g_boot_info->boot_generation) {
+            printk("[BOOT] dev %d/%d: generation %u != %u\n", dev, part,
+                   bcb->generation, g_boot_info->boot_generation);
+            continue;
+        }
+        saved = bcb->crc32;
+        bcb->crc32 = 0;
+        if (boot_crc32(bcb, BOOT_CONTROL_BLOCK_SIZE) != saved) {
+            printk("[BOOT] dev %d/%d: control block CRC mismatch\n", dev, part);
+            continue;
+        }
+
+        bcb->slots[slot].boot_result = BOOT_RESULT_OK;
+        bcb->slots[slot].attempt_counter = 0;
+        bcb->crc32 = 0;
+        bcb->crc32 = boot_crc32(bcb, BOOT_CONTROL_BLOCK_SIZE);
+
+        {
+            int w1 = bwrite(dev, part, bcb, 0,
+                            BOOT_CONTROL_BLOCK_SIZE / 512);
+            int w2 = bwrite(dev, part, bcb,
+                            BOOT_CONTROL_BLOCK_BACKUP / 512,
+                            BOOT_CONTROL_BLOCK_SIZE / 512);
+            if (w1 >= 0 && w2 >= 0) {
+                ok = 1;
+            } else {
+                printk("[BOOT] dev %d/%d: write failed (primary %d, backup %d)\n",
+                       dev, part, w1, w2);
+            }
+        }
+        break;
+    }
+    kfree(bcb);
+    if (ok)
+        printk("[BOOT] slot %u marked good\n", slot);
+    else
+        printk("[BOOT] control block not found to mark slot %u good\n", slot);
+}
 
 /* Boot protocol hand-off (see include/bootinfo.h). */
 boot_info_t *g_boot_info = NULL;
@@ -259,7 +378,11 @@ void kernel_main(boot_info_t *boot)
         sti();
         while (1);
     }
-    
+
+    /* The slot booted far enough for init to exist: clear its attempt
+     * counter so a later reboot does not count this boot as a failure. */
+    bootctl_mark_slot_good();
+
     printk("[KERNEL] Init process spawned, entering scheduler loop\n\n");
     
     /* Enable interrupts and idle - scheduler will switch to init */

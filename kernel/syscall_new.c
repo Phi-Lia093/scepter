@@ -382,6 +382,12 @@ int sys_exit_group(int status)
     return 0;   /* never reached */
 }
 
+int sys_tkill(int tid, int sig)
+{
+    /* No threads yet: a tid is a pid. */
+    return sys_kill(tid, sig);
+}
+
 int sys_tgkill(int tgid, int tid, int sig)
 {
     if (tgid != tid)

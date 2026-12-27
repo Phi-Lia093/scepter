@@ -41,6 +41,10 @@ typedef unsigned int u32;
 #define PT_LOAD          1
 #define MIN_KERNEL_PHYS  0x00100000u
 
+/* Layout of the raw boot volume (see boot_control_block.h). */
+#define BCB_SECTORS      (BOOT_CONTROL_BLOCK_SIZE / 512u)
+#define BCB_BACKUP_LBA   (BOOT_CONTROL_BLOCK_BACKUP / 512u)
+
 /* 32-bit ELF structures (the only format the i386 target loads). */
 typedef struct {
     u8  e_ident[16];
@@ -293,6 +297,444 @@ static u8 disk_read(u32 lba, u16 count, u16 seg, u16 off)
         }
     }
     (void)chs_cylinders;
+    return 0;
+}
+
+/* INT 13h extended write (LBA).  Only used for the small boot control
+ * block; a BIOS without the extensions simply loses the bookkeeping. */
+static u8 disk_write(u32 lba, u16 count, u16 seg, u16 off)
+{
+    dap_t dap;
+    u16 ax = 0x4300;
+    u8 dl = boot_drive;
+
+    dap.size = 16;
+    dap.zero = 0;
+    dap.count = count;
+    dap.off = off;
+    dap.seg = seg;
+    dap.lba_lo = lba;
+    dap.lba_hi = 0;
+
+    unreal_leave();
+    __asm__ volatile("int $0x13"
+                     : "+a"(ax)
+                     : "d"(dl), "S"(&dap)
+                     : "memory", "cc");
+    unreal_enter();
+    return (u8)(ax >> 8);
+}
+
+/* ------------------------------------------------------------------------- */
+/* VBE INT 10h BIOS mode setup (real mode, low-memory buffers)               */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * VBE 2.0 controller/mode information.  These live in low memory below
+ * 64 KiB so the real-mode BIOS call can reach them with ES=0:DI=pointer
+ * (unreal_leave() reloads the real-mode 64 KiB segment limits).
+ */
+#define VBE_INFO_ADDR     0x00003000u
+#define VBE_MODEINFO_ADDR 0x00003400u
+
+typedef struct __attribute__((packed)) {
+    u8  signature[4];
+    u16 version;
+    u32 oem_string_ptr;
+    u8  capabilities[4];
+    u32 video_mode_ptr;     /* real-mode far pointer: offset:segment */
+    u16 total_memory;
+    u16 oem_software_rev;
+    u32 oem_vendor_name_ptr;
+    u32 oem_product_name_ptr;
+    u32 oem_product_rev_ptr;
+    u8  reserved[222];
+    u8  oem_data[256];
+} __attribute__((packed)) vbe_info_t;
+
+typedef struct __attribute__((packed)) {
+    u16 mode_attributes;
+    u8  win_a_attributes;
+    u8  win_b_attributes;
+    u16 win_granularity;
+    u16 win_size;
+    u16 win_a_segment;
+    u16 win_b_segment;
+    u32 win_func_ptr;
+    u16 bytes_per_scanline;
+    u16 x_resolution;
+    u16 y_resolution;
+    u8  x_char_size;
+    u8  y_char_size;
+    u8  number_of_planes;
+    u8  bits_per_pixel;
+    u8  number_of_banks;
+    u8  memory_model;
+    u8  bank_size;
+    u8  number_of_images;
+    u8  reserved0;
+    u8  red_mask_size;
+    u8  red_field_position;
+    u8  green_mask_size;
+    u8  green_field_position;
+    u8  blue_mask_size;
+    u8  blue_field_position;
+    u8  rsv_mask_size;
+    u8  rsv_field_position;
+    u8  direct_color_mode_info;
+    u32 phys_base_ptr;
+    u8  rest[212];
+} __attribute__((packed)) vbe_mode_info_t;
+
+/* One INT 10h VBE BIOS call, with ES=0 and DI pointing at a low buffer.
+ * Mirrors e820_bios(): unreal_leave() drops to 64 KiB real-mode segments,
+ * the BIOS call runs, then unreal_enter() restores the flat data segments. */
+static u32 vbe_int10(u32 eax, u32 ebx, u32 ecx, u32 edx, u32 edi)
+{
+    u32 flags;
+
+    unreal_leave();
+    __asm__ volatile(
+        "cld\n\t"
+        "int $0x10\n\t"
+        "pushfl\n\t"
+        "popl %%esi\n\t"
+        : "+a"(eax), "+b"(ebx), "+c"(ecx), "+d"(edx), "+D"(edi),
+          "=S"(flags)
+        :
+        : "memory", "cc");
+    unreal_enter();
+    return eax;
+}
+
+static u32 vbe_far_to_phys(u32 far_ptr)
+{
+    return ((far_ptr >> 16) << 4) + (far_ptr & 0xFFFFu);
+}
+
+static u32 vbe_mask(u8 size, u8 pos)
+{
+    if (size == 0 || size > 32)
+        return 0;
+    return ((size == 32 ? 0xFFFFFFFFu : ((1u << size) - 1u)) << pos);
+}
+
+/*
+ * Try the real-mode VBE INT 10h BIOS.  Uses low-memory buffers at
+ * VBE_INFO_ADDR/VBE_MODEINFO_ADDR.  Returns 1 and fills the boot-info
+ * framebuffer fields on success, 0 when VBE is absent/unusable.
+ */
+static int vbe_set_mode_int10(boot_info_t *bi)
+{
+    vbe_info_t *info = (vbe_info_t *)VBE_INFO_ADDR;
+    vbe_mode_info_t *mi = (vbe_mode_info_t *)VBE_MODEINFO_ADDR;
+    u16 mode, chosen = 0;
+    int best = -1;
+    u32 modes;
+
+    memset(info, 0, 512);
+    info->signature[0] = 'V';
+    info->signature[1] = 'E';
+    info->signature[2] = 'S';
+    info->signature[3] = 'A';
+
+    if ((vbe_int10(0x4F00u, 0, 0, 0, VBE_INFO_ADDR) & 0xFFFFu) != 0x004Fu)
+        return 0;
+    if (info->signature[0] != 'V' || info->signature[1] != 'E' ||
+        info->signature[2] != 'S' || info->signature[3] != 'A')
+        return 0;
+
+    modes = vbe_far_to_phys(info->video_mode_ptr);
+    if (modes == 0 || modes >= 0x100000u)
+        return 0;
+
+    for (u32 i = 0; i < 256; i++) {
+        mode = *(volatile u16 *)(u32)(modes + i * 2);
+        if (mode == 0xFFFF)
+            break;
+
+        memset(mi, 0, 256);
+        if ((vbe_int10(0x4F01u, 0, mode, 0, VBE_MODEINFO_ADDR) & 0xFFFFu)
+            != 0x004Fu)
+            continue;
+        if (!(mi->mode_attributes & 0x0001))  /* mode supported */
+            continue;
+        if (!(mi->mode_attributes & 0x0010))  /* graphics mode */
+            continue;
+        if (!(mi->mode_attributes & 0x0080))  /* linear framebuffer */
+            continue;
+        if (mi->memory_model != 6)            /* direct colour */
+            continue;
+        if (mi->bits_per_pixel != 16 && mi->bits_per_pixel != 24 &&
+            mi->bits_per_pixel != 32)
+            continue;
+        if (mi->x_resolution < 640 || mi->y_resolution < 480 ||
+            mi->x_resolution > 4096 || mi->y_resolution > 4096)
+            continue;
+        if (mi->phys_base_ptr == 0)
+            continue;
+        {
+            /* Prefer 32bpp, then the resolution closest to 1024x768. */
+            int dx = (int)mi->x_resolution - 1024;
+            int dy = (int)mi->y_resolution - 768;
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            int score = (int)mi->bits_per_pixel * 1000000 - dx * 1000 - dy * 1000;
+            if (score > best) {
+                best = score;
+                chosen = mode;
+            }
+        }
+    }
+    if (chosen == 0)
+        return 0;
+
+    memset(mi, 0, 256);
+    if ((vbe_int10(0x4F01u, 0, chosen, 0, VBE_MODEINFO_ADDR) & 0xFFFFu)
+        != 0x004Fu)
+        return 0;
+
+    /* SetMode: BX = mode | 0x4000 (linear framebuffer). */
+    if ((vbe_int10(0x4F02u, (u32)(chosen | 0x4000u), 0, 0, 0) & 0xFFFFu)
+        != 0x004Fu)
+        return 0;
+
+    u32 pitch = mi->bytes_per_scanline;
+    if (pitch == 0)
+        pitch = (u32)mi->x_resolution * (mi->bits_per_pixel / 8);
+    bi->fb_addr = mi->phys_base_ptr;
+    bi->fb_width = mi->x_resolution;
+    bi->fb_height = mi->y_resolution;
+    bi->fb_pitch = pitch;
+    bi->fb_bpp = mi->bits_per_pixel;
+    bi->fb_red_mask = vbe_mask(mi->red_mask_size, mi->red_field_position);
+    bi->fb_green_mask = vbe_mask(mi->green_mask_size, mi->green_field_position);
+    bi->fb_blue_mask = vbe_mask(mi->blue_mask_size, mi->blue_field_position);
+    bi->boot_mode = 1;
+
+    serial_puts("stage2: VBE INT10 ");
+    serial_puthex8((u8)(mi->x_resolution >> 8));
+    serial_puthex8((u8)(mi->x_resolution & 0xFF));
+    serial_puts("x");
+    serial_puthex8((u8)(mi->y_resolution >> 8));
+    serial_puthex8((u8)(mi->y_resolution & 0xFF));
+    serial_puts("x");
+    serial_puthex8(mi->bits_per_pixel);
+    serial_puts(" base 0x");
+    serial_puthex8((u8)(mi->phys_base_ptr >> 24));
+    serial_puthex8((u8)(mi->phys_base_ptr >> 16));
+    serial_puthex8((u8)(mi->phys_base_ptr >> 8));
+    serial_puthex8((u8)(mi->phys_base_ptr & 0xFF));
+    serial_puts("\n");
+    return 1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* VBE DISPI mode setup (port 0x01CE/0x01CF)                                 */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Fallback for cards that expose the VBE/DISPI register pair but where the
+ * INT 10h VBE interface is absent/unusable.  This is a plain port sequence
+ * that works from unreal mode; the framebuffer address is the display
+ * device's largest PCI memory BAR.  Cards without either keep text mode.
+ */
+#define VBE_DISPI_INDEX_ID        0x0
+#define VBE_DISPI_INDEX_XRES      0x1
+#define VBE_DISPI_INDEX_YRES      0x2
+#define VBE_DISPI_INDEX_BPP       0x3
+#define VBE_DISPI_INDEX_ENABLE    0x4
+#define VBE_DISPI_DISABLED        0x00
+#define VBE_DISPI_ENABLED         0x01
+#define VBE_DISPI_LFB_ENABLED     0x40
+#define VBE_DISPI_NO_CLEARMEM     0x80
+#define VBE_DISPI_ID_BOCHS        0xB0C4
+#define VBE_DISPI_ID_QEMU         0xB0C5
+
+static inline void vbe_outw(u16 port, u16 val)
+{
+    __asm__ volatile("outw %0, %1" : : "a"(val), "Nd"(port));
+}
+
+static inline u16 vbe_inw(u16 port)
+{
+    u16 v;
+    __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+
+static void disp_write(u16 idx, u16 val)
+{
+    vbe_outw(0x01CE, idx);
+    vbe_outw(0x01CF, val);
+}
+
+static u16 disp_read(u16 idx)
+{
+    vbe_outw(0x01CE, idx);
+    return vbe_inw(0x01CF);
+}
+
+/*
+ * PCI config-space access for the display device's memory BAR.  In -m16
+ * the assembler runs in 16-bit mode, so use the register-port forms with
+ * "d" operands (which the assembler accepts) rather than 32-bit-immediate
+ * port forms that would be encoded differently.
+ */
+static u32 pci_cfg_read(u8 bus, u8 slot, u8 func, u8 off)
+{
+    u32 addr = 0x80000000u | ((u32)bus << 16) | ((u32)slot << 11) |
+               ((u32)func << 8) | (off & 0xFCu);
+    u32 val;
+    __asm__ volatile("outl %%eax, %%dx" : : "a"(addr), "d"((u16)0x0CF8)
+                     : "memory");
+    __asm__ volatile("inl %%dx, %%eax" : "=a"(val) : "d"((u16)0x0CFC)
+                     : "memory");
+    return val;
+}
+
+static void pci_cfg_write(u8 bus, u8 slot, u8 func, u8 off, u32 val)
+{
+    u32 addr = 0x80000000u | ((u32)bus << 16) | ((u32)slot << 11) |
+               ((u32)func << 8) | (off & 0xFCu);
+    __asm__ volatile("outl %%eax, %%dx" : : "a"(addr), "d"((u16)0x0CF8)
+                     : "memory");
+    __asm__ volatile("outl %%eax, %%dx" : : "a"(val), "d"((u16)0x0CFC)
+                     : "memory");
+}
+
+/*
+ * Find the display device (PCI class 0x03) and its largest memory BAR --
+ * the linear framebuffer window.  Fills the bus/slot/func and returns the
+ * BAR size (> 0) or 0 when no display is found.
+ */
+static u32 disp_find_display(u8 *out_bus, u8 *out_slot, u8 *out_func,
+                             u32 *out_base)
+{
+    u32 best_size = 0;
+    u8 bus, slot, func;
+
+    for (bus = 0; bus < 2; bus++) {
+        for (slot = 0; slot < 32; slot++) {
+            for (func = 0; func < 8; func++) {
+                u32 id = pci_cfg_read(bus, slot, func, 0x00);
+                if ((id & 0xFFFFu) == 0xFFFFu)
+                    break;
+                if ((pci_cfg_read(bus, slot, func, 0x08) >> 24) != 0x03)
+                    continue;
+                for (int i = 0; i < 6; i++) {
+                    u8 boff = (u8)(0x10 + i * 4);
+                    u32 bar = pci_cfg_read(bus, slot, func, boff);
+                    if ((bar & 1u) || (bar & ~0xFu) == 0)
+                        continue;               /* I/O or unassigned */
+                    pci_cfg_write(bus, slot, func, boff, 0xFFFFFFFFu);
+                    u32 mask = pci_cfg_read(bus, slot, func, boff);
+                    pci_cfg_write(bus, slot, func, boff, bar);
+                    u32 size = ~(mask & ~0xFu) + 1u;
+                    if (size < 64u * 1024u)
+                        continue;
+                    if (size > best_size) {
+                        best_size = size;
+                        *out_bus = bus;
+                        *out_slot = slot;
+                        *out_func = func;
+                        *out_base = bar & ~0xFu;
+                    }
+                }
+            }
+        }
+    }
+    return best_size;
+}
+
+/*
+ * Switch the display to a VBE DISPI linear graphics mode.  Fills the
+ * framebuffer fields of *bi and returns 1 on success, 0 when DISPI is
+ * absent or no mode is usable (the caller keeps text mode).
+ */
+static int vbe_set_mode_bios(boot_info_t *bi)
+{
+    static const u16 ids[] = { VBE_DISPI_ID_QEMU, VBE_DISPI_ID_BOCHS };
+    static const struct { u16 w, h, bpp; } modes[] = {
+        { 1024, 768, 32 }, { 800, 600, 32 }, { 640, 480, 32 },
+        { 1024, 768, 24 }, { 800, 600, 24 }, { 640, 480, 24 },
+        { 1024, 768, 16 }, { 800, 600, 16 }, { 640, 480, 16 },
+    };
+    u8 dbus = 0, dslot = 0, dfunc = 0;
+    u32 base = 0;
+    u16 id = disp_read(VBE_DISPI_INDEX_ID);
+    int known = 0;
+
+    for (unsigned i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        if (id == ids[i])
+            known = 1;
+    }
+    if (!known) {
+        serial_puts("stage2: no VBE DISPI interface\n");
+        return 0;
+    }
+    if (!disp_find_display(&dbus, &dslot, &dfunc, &base)) {
+        serial_puts("stage2: no PCI display device for VBE\n");
+        return 0;
+    }
+    /* Enable memory-mapped I/O on the display device. */
+    pci_cfg_write(dbus, dslot, dfunc, 0x04,
+                  pci_cfg_read(dbus, dslot, dfunc, 0x04) | 0x2u);
+
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        u16 w = modes[i].w, h = modes[i].h, bpp = modes[i].bpp;
+
+        disp_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
+        disp_write(VBE_DISPI_INDEX_XRES, w);
+        disp_write(VBE_DISPI_INDEX_YRES, h);
+        disp_write(VBE_DISPI_INDEX_BPP, bpp);
+        disp_write(VBE_DISPI_INDEX_ENABLE,
+                   VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED);
+
+        u16 rx = disp_read(VBE_DISPI_INDEX_XRES);
+        u16 ry = disp_read(VBE_DISPI_INDEX_YRES);
+        u16 rb = disp_read(VBE_DISPI_INDEX_BPP);
+        if (rx == 0 || ry == 0 ||
+            (rb != 16 && rb != 24 && rb != 32)) {
+            disp_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
+            continue;
+        }
+
+        u32 pitch = (u32)rx * (u32)(rb / 8);
+        bi->fb_addr = base;
+        bi->fb_width = rx;
+        bi->fb_height = ry;
+        bi->fb_pitch = pitch;
+        bi->fb_bpp = (u8)rb;
+        if (rb == 16) {
+            bi->fb_red_mask = 0xF800u;
+            bi->fb_green_mask = 0x07E0u;
+            bi->fb_blue_mask = 0x001Fu;
+        } else {
+            bi->fb_red_mask = 0xFF0000u;
+            bi->fb_green_mask = 0x00FF00u;
+            bi->fb_blue_mask = 0x0000FFu;
+        }
+        bi->boot_mode = 1;
+
+        serial_puts("stage2: VBE DISPI ");
+        serial_puthex8((u8)(rx >> 8));
+        serial_puthex8((u8)(rx & 0xFF));
+        serial_puts("x");
+        serial_puthex8((u8)(ry >> 8));
+        serial_puthex8((u8)(ry & 0xFF));
+        serial_puts("x");
+        serial_puthex8((u8)rb);
+        serial_puts(" base 0x");
+        serial_puthex8((u8)(base >> 24));
+        serial_puthex8((u8)(base >> 16));
+        serial_puthex8((u8)(base >> 8));
+        serial_puthex8((u8)(base & 0xFF));
+        serial_puts("\n");
+        return 1;
+    }
+
+    serial_puts("stage2: no usable VBE DISPI mode\n");
     return 0;
 }
 
@@ -597,13 +1039,19 @@ static void load_initramfs_raw(u32 part_lba, boot_control_block_t *bcb,
     }
 }
 
-/* Returns 0 when there is no usable raw boot path; on success this loads
- * and jumps to the kernel and never returns. */
-static int raw_try_boot(boot_info_t *bi)
+/* ------------------------------------------------------------------------- */
+/* Boot attempt / result bookkeeping                                         */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Returns 1 when the boot volume control block was found and verified.
+ * *part_lba is set to the volume's MBR LBA.  On disk errors this returns 0.
+ */
+static int raw_find_bcb(boot_info_t *bi, u32 *part_lba, u32 *part_sectors,
+                        u32 *part_num)
 {
     const u8 *mbr = (const u8 *)BOUNCE_ADDR;
     boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
-    u32 part_lba = 0, part_sectors = 0, part_num = 0;
     int i, part_found = 0, bcb_found = 0;
 
     if (disk_read(0, 1, 0x1000, 0))
@@ -613,21 +1061,21 @@ static int raw_try_boot(boot_info_t *bi)
     for (i = 0; i < 4; i++) {
         const u8 *pe = mbr + 446 + i * 16;
         if (pe[4] == 0xDA) {
-            part_lba = get32(pe + 8);
-            part_sectors = get32(pe + 12);
-            part_num = (u32)i + 1;
+            *part_lba = get32(pe + 8);
+            *part_sectors = get32(pe + 12);
+            *part_num = (u32)i + 1;
             part_found = 1;
             break;
         }
     }
-    if (!part_found || part_lba == 0) {
+    if (!part_found || *part_lba == 0) {
         serial_puts("stage2: no raw 0xDA boot partition\n");
         return 0;
     }
 
     for (i = 0; i < 2; i++) {
-        u32 lba = part_lba + (i ? BOOT_CONTROL_BLOCK_BACKUP / 512u : 0);
-        if (disk_read(lba, BOOT_CONTROL_BLOCK_SIZE / 512u, 0, SCRATCH_ADDR))
+        u32 lba = *part_lba + (i ? BCB_BACKUP_LBA : 0);
+        if (disk_read(lba, BCB_SECTORS, 0, SCRATCH_ADDR))
             continue;
         if (bcb->magic != BOOT_CONTROL_BLOCK_MAGIC ||
             bcb->version != BOOT_CONTROL_BLOCK_VERSION ||
@@ -646,10 +1094,86 @@ static int raw_try_boot(boot_info_t *bi)
         serial_puts("stage2: no valid raw control block\n");
         return 0;
     }
+    (void)bi;
+    return 1;
+}
+
+/*
+ * Write the control block back to the primary and the backup location.
+ * Reloads the block first so both copies carry identical contents.
+ */
+static void raw_write_bcb(u32 part_lba)
+{
+    boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
+
+    bcb->crc32 = 0;
+    bcb->crc32 = crc32_buf(bcb, BOOT_CONTROL_BLOCK_SIZE);
+    /* Both copies are written.  A failed write is not fatal: the other copy
+     * still holds a consistent control block with a valid CRC. */
+    if (!(bcb->boot_flags & BOOT_FLAG_FRESH)) {
+        disk_write(part_lba, BCB_SECTORS, 0, SCRATCH_ADDR);
+        disk_write(part_lba + BCB_BACKUP_LBA, BCB_SECTORS, 0, SCRATCH_ADDR);
+    }
+}
+
+/*
+ * Account for one boot attempt on the selected slot.  Returns 1 when the
+ * slot may be used (attempt counter below BOOT_MAX_ATTEMPTS), 0 when the
+ * slot has exhausted its attempts and should be marked bad.  The counter is
+ * incremented in the in-memory control block and written back to disk.
+ * With BOOT_FLAG_FRESH the control block is left alone (repeatable tests).
+ */
+static int raw_note_attempt(u32 part_lba, u32 slot)
+{
+    boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
+    boot_slot_t *s = &bcb->slots[slot];
+
+    if (s->attempt_counter >= BOOT_MAX_ATTEMPTS) {
+        s->boot_result = BOOT_RESULT_FAIL;
+        s->state = BOOT_SLOT_BAD;
+        return 0;
+    }
+    s->attempt_counter++;
+    if (!(bcb->boot_flags & BOOT_FLAG_FRESH))
+        raw_write_bcb(part_lba);
+    return 1;
+}
+
+/* Record that the slot image was validated and loaded.  boot_result stays
+ * unknown: only the kernel can confirm that userspace actually started. */
+static void raw_note_slot_loaded(u32 part_lba, u32 slot)
+{
+    boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
+    if (bcb->boot_flags & BOOT_FLAG_FRESH)
+        return;
+    bcb->slots[slot].boot_result = BOOT_RESULT_UNKNOWN;
+    raw_write_bcb(part_lba);
+}
+
+/* Returns 0 when there is no usable raw boot path; on success this loads
+ * and jumps to the kernel and never returns. */
+static int raw_try_boot(boot_info_t *bi)
+{
+    boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
+    u32 part_lba = 0, part_sectors = 0, part_num = 0;
+    int i;
+
+    (void)part_num;
+
+    if (!raw_find_bcb(bi, &part_lba, &part_sectors, &part_num))
+        return 0;
 
     serial_puts("stage2: raw BCB valid, active slot ");
     serial_puthex8((u8)bcb->active_slot);
     serial_puts("\n");
+
+    /*
+     * With BOOT_FLAG_FRESH the control block on disk is never rewritten, so
+     * a passing boot still leaves a fresh image (repeatable regression
+     * runs).  The attempt limit still applies against the on-disk counter.
+     */
+    if (bcb->boot_flags & BOOT_FLAG_FRESH)
+        serial_puts("stage2: fresh flag, control block stays unchanged\n");
 
     disk_force_chs = (bcb->boot_flags & BOOT_FLAG_FORCE_CHS) ? 1 : 0;
     if (disk_force_chs)
@@ -695,6 +1219,9 @@ static int raw_try_boot(boot_info_t *bi)
         if (raw_file_crc(part_lba, file_byte, s->kernel_size) !=
             s->kernel_crc32) {
             serial_puts("stage2: slot CRC mismatch\n");
+            s->boot_result = BOOT_RESULT_FAIL;
+            s->state = BOOT_SLOT_BAD;
+            raw_write_bcb(part_lba);
             continue;
         }
         if (s->initramfs_size) {
@@ -702,6 +1229,9 @@ static int raw_try_boot(boot_info_t *bi)
             if (raw_file_crc(part_lba, ifile, s->initramfs_size) !=
                 s->initramfs_crc32) {
                 serial_puts("stage2: initramfs CRC mismatch\n");
+                s->boot_result = BOOT_RESULT_FAIL;
+                s->state = BOOT_SLOT_BAD;
+                raw_write_bcb(part_lba);
                 continue;
             }
         }
@@ -712,13 +1242,41 @@ static int raw_try_boot(boot_info_t *bi)
         memcpy(bi->cmdline, s->cmdline, ncmd);
         bi->cmdline[ncmd] = '\0';
 
+        /*
+         * Count this boot attempt before handing over to the kernel.  The
+         * kernel marks the slot good (boot_result = OK, counter cleared)
+         * once init has started; a slot that gets here too often without
+         * that mark is considered failed and is not tried again.
+         */
+        if (!raw_note_attempt(part_lba, slot)) {
+            serial_puts("stage2: slot attempt limit reached, marking bad\n");
+            continue;
+        }
+        serial_puts("stage2: slot attempt ");
+        serial_puthex8((u8)bcb->slots[slot].attempt_counter);
+        serial_puts(" of ");
+        serial_puthex8((u8)BOOT_MAX_ATTEMPTS);
+        serial_puts("\n");
+
         serial_puts("stage2: loading kernel from raw slot\n");
         u32 entry = load_elf_raw(part_lba, file_byte, s->kernel_size);
         bi->boot_slot = slot;
         bi->boot_generation = bcb->generation;
         bi->boot_volume_lba = part_lba;
         bi->boot_volume_sectors = part_sectors;
+        bi->boot_flags = bcb->boot_flags;
         load_initramfs_raw(part_lba, bcb, slot, bi);
+        raw_note_slot_loaded(part_lba, slot);
+        if (!vbe_set_mode_int10(bi) && !vbe_set_mode_bios(bi)) {
+            /* Text-mode fallback: stage 2 does not touch the video mode. */
+            bi->boot_mode = 0;
+            bi->fb_addr = 0;
+            bi->fb_width = 0;
+            bi->fb_height = 0;
+            bi->fb_pitch = 0;
+            bi->fb_bpp = 0;
+            serial_puts("stage2: no VBE, staying in text mode\n");
+        }
         serial_puts("stage2: entering protected mode\n");
         boot_jump(entry, BOOT_INFO_ADDR);
     }

@@ -44,7 +44,7 @@ typedef struct tmpfs_node {
 
 typedef struct {
     tmpfs_node_t *node;
-    uint32_t      offset;
+    int64_t       offset;
 } tmpfs_file_t;
 
 static uint32_t tmpfs_next_inode = 1;
@@ -307,14 +307,14 @@ static int tmpfs_read(void *file_private, void *buf, size_t count)
     tmpfs_node_t *n = f->node;
     if (n->type != DT_REG) return -1;
 
-    if (f->offset >= n->size)
+    if (f->offset < 0 || (uint64_t)f->offset >= n->size)
         return 0;
 
     size_t r = count;
-    if (f->offset + r > n->size)
-        r = n->size - f->offset;
+    if ((uint64_t)f->offset + r > n->size)
+        r = (size_t)(n->size - f->offset);
     memcpy(buf, n->data + f->offset, r);
-    f->offset += (uint32_t)r;
+    f->offset += (int64_t)r;
     return (int)r;
 }
 
@@ -325,42 +325,44 @@ static int tmpfs_write(void *file_private, const void *buf, size_t count)
     tmpfs_node_t *n = f->node;
     if (n->type != DT_REG) return -1;
     if (count == 0) return 0;
+    if (f->offset < 0)
+        return -1;
 
-    if (node_reserve(n, f->offset + (uint32_t)count) < 0)
+    if (node_reserve(n, (uint32_t)(f->offset + (int64_t)count)) < 0)
         return -1;
 
     memcpy(n->data + f->offset, buf, count);
-    f->offset += (uint32_t)count;
-    if (f->offset > n->size)
-        n->size = f->offset;
+    f->offset += (int64_t)count;
+    if ((uint64_t)f->offset > n->size)
+        n->size = (uint32_t)f->offset;
     n->mtime = now_secs();
     return (int)count;
 }
 
-static int tmpfs_seek(void *file_private, int32_t offset, int whence,
-                      uint32_t *new_offset)
+static int tmpfs_seek(void *file_private, int64_t offset, int whence,
+                      int64_t *new_offset)
 {
     tmpfs_file_t *f = (tmpfs_file_t *)file_private;
     if (!f || !f->node) return -1;
     tmpfs_node_t *n = f->node;
 
-    int32_t pos;
+    int64_t pos;
     switch (whence) {
         case SEEK_SET:
             pos = offset;
             break;
         case SEEK_CUR:
-            pos = (int32_t)f->offset + offset;
+            pos = (int64_t)f->offset + offset;
             break;
         case SEEK_END:
-            pos = (int32_t)n->size + offset;
+            pos = (int64_t)n->size + offset;
             break;
         default:
             return -1;
     }
     if (pos < 0) return -1;
-    f->offset = (uint32_t)pos;
-    *new_offset = f->offset;
+    f->offset = pos;
+    *new_offset = pos;
     return 0;
 }
 

@@ -30,6 +30,7 @@ int sys_setpriority(int which, int who, int niceval);
 
 /* ---- Process ---- */
 int sys_exit_group(int status);
+int sys_tkill(int tid, int sig);
 int sys_tgkill(int tgid, int tid, int sig);
 int sys_set_tid_address(void *cleartid_ptr);
 int sys_prctl(int option, uint32_t arg2, uint32_t arg3,

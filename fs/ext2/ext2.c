@@ -221,17 +221,17 @@ static int ext2_vfs_write(void *file_private, const void *buf, size_t count)
     return bytes_written;
 }
 
-static int ext2_vfs_seek(void *file_private, int32_t offset, int whence,
-                         uint32_t *new_offset)
+static int ext2_vfs_seek(void *file_private, int64_t offset, int whence,
+                         int64_t *new_offset)
 {
     if (!file_private || !new_offset) return -1;
     ext2_file_info_t *file = (ext2_file_info_t *)file_private;
 
-    int32_t target;
+    int64_t target;
     switch (whence) {
     case SEEK_SET: target = offset; break;
-    case SEEK_CUR: target = file->offset + offset; break;
-    case SEEK_END: target = file->inode.i_size + offset; break;
+    case SEEK_CUR: target = (int64_t)file->offset + offset; break;
+    case SEEK_END: target = (int64_t)file->inode.i_size + offset; break;
     default: return -1;
     }
     if (target < 0) return -1;
@@ -243,8 +243,8 @@ static int ext2_vfs_seek(void *file_private, int32_t offset, int whence,
         return 0;
     }
 
-    file->offset = (uint32_t)target;
-    *new_offset = file->offset;
+    file->offset = target;
+    *new_offset = target;
     return 0;
 }
 

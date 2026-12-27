@@ -391,26 +391,26 @@ static int procfs_read(void *file_private, void *buf, size_t count)
     return (int)n;
 }
 
-static int procfs_seek(void *file_private, int32_t offset, int whence,
-                       uint32_t *new_offset)
+static int procfs_seek(void *file_private, int64_t offset, int whence,
+                       int64_t *new_offset)
 {
     procfs_file_t *f = (procfs_file_t *)file_private;
     if (!f || !f->data) return -1;
 
-    int32_t pos;
+    int64_t pos;
     switch (whence) {
         case SEEK_SET:
             pos = offset;
             break;
         case SEEK_CUR:
-            pos = (int32_t)f->offset + offset;
+            pos = (int64_t)f->offset + offset;
             break;
         default:
             return -1;
     }
     if (pos < 0) return -1;
     f->offset = (uint32_t)pos;
-    *new_offset = f->offset;
+    *new_offset = pos;
     return 0;
 }
 

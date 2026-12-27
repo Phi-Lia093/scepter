@@ -65,7 +65,12 @@ typedef struct __attribute__((packed)) {
     uint32_t initramfs_addr;        /* physical address (0 = none) */
     uint32_t initramfs_size;
     uint32_t initramfs_crc32;
-    uint32_t reserved2[9];
+    uint32_t boot_flags;            /* copy of the control block's boot_flags */
+    uint32_t boot_mode;             /* 0 = text, 1 = stage-2 VBE linear mode */
+    uint32_t fb_red_mask;           /* VBE mode colour masks (when boot_mode=1) */
+    uint32_t fb_green_mask;
+    uint32_t fb_blue_mask;
+    uint32_t reserved2[5];
 } boot_info_t;
 
 /* Set by kernel_main() before any subsystem runs.  NULL if the kernel was
