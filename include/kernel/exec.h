@@ -15,6 +15,9 @@ typedef struct {
     uintptr_t code_start;   /* lowest loaded address                 */
     uintptr_t code_end;     /* highest loaded address (page-aligned) */
     uintptr_t brk_start;    /* heap start (>= code_end)              */
+    uintptr_t phdr;         /* in-memory program-header table, or 0  */
+    uint32_t  phent;        /* program-header entry size             */
+    uint32_t  phnum;        /* program-header count                  */
 } exec_image_t;
 
 /* ============================================================================

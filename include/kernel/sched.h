@@ -2,6 +2,7 @@
 #define SCHED_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "lib/list.h"
 #include "fs/fs.h"
 #include "kernel/signal.h"
@@ -103,6 +104,11 @@ typedef struct task_struct {
     uint32_t      rlimit_cur[RLIM_NLIMITS];   /* soft limits         */
     uint32_t      rlimit_max[RLIM_NLIMITS];   /* hard limits         */
     uintptr_t cleartid;      /* set_tid_address pointer (0=none) */
+    uint32_t      tls_base;      /* i386 TLS segment base (GS)      */
+    uint32_t      tls_limit;
+    uint32_t      tls_access;
+    uint32_t      tls_gran;
+    bool          tls_valid;
     char          name[32];
     int           priority;        /* nice value; lower = higher priority */
     uint32_t      wait_ticks;      /* ticks spent READY but not running (aging) */

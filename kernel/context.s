@@ -136,6 +136,9 @@ first_entry_trampoline:
     movw %ax, %ds
     movw %ax, %es
     movw %ax, %fs
+    /* GS may carry the task's TLS base.  The scheduler loaded the TLS
+     * descriptor into GDT entry 6 before switching to this task. */
+    movl $0x33, %eax
     movw %ax, %gs
     popl %eax                    /* Restore EAX (return value) */
 

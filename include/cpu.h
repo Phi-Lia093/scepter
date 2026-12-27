@@ -2,10 +2,71 @@
 #define ARCH_CPU_H
 
 #include <stdint.h>
+#include <stdbool.h>
 #include "abi.h"
 
 /* Forward declaration (kernel/sched.h) */
 struct task_struct;
+
+/* =========================================================================
+ * Runtime CPU detection
+ *
+ * The kernel is compiled for the i386 instruction set so that an actual 386
+ * can reach the detection code and be rejected cleanly.  Everything above the
+ * 386 baseline is selected through these feature bits at run time.
+ * ========================================================================= */
+
+typedef enum {
+    CPU_TIER_386 = 0,
+    CPU_TIER_486,
+    CPU_TIER_586,
+    CPU_TIER_686,       /* Pentium Pro and all later families */
+} cpu_tier_t;
+
+#define CPU_FEAT_FPU     (1u << 0)
+#define CPU_FEAT_TSC     (1u << 1)
+#define CPU_FEAT_MSR     (1u << 2)
+#define CPU_FEAT_PAE     (1u << 3)
+#define CPU_FEAT_APIC    (1u << 4)
+#define CPU_FEAT_CMOV    (1u << 5)
+#define CPU_FEAT_PSE     (1u << 6)
+#define CPU_FEAT_PGE     (1u << 7)
+#define CPU_FEAT_MMX     (1u << 8)
+#define CPU_FEAT_FXSR    (1u << 9)
+#define CPU_FEAT_SSE     (1u << 10)
+#define CPU_FEAT_SSE2    (1u << 11)
+#define CPU_FEAT_CR4     (1u << 12)  /* CR4 exists: 486 and later */
+#define CPU_FEAT_INVLPG  (1u << 13)  /* INVLPG exists: 486 and later */
+
+typedef struct {
+    cpu_tier_t tier;
+    uint32_t family;
+    uint32_t model;
+    uint32_t stepping;
+    uint32_t features;
+    bool     has_cpuid;
+    bool     detected;
+    char     vendor[13];
+} cpu_info_t;
+
+extern cpu_info_t g_cpu_info;
+
+/*
+ * Detect the CPU tier and optional features.  Returns false for a 386 (or
+ * anything older), which the boot path must treat as fatal.  A CPUID-less
+ * 486 is accepted and reported as tier 486.
+ */
+bool cpu_detect(void);
+
+static inline bool cpu_has_feature(uint32_t feature)
+{
+    return (g_cpu_info.features & feature) != 0;
+}
+
+static inline cpu_tier_t cpu_tier(void)
+{
+    return g_cpu_info.tier;
+}
 
 /* =========================================================================
  * CPU control + context switching – i386 interface.

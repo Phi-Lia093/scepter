@@ -1,4 +1,11 @@
 # CPU baseline and boot redesign
+> **Decision update (2026-12-27):** The CPU policy below has changed. The final
+> decision is recorded in
+> [the musl/CPU migration plan](musl-cpu-migration-plan.md): build the kernel
+> for i386 so a 386 can be detected and rejected; support 486 (including
+> 486SX/no-FPU boot) and later; use runtime CPUID/feature paths. The historical
+> boot-layout analysis remains relevant.
+
 **Date:** 2026-12-27  
 **Status:** design evaluation and proposal.  
 **Related:** [POSIX and 32-bit-era hardware roadmap](posix-and-hardware-roadmap.md).

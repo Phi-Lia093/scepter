@@ -35,6 +35,8 @@ typedef struct {
 #define GDT_USER_CODE    0x18
 #define GDT_USER_DATA    0x20
 #define GDT_TSS          0x28
+#define GDT_TLS_INDEX    6
+#define GDT_TLS          0x30
 
 /* =========================================================================
  * TSS (Task State Segment)
@@ -139,5 +141,9 @@ static inline void idt_flush(idt_ptr_t *ptr)
 }
 
 void idt_set_gate(uint8_t num, uint32_t handler, uint16_t sel, uint8_t flags);
+
+/* Install the current task's TLS descriptor (GDT entry 6). */
+void gdt_set_tls_entry(uint32_t base, uint32_t limit,
+                       uint8_t access, uint8_t gran);
 
 #endif /* ARCH_I386_GDT_H */

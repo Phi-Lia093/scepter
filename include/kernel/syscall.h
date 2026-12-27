@@ -181,6 +181,15 @@
 /* ---- fadvise64 (221) ---- */
 #define SYS_FADVISE64 221   /* File access pattern hint (no-op) */
 
+/* ---- Linux real-time signal ABI (i386 174..179) ---- */
+#define SYS_RT_SIGACTION 174
+#define SYS_RT_SIGPROCMASK 175
+#define SYS_RT_SIGRETURN 173
+
+/* ---- i386 TLS (Linux i386 ABI 243..244) ---- */
+#define SYS_SET_THREAD_AREA 243
+#define SYS_GET_THREAD_AREA 244
+
 /* ---- exit_group / set_tid_address (252..258) ---- */
 #define SYS_EXIT_GROUP 252  /* Exit all threads (same as exit for now) */
 #define SYS_SET_TID_ADDRESS 258

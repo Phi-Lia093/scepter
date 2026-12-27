@@ -8,7 +8,7 @@
  * GDT
  * ========================================================================= */
 
-#define GDT_ENTRIES 6  /* null, kcode, kdata, ucode, udata, TSS */
+#define GDT_ENTRIES 7  /* null, kcode, kdata, ucode, udata, TSS, TLS */
 
 static gdt_entry_t gdt[GDT_ENTRIES];
 static gdt_ptr_t   gdt_ptr;
@@ -68,7 +68,18 @@ static void gdt_init(void)
     /* 5: TSS - selector 0x28 */
     /* Will be initialized by tss_init() */
 
+    /* 6: per-task TLS data segment, selector 0x30 (GS = 0x33 in user mode).
+     * It starts as a valid zero-base data descriptor so every task can use
+     * the fixed TLS selector; the scheduler updates the base on task switch. */
+    gdt_set_entry(GDT_TLS_INDEX, 0, 0xFFFFF, 0xF2, 0xCF);
+
     gdt_flush(&gdt_ptr);
+}
+
+void gdt_set_tls_entry(uint32_t base, uint32_t limit,
+                       uint8_t access, uint8_t gran)
+{
+    gdt_set_entry(GDT_TLS_INDEX, base, limit, access, gran);
 }
 
 static void tss_init(void)

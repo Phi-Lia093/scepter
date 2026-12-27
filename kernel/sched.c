@@ -3,6 +3,7 @@
  * ============================================================================ */
 
 #include "kernel/sched.h"
+#include "kernel/tls.h"
 #include "cpu.h"
 #include "paging.h"
 #include "mm/vma.h"
@@ -462,6 +463,11 @@ void schedule(void)
         new_cr3 = mmu_get_pgd_phys(next);
     }
     
+    /* Install the incoming task's TLS base in the shared GDT slot.  The
+     * task's user GS selector is restored by its interrupt/syscall return
+     * path after the switch. */
+    tls_switch(next);
+
     /* Perform context switch */
     switch_to(&prev->kernel_esp, next->kernel_esp, new_cr3);
 }

@@ -3,6 +3,7 @@
  * ============================================================================ */
 
 #include "irq.h"
+#include "cpu.h"
 #include "lapic.h"
 #include "ioapic.h"
 #include "pic.h"
@@ -166,13 +167,18 @@ void interrupt_init(void)
 {
     printk("\n[INT] Initializing interrupt controller...\n");
     
-    /* Try APIC first */
-    if (acpi_is_available()) {
+    /* Try APIC first, but only on CPUs which actually provide one.  A 486
+     * has no local APIC/MSR pair; QEMU also advertises a MADT on its 486
+     * machine whose LAPIC version reads as 0. */
+    if (cpu_has_feature(CPU_FEAT_APIC) && cpu_has_feature(CPU_FEAT_MSR) &&
+        acpi_is_available()) {
         if (init_apic_from_madt() == 0) {
             g_int_mode = INT_MODE_APIC;
             printk("[INT] Using APIC mode\n");
             return;
         }
+    } else if (acpi_is_available()) {
+        printk("[INT] CPU has no usable APIC/MSR; using legacy PIC\n");
     }
     
     /* Fallback to PIC */

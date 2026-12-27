@@ -86,6 +86,14 @@ void kernel_main(boot_info_t *boot)
     vga_init();
     serial_init();  /* Initialize serial port early for logging */
 
+    /* Detect the CPU before any optional 486+/P5+ instruction is used. */
+    if (!cpu_detect()) {
+        printk("\n[CPU] 80386-class CPUs are not supported; stopping boot.\n");
+        for (;;) {
+            __asm__ volatile("cli; hlt");
+        }
+    }
+
     /* Boot protocol information from the stage-2 loader. */
     if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC &&
         g_boot_info->version == BOOT_INFO_VERSION) {

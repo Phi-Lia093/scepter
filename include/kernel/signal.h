@@ -110,6 +110,10 @@ int sys_sigaction(int signum, sigaction_t *user_new, sigaction_t *user_old);
  */
 int sys_sigprocmask(int how, sigset_t *user_new, sigset_t *user_old);
 
+/* Linux i386 rt_sigprocmask(2): the user sigset is 64 bits wide. */
+int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
+                       uint32_t sigsetsize);
+
 /**
  * sys_sigpending - Examine pending (not-yet-delivered) signals.
  * @param user_set  User pointer to receive the set of pending+unblocked signals

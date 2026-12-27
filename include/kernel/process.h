@@ -3,7 +3,10 @@
 
 #include <stdint.h>
 #include "kernel/syscall.h"
+#include "kernel/exec.h"
 #include "fs/fs.h"
+
+struct task_struct;
 
 /* =========================================================================
  * Executable argument/environment copying
@@ -35,17 +38,20 @@ typedef struct {
 int copy_exec_strings(char **user_ptrs, exec_strings_t *out);
 
 /**
- * Build the initial user stack (argc/argv[]/envp[]/strings) for a new
- * process image.
- * @param stack_pages  Direct-mapped base of the (2-page) stack allocation
- * @param stack_vaddr  User virtual address of stack_pages (0xBFFFE000)
+ * Build the initial Linux-style user stack for a new process image:
+ * argc/argv[]/envp[]/auxv[] plus the strings and AT_RANDOM bytes.
+ * @param stack_pages  Direct-mapped base of the stack allocation
+ * @param stack_vaddr  User virtual address of stack_pages
  * @param argv         Kernel argv table (count >= 1)
  * @param envp         Kernel envp table (may be empty)
+ * @param task         Credentials for AT_UID/AT_EUID/AT_GID/AT_EGID
+ * @param img          ELF image metadata for AT_PHDR/AT_ENTRY, or NULL
  * @param esp          Out: initial user ESP pointing at argc
  * @return 0 on success, -1 if the block does not fit
  */
 int setup_initial_stack(void *stack_pages, uintptr_t stack_vaddr,
                         exec_strings_t *argv, exec_strings_t *envp,
+                        struct task_struct *task, const exec_image_t *img,
                         uintptr_t *esp);
 
 /* =========================================================================

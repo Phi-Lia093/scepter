@@ -7,6 +7,7 @@
 #include "kernel/syscalls_net.h"
 #include "kernel/sched.h"
 #include "kernel/process.h"
+#include "kernel/tls.h"
 #include "mm/vma.h"
 #include "paging.h"
 #include "mm/slab.h"
@@ -1871,6 +1872,10 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_sigprocmask((int)arg1, (sigset_t *)arg2,
                                    (sigset_t *)arg3);
 
+        case SYS_RT_SIGPROCMASK:
+            return sys_rt_sigprocmask((int)arg1, (void *)arg2,
+                                      (void *)arg3, (uint32_t)arg4);
+
         case SYS_GETPGID:
             return sys_getpgid((int)arg1);
 
@@ -1963,6 +1968,12 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_SET_TID_ADDRESS:
             return sys_set_tid_address((void *)arg1);
+
+        case SYS_SET_THREAD_AREA:
+            return sys_set_thread_area((void *)arg1);
+
+        case SYS_GET_THREAD_AREA:
+            return sys_get_thread_area((void *)arg1);
 
         case SYS_CLOCK_GETTIME:
             return sys_clock_gettime((int)arg1, (timespec_t *)arg2);

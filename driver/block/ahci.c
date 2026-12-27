@@ -739,6 +739,11 @@ void ahci_init(void)
 {
     printk("[AHCI] Initializing AHCI driver...\n");
 
+    if (!cpu_has_feature(CPU_FEAT_TSC)) {
+        printk("[AHCI] CPU has no TSC; AHCI disabled (use IDE)\n");
+        return;
+    }
+
     /* Calibrate the TSC clock against the PIT for boot-time timeouts. */
     ahci_calibrate_clock();
 

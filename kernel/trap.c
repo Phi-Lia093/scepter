@@ -172,9 +172,14 @@ void panic_isr(regs_t *r)
                r->cs, r->ds, r->es, r->fs, r->gs);
     }
 
-    /* Control registers */
-    printk("CR0=%08x  CR2=%08x  CR3=%08x  CR4=%08x\n",
-           read_cr0(), read_cr2(), read_cr3(), read_cr4());
+    /* Control registers.  CR4 does not exist on a 386. */
+    if (cpu_has_feature(CPU_FEAT_CR4)) {
+        printk("CR0=%08x  CR2=%08x  CR3=%08x  CR4=%08x\n",
+               read_cr0(), read_cr2(), read_cr3(), read_cr4());
+    } else {
+        printk("CR0=%08x  CR2=%08x  CR3=%08x  CR4=<absent>\n",
+               read_cr0(), read_cr2(), read_cr3());
+    }
 
     /* panic() prints a real EBP-chain stack trace before halting. */
     panic(name);

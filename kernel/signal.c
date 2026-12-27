@@ -177,6 +177,46 @@ int sys_sigprocmask(int how, sigset_t *user_new, sigset_t *user_old)
     return 0;
 }
 
+int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
+                       uint32_t sigsetsize)
+{
+    task_struct_t *task = current;
+
+    if (sigsetsize != 8)
+        return -EINVAL;
+
+    if (user_old) {
+        uint64_t old = (uint64_t)task->blocked;
+        if (copy_to_user(user_old, &old, sizeof(old)) < 0)
+            return -EFAULT;
+    }
+
+    if (!user_new)
+        return 0;
+
+    uint64_t new64;
+    if (copy_from_user(&new64, user_new, sizeof(new64)) < 0)
+        return -EFAULT;
+
+    sigset_t new = (sigset_t)new64;
+    new &= ~((1u << SIGKILL) | (1u << SIGSTOP));
+
+    switch (how) {
+        case SIG_BLOCK:
+            task->blocked |= new;
+            break;
+        case SIG_UNBLOCK:
+            task->blocked &= ~new;
+            break;
+        case SIG_SETMASK:
+            task->blocked = new;
+            break;
+        default:
+            return -EINVAL;
+    }
+    return 0;
+}
+
 /**
  * sys_sigpending - Examine pending (not-yet-delivered) signals.
  * POSIX: returns the set of signals that are pending AND blocked from

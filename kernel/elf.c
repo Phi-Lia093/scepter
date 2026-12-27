@@ -92,6 +92,9 @@ static int load_flat(struct task_struct *task, int fd, uint32_t file_size,
     img->code_start = USER_TEXT_START;
     img->code_end   = USER_TEXT_START + file_size;
     img->brk_start  = PAGE_ALIGN_UP(img->code_end);
+    img->phdr       = 0;
+    img->phent      = 0;
+    img->phnum      = 0;
     if (img->brk_start < USER_HEAP_START)
         img->brk_start = USER_HEAP_START;
 
@@ -183,6 +186,7 @@ static int elf_load_common(struct task_struct *task, int fd,
      * time even when two segments share a page (segment boundary pages). */
     uintptr_t min_vaddr = UINTPTR_MAX;
     uintptr_t max_end   = 0;
+    vma_t *last_vma = NULL;
 
     for (uint32_t r = 0; r < nregions; r++) {
         uintptr_t lo = regions[r].lo;
@@ -248,6 +252,32 @@ static int elf_load_common(struct task_struct *task, int fd,
                 kfree(regions);
                 return -ENOMEM;
             }
+
+            /* Build non-overlapping, page-granular code VMAs using the same
+             * per-page union of segment permissions as the PTE.  Coalesce
+             * adjacent pages with identical flags.  Per-segment VMAs would
+             * overlap at segment-boundary pages and "first VMA wins" lookups
+             * would then apply the wrong permissions (e.g. to a COW .bss
+             * page shared with the preceding read-only segment). */
+            uint32_t vm_flags = VM_READ;
+            if (page_flags & PF_W)
+                vm_flags |= VM_WRITE;
+            if (page_flags & PF_X)
+                vm_flags |= VM_EXEC;
+
+            if (last_vma && last_vma->vm_end == cur &&
+                last_vma->vm_flags == vm_flags) {
+                last_vma->vm_end += PAGE_SIZE;
+            } else {
+                vma_t *vma = vma_create(cur, cur + PAGE_SIZE, vm_flags,
+                                        VMA_CODE);
+                if (!vma) {
+                    kfree(regions);
+                    return -ENOMEM;
+                }
+                vma_insert(task, vma);
+                last_vma = vma;
+            }
         }
 
         if (lo < min_vaddr)
@@ -260,24 +290,6 @@ static int elf_load_common(struct task_struct *task, int fd,
 
     if (max_end == 0)
         return -ENOEXEC;                 /* no loadable segment */
-
-    /* One VMA per segment, with the segment's own permissions.  Segments may
-     * share a page (their VMAs can overlap there); teardown is safe because
-     * mmu_free_user_pages clears each PTE after freeing it, so a page is
-     * freed at most once even when two overlapping VMAs are walked. */
-    for (uint32_t i = 0; i < nsegs; i++) {
-        uint32_t vm_flags = VM_READ;
-        if (segs[i].flags & PF_W)
-            vm_flags |= VM_WRITE;
-        if (segs[i].flags & PF_X)
-            vm_flags |= VM_EXEC;
-
-        vma_t *vma = vma_create(segs[i].vaddr, segs[i].vaddr + segs[i].memsz,
-                                vm_flags, VMA_CODE);
-        if (!vma)
-            return -ENOMEM;
-        vma_insert(task, vma);
-    }
 
     img->code_start = min_vaddr;
     img->code_end   = max_end;
@@ -343,10 +355,29 @@ static int elf32_load(struct task_struct *task, int fd, uint32_t file_size,
     }
 
     int ret = elf_load_common(task, fd, segs, nsegs, img);
-    kfree(segs);
 
-    if (ret == 0)
+    if (ret == 0) {
+        uint32_t ph_end = ehdr.e_phoff +
+                          (uint32_t)ehdr.e_phnum * ehdr.e_phentsize;
+
         img->entry = ehdr.e_entry;
+        img->phent = ehdr.e_phentsize;
+        img->phnum = ehdr.e_phnum;
+        img->phdr  = 0;
+
+        /* AT_PHDR must point at the program-header table as mapped in the
+         * process image.  Usually it is part of the first PT_LOAD. */
+        for (uint32_t i = 0; i < nsegs; i++) {
+            if (ehdr.e_phoff >= segs[i].offset &&
+                ph_end <= segs[i].offset + segs[i].filesz) {
+                img->phdr = segs[i].vaddr +
+                            (ehdr.e_phoff - segs[i].offset);
+                break;
+            }
+        }
+    }
+
+    kfree(segs);
     return ret;
 }
 

@@ -36,6 +36,7 @@ set(CRT_LIBC_SOURCES
     libc/process/exec.c
     libc/process/getopt.c
     libc/misc.c
+    libc/compiler_rt.c
     syscall.c
 )
 list(TRANSFORM CRT_LIBC_SOURCES PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/)

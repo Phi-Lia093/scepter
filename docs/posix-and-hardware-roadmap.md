@@ -1,4 +1,12 @@
 # Scepter: POSIX and 32-bit-era hardware roadmap
+> **Decision update (2026-12-27):** The userspace and CPU decisions in this
+> document have been superseded by
+> [the musl/CPU migration plan](musl-cpu-migration-plan.md). In particular, the
+> 386 is rejected at boot, the minimum is a 486 (including 486SX/no-FPU boot),
+> musl 1.2.6 time64 with dynamic linking is the first milestone, and the
+> Scepter-private userspace ABI is retired. The device/hardware survey and
+> later hardware phases remain useful background.
+
 **Assessment date:** 2026-12-27  
 **Scope:** the current i386/i686 tree in this repository.  
 **Goal assessed:** make Scepter usable as a POSIX system and let it boot and run on a broad range of 32-bit-era PC hardware.

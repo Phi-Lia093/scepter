@@ -6,6 +6,7 @@
 #include "kernel/syscall.h"
 #include "kernel/sched.h"
 #include "kernel/exec.h"
+#include "kernel/tls.h"
 #include "cpu.h"
 #include "paging.h"
 #include "timer.h"
@@ -17,6 +18,8 @@
 #include "lib/printk.h"
 #include "errno.h"
 #include "lib/string.h"
+#include "linux/auxvec.h"
+#include "driver/char/random.h"
 
 /* ============================================================================
  * Process Termination (exit)
@@ -206,6 +209,11 @@ int sys_fork(registers_t *regs)
     memcpy(child->rlimit_cur, parent->rlimit_cur, sizeof(child->rlimit_cur));
     memcpy(child->rlimit_max, parent->rlimit_max, sizeof(child->rlimit_max));
     child->cleartid = 0;
+    child->tls_base = parent->tls_base;
+    child->tls_limit = parent->tls_limit;
+    child->tls_access = parent->tls_access;
+    child->tls_gran = parent->tls_gran;
+    child->tls_valid = parent->tls_valid;
     child->itimer_remaining = 0;
     child->itimer_interval  = 0;
     child->vtimer_remaining = 0;
@@ -535,26 +543,31 @@ int copy_exec_strings(char **user_ptrs, exec_strings_t *out)
 }
 
 /**
- * setup_initial_stack - Build the argc/argv[]/envp[]/strings block for a
- * new process image on its fresh user stack.
+ * setup_initial_stack - Build the Linux-style initial process stack:
+ * argc, argv[], envp[], auxv[], strings and AT_RANDOM bytes.
  *
- * Layout (low → high addresses):
+ * Layout (low -> high addresses):
  *   [esp]        argc
  *   [esp+4]      argv[0..argc-1]
  *   ...          NULL
  *   ...          envp[0..envc-1]
  *   ...          NULL
- *   [top-str]    argv strings + envp strings (packed at the very top)
+ *   ...          auxv type/value pairs, terminated by AT_NULL
+ *   [top-16]     16 random bytes (AT_RANDOM)
+ *   [top-str]    argv strings + envp strings
  *
- * @param stack_pages Direct-mapped base of the 2-page stack allocation
- * @param stack_vaddr User virtual address of stack_pages (0xBFFFE000)
+ * @param stack_pages Direct-mapped base of the stack allocation
+ * @param stack_vaddr User virtual address of stack_pages
  * @param argv        Kernel argv table (count >= 1)
  * @param envp        Kernel envp table (may be empty)
+ * @param task        Task whose credentials go into auxv
+ * @param img         Loaded image metadata for AT_PHDR/PHNUM/ENTRY
  * @param esp         Out: initial user ESP pointing at argc
  * @return 0 on success, -1 if the block does not fit
  */
 int setup_initial_stack(void *stack_pages, uintptr_t stack_vaddr,
                         exec_strings_t *argv, exec_strings_t *envp,
+                        struct task_struct *task, const exec_image_t *img,
                         uintptr_t *esp)
 {
     uint32_t argc = argv ? argv->count : 0;
@@ -562,30 +575,41 @@ int setup_initial_stack(void *stack_pages, uintptr_t stack_vaddr,
     uint32_t argv_len = argv ? argv->data_len : 0;
     uint32_t envp_len = envp ? envp->data_len : 0;
 
+    /* 16 concrete auxv pairs plus the terminating AT_NULL pair. */
+    enum { AUX_PAIRS = 16 };
+    uint32_t aux_slots = (AUX_PAIRS + 1) * 2;
+    uint32_t rand_bytes = 16;
     uint32_t str_bytes = argv_len + envp_len;
-    /* Slots: argc + argv[0..argc-1] + argv-NULL + envp[0..envc-1] + envp-NULL
-     *       = 1 + argc + 1 + envc + 1 = argc + envc + 3 slots.
-     * Each slot is one 32-bit user-space pointer. */
-    uint32_t ptr_bytes = (uint32_t)sizeof(uintptr_t) * (argc + envc + 3);
+    uint32_t ptr_bytes = (uint32_t)sizeof(uintptr_t) *
+                         (argc + envc + 3 + aux_slots);
 
     /* Must fit inside the 8KB (2-page) stack mapping */
-    if (str_bytes + ptr_bytes + 16 > 8192)
+    if (str_bytes + rand_bytes + ptr_bytes + 16 > 8192)
         return -1;
 
     uintptr_t top = USER_STACK_TOP;            /* user stack top, exclusive */
-    uintptr_t str_va = top - str_bytes;        /* strings at the top        */
-    uintptr_t esp0  = (str_va - ptr_bytes) & ~(uintptr_t)15U; /* ptr block */
+    uintptr_t rand_va = top - rand_bytes;      /* 16 bytes for AT_RANDOM     */
+    uintptr_t str_va = rand_va - str_bytes;    /* packed strings             */
+    uintptr_t esp0  = (str_va - ptr_bytes) & ~(uintptr_t)15U;
+    uintptr_t argv0_va = 0;
+    uint8_t random_bytes[16];
+
+    if (argc && argv && argv->ptrs[0])
+        argv0_va = str_va + (uintptr_t)(argv->ptrs[0] - argv->data);
+
+    random_get_bytes(random_bytes, sizeof(random_bytes));
 
     char *direct = (char *)stack_pages;
 
-    /* Pack the strings (via the direct map) */
+    /* Pack the strings and random bytes (via the direct map). */
     if (argv_len)
         memcpy(direct + (str_va - stack_vaddr), argv->data, argv_len);
     if (envp_len)
         memcpy(direct + (str_va - stack_vaddr) + argv_len,
                envp->data, envp_len);
+    memcpy(direct + (rand_va - stack_vaddr), random_bytes, rand_bytes);
 
-    /* Build the pointer block (32-bit slots) */
+    /* Build the pointer block (32-bit slots). */
     uintptr_t *q = (uintptr_t *)(direct + (esp0 - stack_vaddr));
     uint32_t idx = 0;
     q[idx++] = (uintptr_t)argc;
@@ -596,6 +620,29 @@ int setup_initial_stack(void *stack_pages, uintptr_t stack_vaddr,
         q[idx++] = str_va + argv_len +
                    (uintptr_t)(envp->ptrs[i] - envp->data);
     q[idx++] = 0;                    /* envp NULL terminator */
+
+#define AUX_PUT(type, value) do { q[idx++] = (uintptr_t)(type); \
+                                  q[idx++] = (uintptr_t)(value); } while (0)
+
+    AUX_PUT(AT_PHDR,   img ? img->phdr : 0);
+    AUX_PUT(AT_PHENT,  img ? img->phent : 0);
+    AUX_PUT(AT_PHNUM,  img ? img->phnum : 0);
+    AUX_PUT(AT_PAGESZ, 4096);
+    AUX_PUT(AT_BASE,   0);
+    AUX_PUT(AT_FLAGS,  0);
+    AUX_PUT(AT_ENTRY,  img ? img->entry : 0);
+    AUX_PUT(AT_UID,    task ? task->uid : 0);
+    AUX_PUT(AT_EUID,   task ? task->euid : 0);
+    AUX_PUT(AT_GID,    task ? task->gid : 0);
+    AUX_PUT(AT_EGID,   task ? task->egid : 0);
+    AUX_PUT(AT_HWCAP,  0);
+    AUX_PUT(AT_CLKTCK, 100);
+    AUX_PUT(AT_SECURE, 0);
+    AUX_PUT(AT_RANDOM, rand_va);
+    AUX_PUT(AT_EXECFN, argv0_va);
+    AUX_PUT(AT_NULL,   0);
+
+#undef AUX_PUT
 
     if (esp)
         *esp = esp0;
@@ -734,6 +781,15 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     task->stop_sig   = 0;
     task->stop_reported = 0;
     task->continued  = 0;
+
+    /* A new image starts without the old program's TLS descriptor.  musl will
+     * install its own with set_thread_area during startup. */
+    task->tls_base = 0;
+    task->tls_limit = 0;
+    task->tls_access = 0;
+    task->tls_gran = 0;
+    task->tls_valid = false;
+    tls_switch(task);
     
     /* Load the new image (ELF or legacy flat).  The loader maps all
      * pages/segments and creates the code VMAs. */
@@ -776,7 +832,7 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     /* Build the argc/argv/envp block on the new stack and jump to userspace */
     uintptr_t user_esp;
     if (setup_initial_stack(stack_pages, stack_vaddr, &argv, &envp,
-                            &user_esp) < 0) {
+                            task, &img, &user_esp) < 0) {
         printk("[EXEC] Initial stack too small for argv/envp\n");
         return -E2BIG;
     }
