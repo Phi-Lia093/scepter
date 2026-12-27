@@ -35,7 +35,8 @@
 #define SYS_LCHOWN  16   /* Change owner of a symlink (no follow) */
 
 /* ---- Misc syscalls (19..34) ---- */
-#define SYS_LSEEK   19   /* Reposition file offset */
+#define SYS_LSEEK   19   /* Reposition file offset (legacy 32-bit) */
+#define SYS_LLSEEK  140  /* Linux i386 64-bit lseek result */
 #define SYS_GETPID  20   /* Get process ID */
 #define SYS_MOUNT   21   /* Mount a filesystem */
 #define SYS_UMOUNT  22   /* Unmount a filesystem */
@@ -46,7 +47,8 @@
 #define SYS_NICE    34   /* Adjust the calling process's priority */
 
 /* ---- Signals / time / memory (35..60) ---- */
-#define SYS_NANOSLEEP 35  /* Sleep for specified time (PIT tick based) */
+#define SYS_NANOSLEEP 35  /* Sleep for specified time (legacy private number) */
+#define SYS_NANOSLEEP_LINUX 162  /* Linux i386 nanosleep(2) */
 #define SYS_SYNC    36   /* Flush all pending disk writes */
 #define SYS_KILL    37   /* Send a signal to a process */
 #define SYS_RENAME  38   /* Rename / move a file or directory */
@@ -61,6 +63,12 @@
 #define SYS_SIGNAL  48   /* Install a signal handler */
 #define SYS_GETEUID 49   /* Get effective user id */
 #define SYS_GETEGID 50   /* Get effective group id */
+
+/* Linux i386 32-bit identity compatibility calls. */
+#define SYS_GETUID32  199
+#define SYS_GETGID32  200
+#define SYS_GETEUID32 201
+#define SYS_GETEGID32 202
 #define SYS_UMOUNT2 52   /* Unmount with flags */
 #define SYS_IOCTL   54   /* I/O control */
 #define SYS_FCNTL   55   /* File control (fcntl) */
@@ -107,8 +115,8 @@
 #define SYS_SETPRIORITY 97  /* Set scheduling priority (nice) */
 
 /* ---- Filesystem stats (99..100) ---- */
-#define SYS_STATFS   99     /* Get filesystem statistics by path */
-#define SYS_FSTATFS  100    /* Get filesystem statistics by fd */
+#define SYS_STATFS   99     /* Get filesystem statistics by path (legacy) */
+#define SYS_FSTATFS  100    /* Get filesystem statistics by fd (legacy) */
 
 /* ---- Timers / stat (104..108) ---- */
 #define SYS_SETITIMER 104   /* Set an interval timer */
@@ -181,6 +189,10 @@
 #define SYS_FSTAT64   197
 #define SYS_GETDENTS64 220
 
+/* ---- Linux i386 statfs64 (Linux i386 ABI 268..269) ---- */
+#define SYS_STATFS64  268
+#define SYS_FSTATFS64 269
+
 /* ---- Linux i386 *at family ---- */
 #define SYS_OPENAT    295
 #define SYS_FSTATAT64 300
@@ -212,6 +224,15 @@
 #define SYS_CLOCK_GETTIME 265
 #define SYS_CLOCK_GETRES 266
 #define SYS_CLOCK_NANOSLEEP 267
+
+/* ---- Linux i386 time64 clock calls ---- */
+#define SYS_CLOCK_GETTIME64 403
+#define SYS_CLOCK_GETRES_TIME64 406
+#define SYS_CLOCK_NANOSLEEP_TIME64 407
+
+/* ---- Linux i386 utimensat ---- */
+#define SYS_UTIMENSAT 320
+#define SYS_UTIMENSAT_TIME64 412
 
 /* ---- tgkill / utimes (270..271) ---- */
 #define SYS_TGKILL   270    /* Kill a thread (same as kill without threads) */

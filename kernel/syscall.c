@@ -12,6 +12,7 @@
 #include "linux/fcntl.h"
 #include "linux/stat.h"
 #include "linux/mman.h"
+#include "linux/time.h"
 #include "mm/vma.h"
 #include "paging.h"
 #include "mm/slab.h"
@@ -291,6 +292,24 @@ static int sys_lseek(int fd, int32_t offset, int whence)
     return r;
 }
 
+static int sys_llseek(int fd, uint32_t off_hi, uint32_t off_lo,
+                      int64_t *user_result, int whence)
+{
+    if (off_hi != 0)
+        return -EINVAL;
+    if (!valid_user_pointer(user_result, sizeof(int64_t)))
+        return -EFAULT;
+
+    int r = fs_seek(fd, (int32_t)off_lo, whence);
+    if (r < 0)
+        return -EINVAL;
+
+    int64_t result = (int64_t)r;
+    if (copy_to_user(user_result, &result, sizeof(result)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
 /**
  * sys_getcwd - Get current working directory
  * @param user_buf User buffer to store path
@@ -502,6 +521,52 @@ static int sys_statx(int dirfd, const char *user_path, int flags,
 
     linux_statx_from_stat(&stx, &st);
     if (copy_to_user(user_stat, &stx, sizeof(stx)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+static int sys_statfs64(const char *user_path, size_t size,
+                        struct linux_statfs64 *user_buf)
+{
+    char kernel_path[256];
+    fs_statfs_t sb;
+    struct linux_statfs64 lsb;
+
+    if (size < sizeof(lsb))
+        return -EINVAL;
+    if (!user_buf || !valid_user_pointer(user_buf, sizeof(lsb)))
+        return -EFAULT;
+
+    int r = copy_path_from_user_errno(user_path, kernel_path,
+                                      sizeof(kernel_path));
+    if (r < 0)
+        return r;
+
+    if (fs_statfs(kernel_path, &sb) < 0)
+        return -ENOENT;
+
+    linux_statfs64_from_statfs(&lsb, &sb);
+    if (copy_to_user(user_buf, &lsb, sizeof(lsb)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+static int sys_fstatfs64(int fd, size_t size,
+                         struct linux_statfs64 *user_buf)
+{
+    fs_statfs_t sb;
+    struct linux_statfs64 lsb;
+
+    if (size < sizeof(lsb))
+        return -EINVAL;
+    if (!user_buf || !valid_user_pointer(user_buf, sizeof(lsb)))
+        return -EFAULT;
+
+    if (fs_fstatfs(fd, &sb) < 0)
+        return -EBADF;
+
+    linux_statfs64_from_statfs(&lsb, &sb);
+    if (copy_to_user(user_buf, &lsb, sizeof(lsb)) < 0)
         return -EFAULT;
     return 0;
 }
@@ -1510,56 +1575,105 @@ static uint32_t timespec_to_ticks(int32_t sec, int32_t nsec)
     return t;
 }
 
+static int clock_gettime_core(int clockid, timespec_t *ts)
+{
+    uint32_t ticks = timer_get_ticks();
+
+    switch (clockid) {
+        case CLOCK_REALTIME:
+            ticks_to_timespec(&ts->tv_sec, &ts->tv_nsec, ticks);
+            ts->tv_sec += (int32_t)rtc_get_boot_unix_time();
+            return 0;
+        case CLOCK_MONOTONIC:
+            ticks_to_timespec(&ts->tv_sec, &ts->tv_nsec, ticks);
+            return 0;
+        case CLOCK_PROCESS_CPUTIME_ID:
+            ticks = current->uticks + current->sticks;
+            ticks_to_timespec(&ts->tv_sec, &ts->tv_nsec, ticks);
+            return 0;
+        default:
+            return -EINVAL;
+    }
+}
+
 static int sys_clock_gettime(int clockid, timespec_t *user_ts)
 {
     if (!valid_user_pointer(user_ts, sizeof(timespec_t)))
         return -EFAULT;
 
     timespec_t ts;
-    uint32_t ticks = timer_get_ticks();
+    int r = clock_gettime_core(clockid, &ts);
+    if (r < 0)
+        return r;
 
-    switch (clockid) {
-        case CLOCK_REALTIME: {
-            /* Wall clock = boot time + uptime.  Compute separately to
-             * avoid overflowing 32-bit ticks with boot_time * 100. */
-            ticks_to_timespec(&ts.tv_sec, &ts.tv_nsec, ticks);
-            ts.tv_sec += (int32_t)rtc_get_boot_unix_time();
-            if (copy_to_user(user_ts, &ts, sizeof(timespec_t)) < 0)
-                return -EFAULT;
-            return 0;
-        }
-        case CLOCK_MONOTONIC:
-            break;
-        case CLOCK_PROCESS_CPUTIME_ID:
-            ticks = current->uticks + current->sticks;
-            break;
-        default:
-            return -EINVAL;
-    }
-
-    ticks_to_timespec(&ts.tv_sec, &ts.tv_nsec, ticks);
     if (copy_to_user(user_ts, &ts, sizeof(timespec_t)) < 0)
         return -EFAULT;
     return 0;
 }
 
-static int sys_clock_getres(int clockid, timespec_t *user_ts)
+static int sys_clock_gettime64(int clockid,
+                               struct linux_timespec64 *user_ts)
 {
-    timespec_t ts = { 0, 10000000 };   /* 10 ms resolution */
+    if (!valid_user_pointer(user_ts, sizeof(*user_ts)))
+        return -EFAULT;
 
+    timespec_t ts;
+    int r = clock_gettime_core(clockid, &ts);
+    if (r < 0)
+        return r;
+
+    struct linux_timespec64 out;
+    out.tv_sec = (int64_t)ts.tv_sec;
+    out.tv_nsec = (int64_t)ts.tv_nsec;
+    if (copy_to_user(user_ts, &out, sizeof(out)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+static int clock_getres_core(int clockid, timespec_t *ts)
+{
     switch (clockid) {
         case CLOCK_REALTIME:
         case CLOCK_MONOTONIC:
         case CLOCK_PROCESS_CPUTIME_ID:
-            break;
+            *ts = (timespec_t){ 0, 10000000 };
+            return 0;
         default:
             return -EINVAL;
     }
+}
+
+static int sys_clock_getres(int clockid, timespec_t *user_ts)
+{
+    timespec_t ts;
+    int r = clock_getres_core(clockid, &ts);
+    if (r < 0)
+        return r;
 
     if (user_ts) {
         if (!valid_user_pointer(user_ts, sizeof(timespec_t)))
             return -EFAULT;
         if (copy_to_user(user_ts, &ts, sizeof(timespec_t)) < 0)
+            return -EFAULT;
+    }
+    return 0;
+}
+
+static int sys_clock_getres_time64(int clockid,
+                                   struct linux_timespec64 *user_ts)
+{
+    timespec_t ts;
+    int r = clock_getres_core(clockid, &ts);
+    if (r < 0)
+        return r;
+
+    if (user_ts) {
+        struct linux_timespec64 out;
+        out.tv_sec = (int64_t)ts.tv_sec;
+        out.tv_nsec = (int64_t)ts.tv_nsec;
+        if (!valid_user_pointer(user_ts, sizeof(out)))
+            return -EFAULT;
+        if (copy_to_user(user_ts, &out, sizeof(out)) < 0)
             return -EFAULT;
     }
     return 0;
@@ -1783,6 +1897,46 @@ static int sys_utime(const char *user_path, struct utimbuf_k *user_times)
     return 0;
 }
 
+static int sys_utimensat(int dirfd, const char *user_path, void *user_times,
+                         int flags)
+{
+    char path[MAX_PATH_LEN];
+    uint32_t now = (uint32_t)rtc_get_boot_unix_time() +
+                   timer_get_ticks() / 100;
+    uint32_t atime, mtime;
+
+    int r = copy_path_from_user_errno(user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    if (path[0] == '\0')
+        return -ENOENT;
+    if (path[0] != '/' && dirfd != LINUX_AT_FDCWD)
+        return -ENOSYS;
+
+    if (user_times) {
+        struct linux_timespec32 ts[2];
+        if (!valid_user_pointer(user_times, sizeof(ts)))
+            return -EFAULT;
+        if (copy_from_user(&ts, user_times, sizeof(ts)) < 0)
+            return -EFAULT;
+        atime = (ts[0].tv_nsec == LINUX_UTIME_NOW ||
+                 ts[0].tv_nsec == LINUX_UTIME_OMIT)
+                    ? now : (uint32_t)ts[0].tv_sec;
+        mtime = (ts[1].tv_nsec == LINUX_UTIME_NOW ||
+                 ts[1].tv_nsec == LINUX_UTIME_OMIT)
+                    ? now : (uint32_t)ts[1].tv_sec;
+    } else {
+        atime = mtime = now;
+    }
+
+    (void)flags;
+    if (fs_access_perm(path, 2) < 0)
+        return -EACCES;
+    if (fs_utime(path, atime, mtime) < 0)
+        return -ENOENT;
+    return 0;
+}
+
 /* ============================================================================
  * System Call Dispatcher
  * ============================================================================ */
@@ -1850,6 +2004,10 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_LSEEK:
             return sys_lseek((int)arg1, (int32_t)arg2, (int)arg3);
 
+        case SYS_LLSEEK:
+            return sys_llseek((int)arg1, arg2, arg3,
+                              (int64_t *)arg4, (int)arg5);
+
         case SYS_GETPID:
             return sys_getpid();
 
@@ -1865,6 +2023,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_setuid(arg1);
 
         case SYS_GETUID:
+        case SYS_GETUID32:
             return sys_getuid();
 
         case SYS_ALARM:
@@ -1877,6 +2036,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_nice((int)arg1);
 
         case SYS_NANOSLEEP:
+        case SYS_NANOSLEEP_LINUX:
             return sys_nanosleep((timespec_t *)arg1, (timespec_t *)arg2);
 
         case SYS_SYNC:
@@ -1910,15 +2070,18 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_setgid(arg1);
 
         case SYS_GETGID:
+        case SYS_GETGID32:
             return sys_getgid();
 
         case SYS_SIGNAL:
             return sys_signal((int)arg1, (uint32_t)arg2);
 
         case SYS_GETEUID:
+        case SYS_GETEUID32:
             return sys_geteuid();
 
         case SYS_GETEGID:
+        case SYS_GETEGID32:
             return sys_getegid();
 
         case SYS_UMOUNT2:
@@ -2046,6 +2209,14 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_FSTATFS:
             return sys_fstatfs((int)arg1, (void *)arg2);
+
+        case SYS_STATFS64:
+            return sys_statfs64((const char *)arg1, (size_t)arg2,
+                                (struct linux_statfs64 *)arg3);
+
+        case SYS_FSTATFS64:
+            return sys_fstatfs64((int)arg1, (size_t)arg2,
+                                 (struct linux_statfs64 *)arg3);
 
         case SYS_SETITIMER:
             return sys_setitimer((int)arg1, (struct itimerval_k *)arg2,
@@ -2217,15 +2388,37 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_CLOCK_GETRES:
             return sys_clock_getres((int)arg1, (timespec_t *)arg2);
 
+        case SYS_CLOCK_GETTIME64:
+            return sys_clock_gettime64((int)arg1,
+                                       (struct linux_timespec64 *)arg2);
+
+        case SYS_CLOCK_GETRES_TIME64:
+            return sys_clock_getres_time64((int)arg1,
+                                           (struct linux_timespec64 *)arg2);
+
         case SYS_CLOCK_NANOSLEEP:
             return sys_clock_nanosleep((int)arg1, (int)arg2,
                                        (void *)arg3, (void *)arg4);
+
+        /* Time64 nanosleep is only needed for times beyond the 32-bit range;
+         * musl falls back to the 32-bit call on ENOSYS. */
+        case SYS_CLOCK_NANOSLEEP_TIME64:
+            return -ENOSYS;
 
         case SYS_TGKILL:
             return sys_tgkill((int)arg1, (int)arg2, (int)arg3);
 
         case SYS_UTIMES:
             return sys_utimes((const char *)arg1, (void *)arg2);
+
+        case SYS_UTIMENSAT:
+            return sys_utimensat((int)arg1, (const char *)arg2,
+                                 (void *)arg3, (int)arg4);
+
+        /* Time64 utimensat is only needed for post-2038 timestamps; let musl
+         * use the 32-bit utimensat path for normal timestamps. */
+        case SYS_UTIMENSAT_TIME64:
+            return -ENOSYS;
 
         case SYS_SYNCFS:
             return sys_syncfs((int)arg1);

@@ -124,6 +124,25 @@ void linux_statx_from_stat(struct linux_statx *dst, const stat_t *src)
     dst->stx_ctime.tv_sec = src->ctime;
 }
 
+void linux_statfs64_from_statfs(struct linux_statfs64 *dst,
+                                const fs_statfs_t *src)
+{
+    if (!dst || !src)
+        return;
+
+    memset(dst, 0, sizeof(*dst));
+    dst->f_type = src->f_type;
+    dst->f_bsize = src->f_bsize;
+    dst->f_blocks = src->f_blocks;
+    dst->f_bfree = src->f_bfree;
+    dst->f_bavail = src->f_bavail;
+    dst->f_files = src->f_files;
+    dst->f_ffree = src->f_ffree;
+    dst->f_fsid.__val[0] = (int32_t)src->f_fsid;
+    dst->f_namelen = src->f_namelen;
+    dst->f_frsize = src->f_frsize;
+}
+
 int linux_dtype_from_vfs(int vfs_type)
 {
     switch (vfs_type) {
