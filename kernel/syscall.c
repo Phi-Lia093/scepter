@@ -1483,7 +1483,7 @@ static int sys_readlink(const char *user_path, char *user_buf, size_t bufsize)
     int r = fs_readlink(path, kbuf, n);
     if (r < 0)
         return -EINVAL;
-    if (copy_to_user(user_buf, kbuf, (size_t)r + 1) < 0)
+    if (copy_to_user(user_buf, kbuf, (size_t)r) < 0)
         return -EFAULT;
     return r;
 }
@@ -1938,6 +1938,144 @@ static int sys_utimensat(int dirfd, const char *user_path, void *user_times,
 }
 
 /* ============================================================================
+ * Linux *at path calls
+ *
+ * The current VFS resolves absolute paths and AT_FDCWD relative paths.  For
+ * a relative path through a directory fd the syscalls return -ENOSYS rather
+ * than silently resolving it against the wrong directory.
+ * ============================================================================ */
+
+static int at_path_ok(int dirfd, const char *user_path, char *out, size_t n)
+{
+    int r = copy_path_from_user_errno(user_path, out, n);
+    if (r < 0)
+        return r;
+    if (out[0] == '\0')
+        return -ENOENT;
+    if (out[0] != '/' && dirfd != LINUX_AT_FDCWD)
+        return -ENOSYS;
+    return 0;
+}
+
+static int sys_openat(int dirfd, const char *user_path, int flags,
+                      uint32_t mode)
+{
+    char path[MAX_PATH_LEN];
+    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    return sys_open(user_path, flags, mode);
+}
+
+static int sys_mkdirat(int dirfd, const char *user_path, uint32_t mode)
+{
+    char path[MAX_PATH_LEN];
+    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    return sys_mkdir(user_path, mode);
+}
+
+static int sys_fchownat(int dirfd, const char *user_path, uint32_t uid,
+                        uint32_t gid, int flags)
+{
+    char path[MAX_PATH_LEN];
+    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    (void)flags;
+    return sys_chown(user_path, uid, gid);
+}
+
+static int sys_unlinkat(int dirfd, const char *user_path, int flags)
+{
+    char path[MAX_PATH_LEN];
+    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    if (flags & LINUX_AT_REMOVEDIR)
+        return sys_rmdir(user_path);
+    return sys_unlink(user_path);
+}
+
+static int sys_renameat(int olddirfd, const char *user_old,
+                        int newdirfd, const char *user_new)
+{
+    char oldp[MAX_PATH_LEN], newp[MAX_PATH_LEN];
+    int r = at_path_ok(olddirfd, user_old, oldp, sizeof(oldp));
+    if (r < 0)
+        return r;
+    r = at_path_ok(newdirfd, user_new, newp, sizeof(newp));
+    if (r < 0)
+        return r;
+    return sys_rename(user_old, user_new);
+}
+
+static int sys_renameat2(int olddirfd, const char *user_old,
+                         int newdirfd, const char *user_new, int flags)
+{
+    if (flags != 0)
+        return -EINVAL;
+    return sys_renameat(olddirfd, user_old, newdirfd, user_new);
+}
+
+static int sys_linkat(int olddirfd, const char *user_old,
+                      int newdirfd, const char *user_new, int flags)
+{
+    char oldp[MAX_PATH_LEN], newp[MAX_PATH_LEN];
+    int r = at_path_ok(olddirfd, user_old, oldp, sizeof(oldp));
+    if (r < 0)
+        return r;
+    r = at_path_ok(newdirfd, user_new, newp, sizeof(newp));
+    if (r < 0)
+        return r;
+    (void)flags;
+    return sys_link(user_old, user_new);
+}
+
+static int sys_symlinkat(const char *user_target, int newdirfd,
+                         const char *user_path)
+{
+    char path[MAX_PATH_LEN];
+    int r = at_path_ok(newdirfd, user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    return sys_symlink(user_target, user_path);
+}
+
+static int sys_readlinkat(int dirfd, const char *user_path, char *user_buf,
+                          size_t bufsize)
+{
+    char path[MAX_PATH_LEN];
+    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    return sys_readlink(user_path, user_buf, bufsize);
+}
+
+static int sys_fchmodat(int dirfd, const char *user_path, uint32_t mode,
+                        int flags)
+{
+    char path[MAX_PATH_LEN];
+    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    (void)flags;
+    return sys_chmod(user_path, mode);
+}
+
+static int sys_faccessat(int dirfd, const char *user_path, int mode,
+                         int flags)
+{
+    char path[MAX_PATH_LEN];
+    int r = at_path_ok(dirfd, user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    (void)flags;
+    return sys_access(user_path, mode);
+}
+
+/* ============================================================================
  * System Call Dispatcher
  * ============================================================================ */
 
@@ -2252,6 +2390,48 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_FSTATAT64:
             return sys_fstatat64((int)arg1, (const char *)arg2,
                                  (struct linux_stat64 *)arg3, (int)arg4);
+
+        case SYS_OPENAT:
+            return sys_openat((int)arg1, (const char *)arg2, (int)arg3,
+                              (uint32_t)arg4);
+
+        case SYS_MKDIRAT:
+            return sys_mkdirat((int)arg1, (const char *)arg2, (uint32_t)arg3);
+
+        case SYS_FCHOWNAT:
+            return sys_fchownat((int)arg1, (const char *)arg2, arg3, arg4,
+                                (int)arg5);
+
+        case SYS_UNLINKAT:
+            return sys_unlinkat((int)arg1, (const char *)arg2, (int)arg3);
+
+        case SYS_RENAMEAT:
+            return sys_renameat((int)arg1, (const char *)arg2, (int)arg3,
+                                (const char *)arg4);
+
+        case SYS_RENAMEAT2:
+            return sys_renameat2((int)arg1, (const char *)arg2, (int)arg3,
+                                 (const char *)arg4, (int)arg5);
+
+        case SYS_LINKAT:
+            return sys_linkat((int)arg1, (const char *)arg2, (int)arg3,
+                              (const char *)arg4, (int)arg5);
+
+        case SYS_SYMLINKAT:
+            return sys_symlinkat((const char *)arg1, (int)arg2,
+                                 (const char *)arg3);
+
+        case SYS_READLINKAT:
+            return sys_readlinkat((int)arg1, (const char *)arg2,
+                                  (char *)arg3, (size_t)arg4);
+
+        case SYS_FCHMODAT:
+            return sys_fchmodat((int)arg1, (const char *)arg2,
+                                (uint32_t)arg3, (int)arg4);
+
+        case SYS_FACCESSAT:
+            return sys_faccessat((int)arg1, (const char *)arg2, (int)arg3,
+                                 (int)arg4);
 
         case SYS_STATX:
             return sys_statx((int)arg1, (const char *)arg2, (int)arg3,

@@ -195,7 +195,19 @@
 
 /* ---- Linux i386 *at family ---- */
 #define SYS_OPENAT    295
+#define SYS_MKDIRAT   296
+#define SYS_MKNODAT   297
+#define SYS_FCHOWNAT  298
+#define SYS_FUTIMESAT 299
 #define SYS_FSTATAT64 300
+#define SYS_UNLINKAT  301
+#define SYS_RENAMEAT  302
+#define SYS_LINKAT    303
+#define SYS_SYMLINKAT 304
+#define SYS_READLINKAT 305
+#define SYS_FCHMODAT  306
+#define SYS_FACCESSAT 307
+#define SYS_RENAMEAT2 353
 
 /* ---- statx (Linux i386 ABI 383); currently falls back to stat64 ---- */
 #define SYS_STATX     383
@@ -249,7 +261,7 @@
 #define SYS_CHOWN     182
 
 /* ---- syncfs (306) ---- */
-#define SYS_SYNCFS   306
+#define SYS_SYNCFS   344
 
 /* ---- getcpu (318) ---- */
 #define SYS_GETCPU   318

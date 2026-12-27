@@ -168,6 +168,15 @@ win.
   A dynamic musl test passed a signal on an alternate stack, a blocked pending
   signal, and `sigsuspend` delivering an already-pending signal (handler ran,
   `sigsuspend` returned `EINTR`).
+- Linux i386 `openat`, `mkdirat`, `fchownat`, `unlinkat`, `renameat`,
+  `renameat2`, `linkat`, `symlinkat`, `readlinkat`, `fchmodat` and `faccessat`
+  are implemented for absolute paths and `AT_FDCWD` relative paths. Relative
+  paths through another directory fd still return `ENOSYS`. A dynamic musl
+  test passed directory creation, file creation, access/chmod/chown, rename,
+  hard and symbolic links, readlink, fstatat and unlink/rmdir. This also fixed
+  readlink returning the byte count instead of success and ext2 fast-symlink
+  truncation/unlink, which had been treating target bytes in `i_block[]` as
+  block pointers.
 
 ### 2.2 Not done yet
 
@@ -177,8 +186,9 @@ win.
 - Some time64 compatibility calls (`clock_nanosleep_time64`,
   `utimensat_time64`) are stubs that return `ENOSYS`; normal values use the
   32-bit fallback. They need real implementations for post-2038 timestamps.
-- Linux `openat`/`*at`, `rt_sigtimedwait`/`sigwaitinfo` and many other Linux
-  syscalls are still missing or use private numbers.
+- Relative `*at` resolution through a non-`AT_FDCWD` directory fd, `mknodat`,
+  `futimesat`, `rt_sigtimedwait`/`sigwaitinfo` and many other Linux syscalls
+  are still missing or use private numbers.
 - `SA_RESTART` is accepted but interrupted syscalls still return `EINTR`; there
   is no signal-driven syscall restart path yet.
 - Syscall failure paths for signal delivery (`rt_sigreturn` with a malformed
@@ -523,8 +533,9 @@ current `init`/coreutils.
 
 ## 8. Immediate next actions
 
-1. Finish the remaining Linux ABI: `openat`/`*at` paths, `rt_sigtimedwait`,
-   and foreground-process-group/controlling-terminal tty semantics.
+1. Finish the remaining Linux ABI: `rt_sigtimedwait`, relative `*at` through a
+   directory fd, and foreground-process-group/controlling-terminal tty
+   semantics.
 2. Harden file-backed VMA lifetime and test additional shared libraries beyond
    the interpreter/libc. Verify `MAP_FIXED` and partial `munmap` under that use.
 3. Remove the legacy private syscall numbers from the kernel dispatcher now

@@ -913,7 +913,7 @@ static int ext2_vfs_readlink(void *fs_private, const char *path,
             return -1;
     }
     buf[len] = '\0';
-    return 0;
+    return (int)len;   /* Linux readlink semantics: byte count, no terminator */
 }
 
 /* ============================================================================

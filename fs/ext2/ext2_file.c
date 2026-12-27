@@ -142,6 +142,19 @@ int ext2_truncate_file(ext2_fs_info_t *fs, uint32_t ino,
                        struct ext2_inode *inode, uint32_t new_size)
 {
     (void)ino;   /* block freeing is driven purely by the pointer tree */
+
+    /* Fast symlinks store target bytes in i_block[].  Those words are not
+     * block pointers, so truncating/unlinking one must not free them. */
+    if (EXT2_ISLNK(inode->i_mode) && inode->i_size <= 60 &&
+        inode->i_blocks == 0) {
+        if (new_size == 0)
+            memset(inode->i_block, 0, sizeof(inode->i_block));
+        inode->i_size = new_size;
+        inode->i_mtime = rtc_get_unix_time();
+        inode->i_ctime = inode->i_mtime;
+        return 0;
+    }
+
     uint32_t old_blocks = (inode->i_size + fs->block_size - 1) / fs->block_size;
     uint32_t new_blocks = (new_size + fs->block_size - 1) / fs->block_size;
 
