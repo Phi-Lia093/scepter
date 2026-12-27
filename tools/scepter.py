@@ -361,15 +361,15 @@ def main() -> int:
     p_run.add_argument("--no-build", action="store_true",
                        help="boot the existing scepter.img without rebuilding")
     p_run.add_argument("--cmdline", default="",
-                       help="kernel command line for the boot control block")
+                       help="kernel command line for the bcb file")
     p_run.add_argument("--initramfs", default=None,
-                       help="optional raw initramfs blob for each slot")
+                       help="optional raw initramfs blob stored after kernel.img")
     p_run.add_argument("--force-chs", action="store_true",
                        help="test flag: force stage-2 CHS disk reads")
     p_run.add_argument("--force-e820", action="store_true",
                        help="test flag: force E801/AH=88 memory fallback")
     p_run.add_argument("--fresh", action="store_true",
-                       help="test flag: leave the control block unchanged by boots")
+                       help="historic test flag (no-op; kept for compatibility)")
     p_run.add_argument("--serial-console", action="store_true",
                        help="set cmdline 'console=ttyS0' (shell on the serial port; "
                             "output goes to build/serial.log)")
@@ -377,15 +377,15 @@ def main() -> int:
     sub.add_parser("all", help="build + image (same as no command)")
     p_image = sub.add_parser("image", help="build scepter.img from the current build")
     p_image.add_argument("--cmdline", default="",
-                         help="kernel command line written to the boot control block")
+                         help="kernel command line written to the bcb file")
     p_image.add_argument("--initramfs", default=None,
-                         help="optional raw initramfs blob stored after the kernel")
+                         help="optional raw initramfs blob stored after kernel.img")
     p_image.add_argument("--force-chs", action="store_true",
                          help="test flag: force stage-2 CHS disk reads")
     p_image.add_argument("--force-e820", action="store_true",
                          help="test flag: force E801/AH=88 memory fallback")
     p_image.add_argument("--fresh", action="store_true",
-                         help="test flag: leave the control block unchanged by boots")
+                         help="historic test flag (no-op; kept for compatibility)")
 
     args = ap.parse_args()
     cmd = args.command or "all"

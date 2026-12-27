@@ -61,12 +61,40 @@ The historical plan for this phase was:
 
 ### 5.2 Storage, install media and real VBE
 
-- Add ATA DMA and LBA48; add ATAPI CD-ROM, floppy and USB UHCI/OHCI mass storage.
-- Add kernel FAT32 and ISO9660, root discovery by UUID/label, and initramfs
-  consumption as appropriate.
-- Add El Torito/floppy/USB boot media and real VBE mode setting/fallback paths.
-- Provide read-only rescue/install media and an installer that can create an
-  ext2 root.
+**Status (2026-12-27): the storage/filesystem portion is implemented; boot
+media/installer work is deferred as requested.**
+
+- IDE/ATA is the default test and boot disk.  The ATA driver now supports
+  LBA48 and bus-master DMA (with PIO fallback), and detects ATAPI CD-ROM
+  devices; the CD is exposed as block device 16 and `/dev/cd0`, with 2048-byte
+  logical sectors translated to 512-byte block-layer sectors.  A PC 3.5"
+  1.44 MB floppy driver (drive A, DMA channel 2) exposes `/dev/fd0` as block
+  device 17.  AHCI is left in the tree unmodified and is not part of the
+  default test/boot disk path.
+- `fat` is a read-only FAT12/FAT16/FAT32 driver (fixed root or cluster-chain
+  root, 8.3 names, VFAT LFN, case-insensitive lookup, FAT12 packed entries,
+  exFAT rejected).  `iso9660` is a read-only basic ISO9660/PVD driver (no
+  Joliet/Rock Ridge, multi-extent or interleaved files).
+- Root discovery supports `root=UUID=...` and `root=LABEL=...` for ext2, FAT
+  and ISO9660 (and `root=/dev/...` for an explicit device); the BCB
+  `root_partition` remains the fallback.  Partitions are probed before raw
+  disks; ext2 UUIDs are canonical 16-byte UUID strings and FAT uses its
+  8-hex-digit volume serial formatted `XXXX-XXXX`.
+- The boot volume is a small filesystem (`bootfs`, type 0xDA) with exactly two
+  files, `bcb` and `kernel.img` (8 MiB fixed-size kernel image).  It is
+  mountable as `bootvol`; existing files can be overwritten in place for
+  self-kernel-update, but creating/deleting files, creating directories and
+  any size change are denied.  The boot sequence uses one kernel image: no
+  A/B slots or previous-good fallback; any validation/load error is a boot
+  failure.  The BCB (v2) records kernel length/CRC, command line, root
+  fallback and boot flags.
+- `tools/mkimage.py` builds the bootfs image and `tools/bootctl.py` installs
+  a new `kernel.img` (updating the BCB generation/CRC) or validates the boot
+  volume.  The hidden initramfs hand-off area is preserved but is not exposed
+  as a bootfs file.
+- Deferred (as requested): FAT write support, USB mass storage, El Torito,
+  floppy/CD install boot media, installer/rescue media, and a userland
+  self-update command.  ATA DMA is implemented for disks; ATAPI uses PIO.
 
 ### 5.3 POSIX sockets and networking
 

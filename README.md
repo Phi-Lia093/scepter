@@ -78,9 +78,10 @@ paused; `--no-build` boots the existing `scepter.img`.
 
 ### Serial console
 
-The kernel command line is stored in the raw Boot Control Block.  `--cmdline`
-writes it; `--serial-console` is shorthand for `console=ttyS0`.  A raw
-initramfs can be appended to each slot with `--initramfs`:
+The kernel command line is stored in the `bcb` file of the boot volume
+filesystem.  `--cmdline` writes it; `--serial-console` is shorthand for
+`console=ttyS0`.  A raw initramfs can be stored in the boot volume's hidden
+area after `kernel.img` with `--initramfs`:
 
 ```text
 python tools/scepter.py run --cmdline "console=ttyS0"
@@ -106,7 +107,7 @@ and the musl userland is built for i486.
 ```text
 boot/kernel.elf          kernel ELF32 (copied here by the kernel target)
 build/boot/stage1.bin    512-byte MBR boot sector
-build/boot/stage2.bin    raw BCB + ELF32/initramfs loader (16-bit code, < 16 KiB)
+build/boot/stage2.bin    bootfs + ELF32/initramfs loader (16-bit code, < 16 KiB)
 build/musl-root/init     dynamic musl init (PID 1)
 build/musl-root/bin/*    dynamic musl coreutils (including "[")
 build/musl-root/lib/*    musl interpreter and libc
@@ -136,8 +137,8 @@ volume and ext2 are written directly by the Python image builder.
 | --- | --- |
 | LBA 0 | MBR: stage 1 boot sector + partition table |
 | LBA 1..32 | stage 2 (raw, loaded by stage 1) |
-| partition 1, LBA 2048..22527 | raw boot volume, type `0xDA`: primary/backup BCB, slots A/B |
-| partition 2, LBA 22528..end | ext2 root filesystem: `/init`, `/bin/*`, … |
+| partition 1, LBA 2048..34815 | boot volume, type `0xDA`, 16 MiB `bootfs`: `bcb` and `kernel.img` |
+| partition 2, LBA 34816..end | ext2 root filesystem: `/init`, `/bin/*`, … |
 
 Boot sequence:
 
@@ -147,9 +148,10 @@ Boot sequence:
 3. Stage 2 (16-bit code, compiled with `clang -m16`) enables A20 and switches
    the data segments to flat 4 GiB "unreal mode" limits so 32-bit pointers can
    reach extended memory.  It reads the MBR, finds the `0xDA` boot volume,
-   validates the primary (or backup) 4 KiB Boot Control Block, selects the
-   active or previous-good slot, checks the kernel CRC32, loads the ELF32
-   segments, then loads and CRC-checks the optional initramfs.
+   reads the bootfs superblock and its two files (`bcb`, `kernel.img`),
+   validates the BCB CRC, checks the kernel CRC32, loads the ELF32 segments,
+   then loads and CRC-checks the optional initramfs.  There is one kernel
+   image and no A/B fallback; any error is reported as a boot failure.
 4. Each `PT_LOAD` segment is copied to its physical address (`p_paddr`,
    starting at `0x00100000`) and the `.bss` tail is zeroed.
 5. Stage 2 enters 32-bit protected mode (flat segments, no paging) and jumps
@@ -159,10 +161,12 @@ Boot sequence:
 6. `kernel/boot.s` builds the boot page tables, enables paging, jumps to the
    higher half and calls `kernel_main(boot_info_t *)`.
 
-The kernel takes the root partition number from the boot info and tries each
-IDE/AHCI partition-table block device (4..7 and 12..15) with ext2, then
-minix3, until one mounts.  Partition 1 is the raw boot volume, partition
-2 is the ext2 root filesystem.  Memory detection uses the E820 map: usable
+The kernel selects the root filesystem from `root=UUID=...` or
+`root=LABEL=...` (or `root=/dev/...`) in the command line, falling back to the
+BCB `root_partition`; it probes each registered block device/partition and
+mounts the matching ext2, minix3, FAT12/16/32 or ISO9660 filesystem.
+Partition 1 is the boot volume; partition 2 is the ext2 root filesystem.
+Memory detection uses the E820 map: usable
 RAM is summed for sizing and E820-reserved holes inside the managed span are
 marked permanently allocated.  The old CMOS probe is only a fallback for a
 loader that supplies no boot info.
@@ -228,13 +232,16 @@ of the normal tree and the `arch_*` API prefix was removed (for example
 
 ## Notes
 
-* The boot loader is tied to this disk layout: an MBR with a type-`0xDA` raw
-  boot volume holding the 4 KiB Boot Control Block, its backup and two 4 MiB
-  kernel slots.  Stage 2 validates the primary/backup block and the active or
-  previous-good slot, verifies kernel and optional initramfs CRCs, and fills
-  boot protocol v2.  The raw initramfs is handed off in place and reserved
-  from the buddy allocator; unpacking it as a root filesystem is later work.
-  The framebuffer fields remain reserved.
+* The boot loader is tied to this disk layout: an MBR with a type-`0xDA` 16 MiB
+  boot volume formatted as `bootfs` with exactly two files, `bcb` and
+  `kernel.img`.  There is a single kernel image and no A/B rollback; a
+  validation or load error is a boot failure.  Stage 2 verifies the BCB and
+  kernel CRCs and fills boot protocol v2.  The boot volume can be mounted as
+  `bootvol` and its two files updated in place, but creation, deletion and
+  size changes are denied.  The raw initramfs lives in a hidden boot-volume
+  area, is handed off in place and is reserved from the buddy allocator;
+  unpacking it as a root filesystem is later work.  The framebuffer fields
+  remain reserved.
 * The ext2 writer produces a small, clean filesystem understood by both the
   kernel and normal host tools.  ext2 uses 4 KiB blocks, a single block group,
   128-byte inodes and the `FILETYPE` incompat feature.

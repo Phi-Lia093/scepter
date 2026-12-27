@@ -38,6 +38,12 @@ typedef struct {
 /** Register a block device (prim_id 0-255). Returns 0 or -1. */
 int register_block_device(int prim_id, block_ops_t *ops);
 
+/** Return registered prim_ids into ids[] (up to max); returns count. */
+int block_get_ids(int *ids, int max);
+
+/** Return 1 if a block device with this prim_id is registered. */
+int block_device_present(int prim_id);
+
 /**
  * Read count blocks starting at offset from block device prim_id.
  * Goes through the LRU cache for single-block reads at offset 0.

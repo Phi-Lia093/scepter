@@ -1,6 +1,7 @@
 #include "driver/block/block.h"
 #include "driver/block/cache.h"
 #include "driver/block/ide.h"
+#include "driver/block/floppy.h"
 #include "driver/block/ahci.h"
 #include "driver/block/part_mbr.h"
 #include "lib/string.h"
@@ -14,7 +15,7 @@
  * Uses a static fixed-size array so registration is allocation-free.
  * ========================================================================= */
 
-#define MAX_BLOCK_DEVICES 16
+#define MAX_BLOCK_DEVICES 32
 
 typedef struct {
     int         prim_id;
@@ -58,6 +59,22 @@ int register_block_device(int prim_id, block_ops_t *ops)
         }
     }
     return -1;   /* table full */
+}
+
+int block_get_ids(int *ids, int max)
+{
+    int n = 0;
+    if (!ids)
+        return 0;
+    for (int i = 0; i < MAX_BLOCK_DEVICES && n < max; i++)
+        if (block_devices[i].in_use)
+            ids[n++] = block_devices[i].prim_id;
+    return n;
+}
+
+int block_device_present(int prim_id)
+{
+    return find_block_device(prim_id) != NULL;
 }
 
 /* =========================================================================
@@ -151,8 +168,9 @@ int block_mmap(int prim_id, int scnd_id, uint32_t length, uint32_t *phys)
 
 void block_init(void)
 {
-    ide_init();             /* detect, register, devfs: hda-hdd */
+    ide_init();             /* detect, register, devfs: hda-hdd, cd0 */
     ahci_init();            /* detect SATA via PCI, register sda-sdd */
+    floppy_init();          /* FDC, /dev/fd0 (block device 17) */
     mbr_init();             /* parse MBR, register partition devs */
     mbr_print_partitions(); /* print partition table summary      */
 }

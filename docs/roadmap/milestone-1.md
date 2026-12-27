@@ -4,7 +4,9 @@
 
 **Status: complete (2026-12-27).**  The exit criteria in 4.6 are met; the
 remaining non-blocking limitations are listed in
-[Current state](current-state.md#22-known-limitations).
+[Current state](current-state.md#22-known-limitations).  Note: the A/B boot
+slot design described in 4.3 was later superseded by phase 5.2's single-file
+`bcb` + `kernel.img` bootfs layout; 4.3 is retained as the Milestone 1 plan.
 
 Milestone 1 is complete only when dynamic musl `init` and the selected coreutils
 boot from the new raw boot volume, the boot fallback tests pass, and the

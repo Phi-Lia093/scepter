@@ -121,16 +121,7 @@
   returned 42 for `foo(21)` on QEMU 486. This exercises file-backed mmap
   lifetime, the interpreter's loader, `MAP_FIXED`/`mprotect` and `dlclose`
   beyond the interpreter/libc itself.
-- The FAT16 boot path is gone. The disk now has a raw type-`0xDA` boot volume
-  at LBA 2048 with a 4 KiB primary and backup Boot Control Block, CRC32, and
-  two 4 MiB kernel slots at `+0x10000`/`+0x410000`; the ext2 root is partition
-  2. Stage 2 reads the MBR, validates the primary or backup BCB, checks the
-  selected slot's kernel CRC32, loads the ELF32 image and jumps to it. A
-  corrupt active slot falls back to the previous-good slot. The raw path,
-  primary/backup BCB fallback and active-slot-to-B fallback were tested on
-  QEMU 486; the temporary FAT16 fallback was tested before removal and is no
-  longer in the image or stage 2.
-- Boot protocol v2 adds slot/generation, boot-volume LBA/size and initramfs
+- Boot protocol v2 adds generation, boot-volume LBA/size and initramfs
   address/size/CRC fields and is accepted by the kernel alongside v1. Stage 2
   CRC-checks and loads an optional raw initramfs after the kernel (at physical
   0x00800000) and hands it through boot info; the kernel reserves the range
@@ -194,18 +185,6 @@
   `fchmodat`, `faccessat` and `futimesat` were exercised through a directory
   fd on ext2, including dot-dot traversal, hard links, symlinks, FIFOs and
   timestamp updates.
-- Boot-result bookkeeping is implemented.  Stage 2 increments the selected
-  slot's `attempt_counter` (written to both the primary and backup control
-  block, CRC refreshed), marks a slot bad and falls back after
-  `BOOT_MAX_ATTEMPTS` boots or a kernel/initramfs CRC mismatch, and the
-  kernel marks the booted slot good (`boot_result = OK`, counter cleared) in
-  both control blocks once init has been spawned (`kernel/kernel.c`).
-  Verified on QEMU 486: a slot at the attempt limit is marked bad and the
-  previous-good slot boots; a corrupt active slot falls back to the other
-  slot; a corrupt primary control block falls back to the backup; a normal
-  boot ends with slot A `boot_result=ok`, attempts 0.  Test tools:
-  `tools/bootctl.py` (inspect/edit slot state/result/attempts, active slot)
-  and `mkimage.py --show-bcb`, `--fresh`/`--set-flag`.
 - Stage-2 VBE handoff works.  Stage 2 first tries the real INT 10h VBE BIOS
   (controller info, mode scan, SetMode with the linear-framebuffer bit) using
   low-memory buffers and the E820-style real-mode call; if that is absent or
@@ -217,12 +196,6 @@
   reports `stage2: VBE INT10 0400x0300x20` and `[VIDEO] boot VBE 1024x768x32`;
   with `-vga none` both VBE paths are absent and the kernel keeps 80x25 text
   mode.  `486`, `486,-fpu`, `pentium` and `pentium3` all reach the shell.
-- `tools/bootctl.py` is the boot manager: `--install KERNEL` writes the
-  inactive slot, validates its CRC/ELF header, then switches
-  active/previous-good (bumping generation); `--rollback` and `--validate`
-  work and keep the previous slot as the rollback target.  `--show`,
-  `--set`, `--active` remain for bookkeeping tests.  A B-slot install and
-  rollback were boot-tested on QEMU 486.
 - The libc-test harness (`tools/run_libc_test.py`) now runs plain and static
   functional twins (107 tests), regression (54), API and math.  Functional
   passes except `strptime` (musl 1.2.6 vs newer test-suite expectations); the
@@ -250,6 +223,28 @@
   INTx/PIRQ routing, MSI programming and ISA IRQ/DMA ownership; and
   `copy_to_user` faults in missing pages and breaks COW mappings.  Details
   and deferrals are in [After Milestone 1](after-milestone-1.md#51-correctness-foundation-highest-priority).
+- Storage phase 5.2 (storage/filesystem portion) is implemented.  The ATA
+  driver uses LBA48 and bus-master DMA with PIO fallback and detects ATAPI
+  CD-ROMs (block device 16, `/dev/cd0`); a 3.5" 1.44 MB floppy driver uses
+  DMA channel 2 and exposes `/dev/fd0` (block device 17).  `fat` reads
+  FAT12/FAT16/FAT32 (8.3 + VFAT LFN); `iso9660` reads basic ISO9660/PVD.
+  Root discovery accepts `root=UUID=...` / `root=LABEL=...` (ext2, FAT,
+  ISO9660) and `root=/dev/...`, with the BCB `root_partition` fallback.
+  Verified in QEMU: FAT12 floppy, FAT16 and FAT32 disks, ISO9660 CD, ext2
+  root, root=LABEL on ext2/FAT/ISO, root=UUID on ext2/FAT, and a userland
+  test of bootvol restrictions and in-place bcb/kernel writes.  IDE remains
+  the default disk; AHCI is unchanged.
+- The boot volume is now a `bootfs` filesystem (`include/bootfs.h`) with
+  exactly two files, `bcb` and a single fixed-size `kernel.img`.  The
+  bootloader validates the bootfs superblock, BCB v2 CRC, kernel CRC and ELF,
+  then boots; there are no A/B slots or retry/fallback images and an error is
+  reported as a boot failure.  `bootvol` lets the kernel/userland mount the
+  volume and overwrite existing files in place, denying file/directory
+  creation, deletion and size changes.  `tools/mkimage.py` and
+  `tools/bootctl.py` use the new layout; a bootctl install bumped the BCB
+  generation and booted correctly on QEMU.
+- Kernel command-line parsing now handles `root=` in addition to `console=`;
+  filesystem probe callbacks supply volume labels and UUIDs without mounting.
 
 ### 2.2 Known limitations
 
@@ -278,26 +273,33 @@ following are non-blocking and remain as follow-up work:
   table.
 - PAE/highmem is deliberately not required: RAM above the 896 MiB direct-map
   ceiling is not managed.
+- Storage limits: FAT12/16/32 is read-only (no create/write/delete/rename);
+  ISO9660 is basic PVD only (no Joliet, Rock Ridge, multi-extent or
+  interleaved files); ATAPI CD-ROM uses PIO (ATA DMA is implemented for
+  disks); the floppy driver is 3.5" 1.44 MB drive A only.  No USB storage,
+  El Torito, installer/rescue media or userland self-update command yet.
+  AHCI is left unchanged and is not the default test/boot disk.
 - There are no Linux sockets, no threads/futex and no SMP.
 - The QEMU matrix smoke tests cover the four CPUs at 128 MiB, plus
-  `486,-fpu` at 512 MiB and 1 GiB, and the `isapc` TSC/PIT clocksource
-  fallbacks; AHCI and the remaining device combinations have not all been
-  re-run on this revision.
+  `486,-fpu` at 512 MiB and 1 GiB, the `isapc` TSC/PIT clocksource fallbacks,
+  and a storage run with a FAT12 floppy, FAT16/FAT32 disks, an ISO9660 CD and
+  the bootfs volume; AHCI and the remaining device combinations have not all
+  been re-run on this revision.
 - The missing hardware support is detailed in section 2.3.
 
 ### 2.3 Hardware gaps
 
 | Subsystem | Present | Material gap |
 | --- | --- | --- |
-| Boot | BIOS MBR, LBA INT 13h + CHS fallback, raw boot volume BCB/A-B slots with boot-result/attempt bookkeeping and bootctl manager, ELF32 stage 2, E820/E801/AH=88 fallback, v2/initramfs handoff, INT 10h VBE + DISPI fallback | No El Torito, floppy/USB boot, or UEFI |
+| Boot | BIOS MBR, LBA INT 13h + CHS fallback, bootfs single kernel.img (no A/B fallback), BCB v2 CRC, bootctl manager, ELF32 stage 2, E820/E801/AH=88 fallback, v2/initramfs handoff, INT 10h VBE + DISPI fallback | No El Torito, floppy/USB boot, installer/rescue media, or UEFI |
 | CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/FXSR context | No SMP; 486+ only |
 | Memory | E820, 4 KiB paging, buddy/slab, COW, all low RAM to 896 MiB, DMA zone + 64 KiB bounce pool, 3 GiB/1 GiB split | No PAE/highmem; RAM above 896 MiB unmanaged |
 | Timers | PIT tick at 100 Hz, RTC, HPET/TSC/PIT clocksource, APIC timer infrastructure | LAPIC timer not used as clocksource; no POSIX timers |
 | Interrupts | PIC and I/O APIC, PCI INTx via config/PIRQ, MSI programming, ISA IRQ/DMA ownership, BAR claiming/conflicts | No full AML `_PRT`, MSI-X or ISA PnP; shared INTx single handler |
 | Console/video | VGA text; stage-2 INT 10h VBE BIOS linear mode; DISPI VBE fallback | Real VBE card coverage beyond QEMU not validated |
 | Input | PS/2 keyboard and mouse, serial console | No USB HID, serial mouse or touchpad-specific support |
-| Storage | IDE PIO LBA28, AHCI, MBR | No ATA DMA, ATAPI CD, floppy, SCSI, USB storage, LBA48 or GPT |
-| Filesystems | ext2, minix3, tmpfs, devfs, procfs | No kernel FAT32, ISO9660, ext3 journal or root-by-UUID |
+| Storage | IDE/ATA PIO LBA28+LBA48 and bus-master DMA, ATAPI CD (PIO), 1.44 MB floppy, MBR; AHCI unchanged (not default) | No ATAPI DMA, SCSI, USB storage, GPT or other floppy formats |
+| Filesystems | ext2, minix3, FAT12/16/32 (read-only), ISO9660 (basic, read-only), tmpfs, devfs, procfs, bootfs mount (`bootvol`), root UUID/LABEL | No FAT write, exFAT, ext3 journal, Joliet/Rock Ridge or ISO multi-extent |
 | Networking | RTL8139; raw frames; ARP/ICMP echo | No NE2000/3c90x/e1000, TCP/UDP/DHCP/DNS or socket API |
 | Audio | PC speaker | No SB16/AdLib/AC'97/OSS-style PCM |
 | Power | ACPI shutdown | No APM fallback, sleep states or battery/thermal interface |

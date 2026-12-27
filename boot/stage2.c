@@ -1,6 +1,6 @@
 /*
- * Scepter boot loader - stage 2: raw Boot Control Block, ELF32 and
- * initramfs loader.
+ * Scepter boot loader - stage 2: boot volume filesystem, single kernel.img,
+ * ELF32 and initramfs loader.
  *
  * Runs as 16-bit code (clang -m16) in "unreal mode" so that 32-bit C
  * pointers can reach memory above 1 MiB.  stage2.S switches in and out of
@@ -8,11 +8,13 @@
  * data segments.
  *
  * The boot volume is an MBR partition of type 0xDA created by
- * tools/mkimage.py.  Its first 4 KiB is the Boot Control Block, followed by
- * a backup, two 4 MiB slots, and the kernel ELF32 image plus optional
- * initramfs inside each slot.
+ * tools/mkimage.py.  It contains the bootfs superblock and exactly two
+ * files: "bcb" (4 KiB Boot Control Block) and "kernel.img".  There is a
+ * single kernel image and no A/B slot or fallback; any failure is a boot
+ * error.  A hidden initramfs area may follow kernel.img for the boot hand-off.
  *
  * Memory use (all below 1 MiB unless noted):
+ *     0x04000  bootfs superblock (512 bytes)
  *     0x05000  Boot Control Block (4 KiB)
  *     0x06000  boot_info_t hand-off area (BOOT_INFO_ADDR, see bootinfo.h)
  *     0x07C00  stack top (grows down)
@@ -25,6 +27,7 @@
 #include <stdint.h>
 #include "bootinfo.h"
 #include "boot_control_block.h"
+#include "bootfs.h"
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -33,6 +36,7 @@ typedef unsigned int u32;
 #define NULL ((void *)0)
 
 #define SCRATCH_ADDR     0x00005000u
+#define BOOTFS_SUPER_ADDR 0x00004000u
 #define BOUNCE_ADDR      0x00010000u
 #define FILE_BUF_ADDR    0x00020000u
 #define INITRAMFS_ADDR   0x00800000u
@@ -40,10 +44,6 @@ typedef unsigned int u32;
 #define MAX_PHDRS        16
 #define PT_LOAD          1
 #define MIN_KERNEL_PHYS  0x00100000u
-
-/* Layout of the raw boot volume (see boot_control_block.h). */
-#define BCB_SECTORS      (BOOT_CONTROL_BLOCK_SIZE / 512u)
-#define BCB_BACKUP_LBA   (BOOT_CONTROL_BLOCK_BACKUP / 512u)
 
 /* 32-bit ELF structures (the only format the i386 target loads). */
 typedef struct {
@@ -298,31 +298,6 @@ static u8 disk_read(u32 lba, u16 count, u16 seg, u16 off)
     }
     (void)chs_cylinders;
     return 0;
-}
-
-/* INT 13h extended write (LBA).  Only used for the small boot control
- * block; a BIOS without the extensions simply loses the bookkeeping. */
-static u8 disk_write(u32 lba, u16 count, u16 seg, u16 off)
-{
-    dap_t dap;
-    u16 ax = 0x4300;
-    u8 dl = boot_drive;
-
-    dap.size = 16;
-    dap.zero = 0;
-    dap.count = count;
-    dap.off = off;
-    dap.seg = seg;
-    dap.lba_lo = lba;
-    dap.lba_hi = 0;
-
-    unreal_leave();
-    __asm__ volatile("int $0x13"
-                     : "+a"(ax)
-                     : "d"(dl), "S"(&dap)
-                     : "memory", "cc");
-    unreal_enter();
-    return (u8)(ax >> 8);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1006,31 +981,50 @@ static u32 load_elf_raw(u32 part_lba, u32 file_byte, u32 file_size)
     return entry;
 }
 
-static void load_initramfs_raw(u32 part_lba, boot_control_block_t *bcb,
-                                u32 slot, boot_info_t *bi)
+/* ------------------------------------------------------------------------- */
+/* Boot volume filesystem + single kernel.img boot                           */
+/* ------------------------------------------------------------------------- */
+
+static int bootfs_name_eq(const char *a, const char *b)
 {
-    boot_slot_t *s = &bcb->slots[slot];
-    u32 file_byte;
+    int i;
+    for (i = 0; i < (int)BOOTFS_NAME_LEN; i++) {
+        if (a[i] != b[i])
+            return 0;
+        if (a[i] == 0)
+            return 1;
+    }
+    return 1;
+}
+
+static void load_initramfs_bootvol(u32 part_lba, u32 part_sectors,
+                                   boot_control_block_t *bcb, boot_info_t *bi)
+{
+    u32 max = part_sectors * 512u;
 
     bi->initramfs_addr = 0;
     bi->initramfs_size = 0;
     bi->initramfs_crc32 = 0;
-    if (s->initramfs_size == 0)
+    if (bcb->initramfs_size == 0)
         return;
-
-    file_byte = bcb->slot_offset[slot] + s->initramfs_offset;
-    if (raw_read_file(part_lba, file_byte, 0, (void *)INITRAMFS_ADDR,
-                      s->initramfs_size) < 0)
-        fatal("raw initramfs read failed");
+    if (bcb->initramfs_offset > max ||
+        bcb->initramfs_size > max - bcb->initramfs_offset)
+        fatal("boot failure: initramfs is outside the boot volume");
+    if (raw_read_file(part_lba, bcb->initramfs_offset, 0,
+                      (void *)INITRAMFS_ADDR, bcb->initramfs_size) < 0)
+        fatal("boot failure: initramfs read failed");
+    if (raw_file_crc(part_lba, bcb->initramfs_offset,
+                     bcb->initramfs_size) != bcb->initramfs_crc32)
+        fatal("boot failure: initramfs checksum mismatch");
 
     bi->initramfs_addr = INITRAMFS_ADDR;
-    bi->initramfs_size = s->initramfs_size;
-    bi->initramfs_crc32 = s->initramfs_crc32;
+    bi->initramfs_size = bcb->initramfs_size;
+    bi->initramfs_crc32 = bcb->initramfs_crc32;
     serial_puts("stage2: initramfs loaded, size 0x");
     {
         char tmp[9];
         static const char hex[] = "0123456789abcdef";
-        u32 n = s->initramfs_size;
+        u32 n = bcb->initramfs_size;
         for (int i = 0; i < 8; i++)
             tmp[i] = hex[(n >> (28 - i * 4)) & 0xF];
         tmp[8] = 0;
@@ -1039,148 +1033,103 @@ static void load_initramfs_raw(u32 part_lba, boot_control_block_t *bcb,
     }
 }
 
-/* ------------------------------------------------------------------------- */
-/* Boot attempt / result bookkeeping                                         */
-/* ------------------------------------------------------------------------- */
-
-/*
- * Returns 1 when the boot volume control block was found and verified.
- * *part_lba is set to the volume's MBR LBA.  On disk errors this returns 0.
- */
-static int raw_find_bcb(boot_info_t *bi, u32 *part_lba, u32 *part_sectors,
-                        u32 *part_num)
+/* Find the 0xDA boot volume, validate bootfs, then load the single kernel
+ * image described by its bcb file.  Any error is fatal: there is no A/B
+ * slot or fallback image. */
+static void __attribute__((noreturn)) bootfs_try_boot(boot_info_t *bi)
 {
-    const u8 *mbr = (const u8 *)BOUNCE_ADDR;
+    const u8 *mbr;
+    bootfs_super_t *fs = (bootfs_super_t *)BOOTFS_SUPER_ADDR;
     boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
-    int i, part_found = 0, bcb_found = 0;
+    bootfs_file_t *bcb_file = NULL;
+    bootfs_file_t *kernel_file = NULL;
+    u32 part_lba = 0, part_sectors = 0, part_num = 0;
+    int i, part_found = 0;
+    u32 saved, crc, ncmd;
 
     if (disk_read(0, 1, 0x1000, 0))
-        return 0;
+        fatal("boot failure: cannot read MBR");
+    mbr = (const u8 *)BOUNCE_ADDR;
     if (mbr[510] != 0x55 || mbr[511] != 0xAA)
-        return 0;
+        fatal("boot failure: invalid MBR signature");
     for (i = 0; i < 4; i++) {
         const u8 *pe = mbr + 446 + i * 16;
         if (pe[4] == 0xDA) {
-            *part_lba = get32(pe + 8);
-            *part_sectors = get32(pe + 12);
-            *part_num = (u32)i + 1;
+            part_lba = get32(pe + 8);
+            part_sectors = get32(pe + 12);
+            part_num = (u32)i + 1;
             part_found = 1;
             break;
         }
     }
-    if (!part_found || *part_lba == 0) {
-        serial_puts("stage2: no raw 0xDA boot partition\n");
-        return 0;
-    }
+    if (!part_found || part_lba == 0 || part_sectors == 0)
+        fatal("boot failure: no raw 0xDA boot volume");
 
-    for (i = 0; i < 2; i++) {
-        u32 lba = *part_lba + (i ? BCB_BACKUP_LBA : 0);
-        if (disk_read(lba, BCB_SECTORS, 0, SCRATCH_ADDR))
-            continue;
-        if (bcb->magic != BOOT_CONTROL_BLOCK_MAGIC ||
-            bcb->version != BOOT_CONTROL_BLOCK_VERSION ||
-            bcb->header_size != BOOT_CONTROL_BLOCK_SIZE)
-            continue;
-        u32 saved = bcb->crc32;
-        bcb->crc32 = 0;
-        u32 crc = crc32_buf(bcb, BOOT_CONTROL_BLOCK_SIZE);
-        bcb->crc32 = saved;
-        if (crc == saved) {
-            bcb_found = 1;
-            break;
-        }
-    }
-    if (!bcb_found) {
-        serial_puts("stage2: no valid raw control block\n");
-        return 0;
-    }
-    (void)bi;
-    return 1;
-}
+    if (raw_read_file(part_lba, 0, 0, fs, sizeof(*fs)) < 0)
+        fatal("boot failure: boot volume superblock read failed");
+    if (fs->magic != BOOTFS_MAGIC ||
+        fs->version != BOOTFS_VERSION ||
+        fs->block_size != BOOTFS_BLOCK_SIZE ||
+        fs->file_count != BOOTFS_MAX_FILES ||
+        fs->total_sectors == 0 ||
+        fs->total_sectors > part_sectors)
+        fatal("boot failure: invalid boot volume superblock");
 
-/*
- * Write the control block back to the primary and the backup location.
- * Reloads the block first so both copies carry identical contents.
- */
-static void raw_write_bcb(u32 part_lba)
-{
-    boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
+    for (i = 0; i < (int)BOOTFS_MAX_FILES; i++) {
+        bootfs_file_t *f = &fs->files[i];
+        u32 secs = (f->size + 511u) / 512u;
+        if (f->size == 0 || f->start_sector >= fs->total_sectors ||
+            secs > fs->total_sectors - f->start_sector)
+            fatal("boot failure: invalid boot volume file extent");
+        if (bootfs_name_eq(f->name, "bcb"))
+            bcb_file = f;
+        else if (bootfs_name_eq(f->name, "kernel.img"))
+            kernel_file = f;
+        else
+            fatal("boot failure: unexpected boot volume file");
+    }
+    if (!bcb_file || !kernel_file)
+        fatal("boot failure: boot volume is missing bcb or kernel.img");
+    if (bcb_file->size < BOOT_CONTROL_BLOCK_SIZE)
+        fatal("boot failure: bcb file is too small");
 
+    if (raw_read_file(part_lba, bcb_file->start_sector * 512u, 0,
+                      bcb, BOOT_CONTROL_BLOCK_SIZE) < 0)
+        fatal("boot failure: bcb read failed");
+    if (bcb->magic != BOOT_CONTROL_BLOCK_MAGIC ||
+        bcb->version != BOOT_CONTROL_BLOCK_VERSION ||
+        bcb->header_size != BOOT_CONTROL_BLOCK_SIZE)
+        fatal("boot failure: invalid bcb");
+    saved = bcb->crc32;
     bcb->crc32 = 0;
-    bcb->crc32 = crc32_buf(bcb, BOOT_CONTROL_BLOCK_SIZE);
-    /* Both copies are written.  A failed write is not fatal: the other copy
-     * still holds a consistent control block with a valid CRC. */
-    if (!(bcb->boot_flags & BOOT_FLAG_FRESH)) {
-        disk_write(part_lba, BCB_SECTORS, 0, SCRATCH_ADDR);
-        disk_write(part_lba + BCB_BACKUP_LBA, BCB_SECTORS, 0, SCRATCH_ADDR);
-    }
-}
+    crc = crc32_buf(bcb, BOOT_CONTROL_BLOCK_SIZE);
+    bcb->crc32 = saved;
+    if (crc != saved)
+        fatal("boot failure: bcb checksum mismatch");
 
-/*
- * Account for one boot attempt on the selected slot.  Returns 1 when the
- * slot may be used (attempt counter below BOOT_MAX_ATTEMPTS), 0 when the
- * slot has exhausted its attempts and should be marked bad.  The counter is
- * incremented in the in-memory control block and written back to disk.
- * With BOOT_FLAG_FRESH the control block is left alone (repeatable tests).
- */
-static int raw_note_attempt(u32 part_lba, u32 slot)
-{
-    boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
-    boot_slot_t *s = &bcb->slots[slot];
+    if (bcb->kernel_size == 0 || bcb->kernel_size > kernel_file->size)
+        fatal("boot failure: kernel size exceeds kernel.img");
+    if (raw_file_crc(part_lba, kernel_file->start_sector * 512u,
+                     bcb->kernel_size) != bcb->kernel_crc32)
+        fatal("boot failure: kernel.img checksum mismatch");
 
-    if (s->attempt_counter >= BOOT_MAX_ATTEMPTS) {
-        s->boot_result = BOOT_RESULT_FAIL;
-        s->state = BOOT_SLOT_BAD;
-        return 0;
-    }
-    s->attempt_counter++;
-    if (!(bcb->boot_flags & BOOT_FLAG_FRESH))
-        raw_write_bcb(part_lba);
-    return 1;
-}
+    bi->boot_partition = part_num;
+    bi->root_partition = bcb->root_partition;
+    bi->boot_slot = 0;
+    bi->boot_generation = bcb->generation;
+    bi->boot_volume_lba = part_lba;
+    bi->boot_volume_sectors = part_sectors;
+    bi->boot_flags = bcb->boot_flags;
 
-/* Record that the slot image was validated and loaded.  boot_result stays
- * unknown: only the kernel can confirm that userspace actually started. */
-static void raw_note_slot_loaded(u32 part_lba, u32 slot)
-{
-    boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
-    if (bcb->boot_flags & BOOT_FLAG_FRESH)
-        return;
-    bcb->slots[slot].boot_result = BOOT_RESULT_UNKNOWN;
-    raw_write_bcb(part_lba);
-}
-
-/* Returns 0 when there is no usable raw boot path; on success this loads
- * and jumps to the kernel and never returns. */
-static int raw_try_boot(boot_info_t *bi)
-{
-    boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
-    u32 part_lba = 0, part_sectors = 0, part_num = 0;
-    int i;
-
-    (void)part_num;
-
-    if (!raw_find_bcb(bi, &part_lba, &part_sectors, &part_num))
-        return 0;
-
-    serial_puts("stage2: raw BCB valid, active slot ");
-    serial_puthex8((u8)bcb->active_slot);
-    serial_puts("\n");
-
-    /*
-     * With BOOT_FLAG_FRESH the control block on disk is never rewritten, so
-     * a passing boot still leaves a fresh image (repeatable regression
-     * runs).  The attempt limit still applies against the on-disk counter.
-     */
-    if (bcb->boot_flags & BOOT_FLAG_FRESH)
-        serial_puts("stage2: fresh flag, control block stays unchanged\n");
+    ncmd = 0;
+    while (ncmd + 1 < BOOT_KERNEL_CMDLINE_LEN && bcb->cmdline[ncmd])
+        ncmd++;
+    memcpy(bi->cmdline, bcb->cmdline, ncmd);
+    bi->cmdline[ncmd] = '\0';
 
     disk_force_chs = (bcb->boot_flags & BOOT_FLAG_FORCE_CHS) ? 1 : 0;
     if (disk_force_chs)
         serial_puts("stage2: forcing CHS disk reads\n");
-
-    bi->boot_partition = part_num;
-    bi->root_partition = bcb->root_partition;
 
     if (bcb->boot_flags & BOOT_FLAG_FORCE_E820) {
         serial_puts("stage2: forcing E801/88 memory fallback\n");
@@ -1191,98 +1140,41 @@ static int raw_try_boot(boot_info_t *bi)
             bootinfo_collect_e820_legacy(bi);
     }
     if (bi->e820_count == 0)
-        fatal("BIOS memory map unavailable");
+        fatal("boot failure: BIOS memory map unavailable");
     serial_puts("stage2: E820 entries: ");
     serial_puthex8((u8)bi->e820_count);
     serial_puts("\n");
 
-    u8 tried[2] = { 0, 0 };
-    for (i = 0; i < 2; i++) {
-        u32 slot = (i == 0) ? bcb->active_slot : bcb->previous_good_slot;
-        if (slot >= BOOT_CONTROL_BLOCK_SLOTS || tried[slot])
-            continue;
-        tried[slot] = 1;
-        boot_slot_t *s = &bcb->slots[slot];
-        if (s->state != BOOT_SLOT_VALID || s->type != BOOT_SLOT_TYPE_ELF)
-            continue;
-        if (s->kernel_offset > bcb->slot_size ||
-            s->kernel_size > bcb->slot_size - s->kernel_offset)
-            continue;
-        if (bcb->slot_offset[slot] + bcb->slot_size >
-            part_sectors * 512u)
-            continue;
-        if (s->initramfs_size &&
-            (s->initramfs_offset > bcb->slot_size ||
-             s->initramfs_size > bcb->slot_size - s->initramfs_offset))
-            continue;
-        u32 file_byte = bcb->slot_offset[slot] + s->kernel_offset;
-        if (raw_file_crc(part_lba, file_byte, s->kernel_size) !=
-            s->kernel_crc32) {
-            serial_puts("stage2: slot CRC mismatch\n");
-            s->boot_result = BOOT_RESULT_FAIL;
-            s->state = BOOT_SLOT_BAD;
-            raw_write_bcb(part_lba);
-            continue;
-        }
-        if (s->initramfs_size) {
-            u32 ifile = bcb->slot_offset[slot] + s->initramfs_offset;
-            if (raw_file_crc(part_lba, ifile, s->initramfs_size) !=
-                s->initramfs_crc32) {
-                serial_puts("stage2: initramfs CRC mismatch\n");
-                s->boot_result = BOOT_RESULT_FAIL;
-                s->state = BOOT_SLOT_BAD;
-                raw_write_bcb(part_lba);
-                continue;
-            }
-        }
-
-        u32 ncmd = 0;
-        while (ncmd + 1 < BOOT_KERNEL_CMDLINE_LEN && s->cmdline[ncmd])
-            ncmd++;
-        memcpy(bi->cmdline, s->cmdline, ncmd);
-        bi->cmdline[ncmd] = '\0';
-
-        /*
-         * Count this boot attempt before handing over to the kernel.  The
-         * kernel marks the slot good (boot_result = OK, counter cleared)
-         * once init has started; a slot that gets here too often without
-         * that mark is considered failed and is not tried again.
-         */
-        if (!raw_note_attempt(part_lba, slot)) {
-            serial_puts("stage2: slot attempt limit reached, marking bad\n");
-            continue;
-        }
-        serial_puts("stage2: slot attempt ");
-        serial_puthex8((u8)bcb->slots[slot].attempt_counter);
-        serial_puts(" of ");
-        serial_puthex8((u8)BOOT_MAX_ATTEMPTS);
+    serial_puts("stage2: boot volume valid (bcb + kernel.img), kernel size 0x");
+    {
+        char tmp[9];
+        static const char hex[] = "0123456789abcdef";
+        u32 n = bcb->kernel_size;
+        for (i = 0; i < 8; i++)
+            tmp[i] = hex[(n >> (28 - i * 4)) & 0xF];
+        tmp[8] = 0;
+        serial_puts(tmp);
         serial_puts("\n");
-
-        serial_puts("stage2: loading kernel from raw slot\n");
-        u32 entry = load_elf_raw(part_lba, file_byte, s->kernel_size);
-        bi->boot_slot = slot;
-        bi->boot_generation = bcb->generation;
-        bi->boot_volume_lba = part_lba;
-        bi->boot_volume_sectors = part_sectors;
-        bi->boot_flags = bcb->boot_flags;
-        load_initramfs_raw(part_lba, bcb, slot, bi);
-        raw_note_slot_loaded(part_lba, slot);
-        if (!vbe_set_mode_int10(bi) && !vbe_set_mode_bios(bi)) {
-            /* Text-mode fallback: stage 2 does not touch the video mode. */
-            bi->boot_mode = 0;
-            bi->fb_addr = 0;
-            bi->fb_width = 0;
-            bi->fb_height = 0;
-            bi->fb_pitch = 0;
-            bi->fb_bpp = 0;
-            serial_puts("stage2: no VBE, staying in text mode\n");
-        }
-        serial_puts("stage2: entering protected mode\n");
-        boot_jump(entry, BOOT_INFO_ADDR);
     }
 
-    serial_puts("stage2: no valid raw slot\n");
-    return 0;
+    load_initramfs_bootvol(part_lba, part_sectors, bcb, bi);
+
+    serial_puts("stage2: loading kernel from kernel.img\n");
+    u32 entry = load_elf_raw(part_lba, kernel_file->start_sector * 512u,
+                             bcb->kernel_size);
+
+    if (!vbe_set_mode_int10(bi) && !vbe_set_mode_bios(bi)) {
+        /* Text-mode fallback: stage 2 does not touch the video mode. */
+        bi->boot_mode = 0;
+        bi->fb_addr = 0;
+        bi->fb_width = 0;
+        bi->fb_height = 0;
+        bi->fb_pitch = 0;
+        bi->fb_bpp = 0;
+        serial_puts("stage2: no VBE, staying in text mode\n");
+    }
+    serial_puts("stage2: entering protected mode\n");
+    boot_jump(entry, BOOT_INFO_ADDR);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1304,6 +1196,6 @@ void stage2_main(u32 drive)
     bi->root_partition = 2;
     bi->cmdline[0] = '\0';
 
-    raw_try_boot(bi);
-    fatal("no valid raw boot volume or slot");
+    bootfs_try_boot(bi);
+    fatal("boot failure");
 }

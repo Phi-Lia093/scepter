@@ -1548,6 +1548,25 @@ found:
     return 0;
 }
 
+static int minix3_probe(int dev_id, int part_id, fs_volume_info_t *info)
+{
+    uint8_t buf[2048];
+    struct minix3_super_block sb;
+
+    if (!info)
+        return -1;
+    if (bread(dev_id, part_id, buf, 2, 4) < 0)
+        return -1;
+    memcpy(&sb, buf, sizeof(sb));
+    if (sb.s_magic != MINIX3_SUPER_MAGIC &&
+        sb.s_magic != MINIX3_SUPER_MAGIC2)
+        return -1;
+    info->label[0] = '\0';
+    info->uuid[0] = '\0';
+    info->has_uuid = 0;
+    return 0;
+}
+
 static fs_ops_t minix3_ops = {
     .mount    = minix3_mount,
     .unmount  = minix3_unmount,
@@ -1575,6 +1594,7 @@ static fs_ops_t minix3_ops = {
     .fchown   = minix3_vfs_fchown,
     .statfs   = minix3_vfs_statfs,
     .getpath  = minix3_vfs_getpath,
+    .probe    = minix3_probe,
 };
 
 /* ============================================================================

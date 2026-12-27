@@ -29,9 +29,9 @@ re-run on every revision; treat them as matrix coverage to expand.
 5. Linux tty tests: termios, foreground process group, job control and
    controlling terminals.
 6. FPU/SSE context-switch stress tests, including `fork` and signal delivery.
-7. Raw boot tests: primary/backup control block, corrupt active slot fallback,
-   image size > 1 MiB, initramfs, command line, missing VBE and 486-era BIOS
-   fallbacks.
+7. Boot tests: bootfs/BCB and kernel.img CRC validation, boot failure on a
+   corrupt image, image size > 1 MiB, initramfs, command line, missing VBE and
+   486-era BIOS fallbacks.
 8. ABI compile-time assertions against Linux/musl headers and a syscall
    conformance suite.
 9. POSIX tests: musl libc-test, Open POSIX Test Suite subset, LTP subset and
@@ -46,7 +46,8 @@ All met as of 2026-12-27:
 - The 486, 486SX/no-FPU, Pentium and Pentium III QEMU cases pass their smoke
   tests; 486SX/no-FPU runs integer userspace.
 - FPU/SSE context tests pass; 486SX/no-FPU behavior is documented.
-- Boot fallback tests pass.
+- Boot fallback tests pass (Milestone 1; the A/B fallback was later
+  superseded by the single-kernel bootfs in phase 5.2).
 - No private user-visible ABI remains for the migrated userland.
 - The custom crt/libc is no longer in the default build.
 
@@ -62,3 +63,13 @@ HPET on the default 486/486,-fpu/512 MiB/1 GiB runs, calibrated TSC on an
 the shell.  A dedicated test passed for syscall writes into a forked COW
 buffer and into a never-touched page, and the 32-bit identity syscall set
 (`getuid32`/`setuid32`/groups/chown/fsuid) passed its identity test.
+
+Storage checks on this revision: the bootfs boot path was verified with
+`bootctl --install` (generation bump) and a corrupted `kernel.img` produced
+`BOOT ERROR: boot failure: kernel.img checksum mismatch`.  A storage run with
+a FAT12 floppy, FAT16 and FAT32 disks and an ISO9660 CD attached to IDE passed
+FAT12/16/32 and ISO9660 reads, bootvol mount/denial checks and in-place
+bootvol writes.  Root discovery was verified with `root=LABEL=ScepterRoot`
+and a canonical ext2 UUID, plus FAT label/serial and ISO label matching.
+The IDE path exercised LBA48 and bus-master DMA reads/writes (no PIO fallback
+was logged).

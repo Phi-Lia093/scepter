@@ -5,6 +5,9 @@
 #include <stddef.h>
 #include "lib/list.h"
 
+/* Forward declaration: completed below, used by the ops probe callback. */
+struct fs_volume_info;
+
 /* =========================================================================
  * Virtual Filesystem (VFS) Abstraction Layer
  * ========================================================================= */
@@ -184,7 +187,21 @@ typedef struct fs_ops {
      * inserting a field in the middle would shift every later member in
      * stale objects and silently corrupt fs dispatch. */
     int (*mmap)(void *file_private, uint32_t length, uint32_t *phys);
+
+    /* ---- Volume probe (for root=UUID/LABEL discovery) ----
+     * Probe a block device/partition without mounting it.  Fill *info (fs
+     * type, label and canonical UUID string when available) and return 0 on
+     * a match, -1 if this filesystem is not present. */
+    int (*probe)(int dev_id, int part_id, struct fs_volume_info *info);
 } fs_ops_t;
+
+/* Filled by fs_probe_volume() and filesystem probe callbacks. */
+typedef struct fs_volume_info {
+    char fstype[MAX_FS_NAME];
+    char label[64];
+    char uuid[40];       /* canonical string, or "" when not available */
+    int  has_uuid;
+} fs_volume_info_t;
 
 /* -------------------------------------------------------------------------
  * Open File Description (shared between processes after fork)
@@ -251,6 +268,14 @@ int register_pseudo_filesystem(const char *fs_name, fs_ops_t *ops);
  *  -1  if it is not registered at all.
  */
 int fs_is_pseudo_fs(const char *fs_name);
+
+/**
+ * Probe a block device/partition in the registered block-backed filesystem
+ * drivers (no mount is kept).  On success fills *info (fstype, label, UUID)
+ * and returns 0; returns -1 when nothing recognised the volume.
+ */
+int fs_probe_volume(int device_id, int partition_id,
+                    fs_volume_info_t *info);
 
 /* -------------------------------------------------------------------------
  * Mount Management

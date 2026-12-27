@@ -1231,6 +1231,50 @@ found:
 }
 
 /* ============================================================================
+ * Volume probe (root=UUID/LABEL discovery)
+ * ============================================================================ */
+
+static int ext2_probe(int dev_id, int part_id, fs_volume_info_t *info)
+{
+    struct ext2_super_block sb;
+    static const char hex[] = "0123456789abcdef";
+    int pos = 0;
+
+    if (!info)
+        return -1;
+    if (bread(dev_id, part_id, &sb, 2, 2) < 0)
+        return -1;
+    if (sb.s_magic != EXT2_SUPER_MAGIC)
+        return -1;
+
+    /* Volume label: up to 16 bytes, trimmed. */
+    {
+        int n = 0;
+        while (n < 16 && sb.s_volume_name[n])
+            n++;
+        while (n > 0 && sb.s_volume_name[n - 1] == ' ')
+            n--;
+        if (n > 63)
+            n = 63;
+        memcpy(info->label, sb.s_volume_name, (size_t)n);
+        info->label[n] = '\0';
+    }
+
+    /* UUID is only meaningful for revision >= 1. */
+    if (sb.s_rev_level >= EXT2_DYNAMIC_REV) {
+        for (int i = 0; i < 16; i++) {
+            if (i == 4 || i == 6 || i == 8 || i == 10)
+                info->uuid[pos++] = '-';
+            info->uuid[pos++] = hex[(sb.s_uuid[i] >> 4) & 0xF];
+            info->uuid[pos++] = hex[sb.s_uuid[i] & 0xF];
+        }
+        info->uuid[pos] = '\0';
+        info->has_uuid = 1;
+    }
+    return 0;
+}
+
+/* ============================================================================
  * VFS Callback Table
  * ============================================================================ */
 
@@ -1261,6 +1305,7 @@ static fs_ops_t ext2_ops = {
     .fchown   = ext2_vfs_fchown,
     .statfs   = ext2_vfs_statfs,
     .getpath  = ext2_vfs_getpath,
+    .probe    = ext2_probe,
 };
 
 /* ============================================================================

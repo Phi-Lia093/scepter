@@ -15,6 +15,9 @@ file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS
     ${PROJECT_SOURCE_DIR}/fs/*.c
     ${PROJECT_SOURCE_DIR}/fs/ext2/*.c
     ${PROJECT_SOURCE_DIR}/fs/minix3/*.c
+    ${PROJECT_SOURCE_DIR}/fs/fat/*.c
+    ${PROJECT_SOURCE_DIR}/fs/iso9660/*.c
+    ${PROJECT_SOURCE_DIR}/fs/bootvol/*.c
     ${PROJECT_SOURCE_DIR}/net/*.c
 )
 

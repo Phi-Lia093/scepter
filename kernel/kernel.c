@@ -28,6 +28,9 @@
 #include "fs/devfs.h"
 #include "fs/minix3.h"
 #include "fs/ext2.h"
+#include "fs/fat.h"
+#include "fs/iso9660.h"
+#include "fs/bootvol.h"
 #include "fs/procfs.h"
 #include "fs/tmpfs.h"
 #include "driver/acpi/acpi.h"
@@ -37,156 +40,178 @@
 #include "net/net.h"
 #include "driver/net/rtl8139.h"
 #include "bootinfo.h"
-#include "boot_control_block.h"
 #include "paging.h"
 
 extern char boot_stack_guard[];
 
-/* CRC32 (ISO-HDLC, same polynomial as the boot control block). */
-static uint32_t boot_crc32(const void *data, uint32_t len)
-{
-    const uint8_t *p = (const uint8_t *)data;
-    uint32_t crc = 0xFFFFFFFFu;
-    uint32_t i;
-    int bit;
-
-    for (i = 0; i < len; i++) {
-        crc ^= p[i];
-        for (bit = 0; bit < 8; bit++)
-            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
-    }
-    return crc ^ 0xFFFFFFFFu;
-}
-
-/*
- * Mark the slot we booted from as good: boot_result = OK and the attempt
- * counter cleared, written to both the primary and backup control block.
- * Called once init has started; a boot that never reaches this point leaves
- * the attempt counted so stage 2 can give up on the slot after
- * BOOT_MAX_ATTEMPTS boots.
- *
- * The boot volume's MBR partition device is tried as both IDE (4..7) and
- * AHCI (12..15) partition devices; lba offsets are relative to the partition
- * and both layouts store the BCB at partition offset 0.
- */
-static void bootctl_mark_slot_good(void)
-{
-    static const int candidates[] = { 4, 5, 6, 7, 12, 13, 14, 15 };
-    boot_control_block_t *bcb;
-    int part_idx;
-    uint32_t slot;
-    int i;
-    int ok = 0;
-
-    if (!g_boot_info || g_boot_info->magic != BOOT_INFO_MAGIC ||
-        g_boot_info->version < 2)
-        return;
-    if (!g_boot_info->boot_volume_lba || !g_boot_info->boot_volume_sectors)
-        return;
-    /* Test flag: the loader keeps the control block untouched on purpose. */
-    if (g_boot_info->boot_flags & BOOT_FLAG_FRESH) {
-        printk("[BOOT] fresh flag: slot %u left unmarked\n", g_boot_info->boot_slot);
-        return;
-    }
-    slot = g_boot_info->boot_slot;
-    if (slot >= BOOT_CONTROL_BLOCK_SLOTS)
-        return;
-    part_idx = (int)g_boot_info->boot_partition - 1;
-    if (part_idx < 0 || part_idx > 3)
-        return;
-
-    bcb = (boot_control_block_t *)kalloc(BOOT_CONTROL_BLOCK_SIZE);
-    if (!bcb) {
-        printk("[BOOT] out of memory while marking slot %u good\n", slot);
-        return;
-    }
-
-    for (i = 0; i < (int)(sizeof(candidates) / sizeof(candidates[0])); i++) {
-        int dev = candidates[i];
-        int part = part_idx + 1;    /* partition devices use scnd_id 1..4 */
-        uint32_t saved;
-        int r;
-
-        r = bread(dev, part, bcb, 0, BOOT_CONTROL_BLOCK_SIZE / 512);
-        if (r < 0) {
-            if (i == 0)
-                printk("[BOOT] probe dev %d part %d: read failed (%d)\n",
-                       dev, part, r);
-            continue;
-        }
-        if (bcb->magic != BOOT_CONTROL_BLOCK_MAGIC ||
-            bcb->version != BOOT_CONTROL_BLOCK_VERSION ||
-            bcb->header_size != BOOT_CONTROL_BLOCK_SIZE) {
-            printk("[BOOT] dev %d/%d: not a control block (magic 0x%x)\n",
-                   dev, part, bcb->magic);
-            continue;
-        }
-        if (bcb->generation != g_boot_info->boot_generation) {
-            printk("[BOOT] dev %d/%d: generation %u != %u\n", dev, part,
-                   bcb->generation, g_boot_info->boot_generation);
-            continue;
-        }
-        saved = bcb->crc32;
-        bcb->crc32 = 0;
-        if (boot_crc32(bcb, BOOT_CONTROL_BLOCK_SIZE) != saved) {
-            printk("[BOOT] dev %d/%d: control block CRC mismatch\n", dev, part);
-            continue;
-        }
-
-        bcb->slots[slot].boot_result = BOOT_RESULT_OK;
-        bcb->slots[slot].attempt_counter = 0;
-        bcb->crc32 = 0;
-        bcb->crc32 = boot_crc32(bcb, BOOT_CONTROL_BLOCK_SIZE);
-
-        {
-            int w1 = bwrite(dev, part, bcb, 0,
-                            BOOT_CONTROL_BLOCK_SIZE / 512);
-            int w2 = bwrite(dev, part, bcb,
-                            BOOT_CONTROL_BLOCK_BACKUP / 512,
-                            BOOT_CONTROL_BLOCK_SIZE / 512);
-            if (w1 >= 0 && w2 >= 0) {
-                ok = 1;
-            } else {
-                printk("[BOOT] dev %d/%d: write failed (primary %d, backup %d)\n",
-                       dev, part, w1, w2);
-            }
-        }
-        break;
-    }
-    kfree(bcb);
-    if (ok)
-        printk("[BOOT] slot %u marked good\n", slot);
-    else
-        printk("[BOOT] control block not found to mark slot %u good\n", slot);
-}
-
 /* Boot protocol hand-off (see include/bootinfo.h). */
 boot_info_t *g_boot_info = NULL;
 char boot_console[16] = "tty0";
+char boot_root_spec[128] = "";
 
-/* Pick the console=word out of the boot command line.  Only the device
- * name is needed by the kernel; userspace gets it via CONSOLE=. */
+/* Pick console=... and root=... out of the boot command line.  Only the
+ * console device name is needed by the kernel; userspace gets it via
+ * CONSOLE=.  A root= value of UUID=.../LABEL=... selects root by volume
+ * identity; otherwise the BCB root_partition fallback is used. */
 static void parse_cmdline(const char *cmd)
 {
     while (*cmd) {
-        const char *v;
-        int n = 0;
+        const char *start, *v;
+        int len = 0, n = 0;
+
         while (*cmd == ' ' || *cmd == '\t' || *cmd == '\r' || *cmd == '\n')
             cmd++;
-        if (cmd[0] == 'c' && cmd[1] == 'o' && cmd[2] == 'n' && cmd[3] == 's' &&
-            cmd[4] == 'o' && cmd[5] == 'l' && cmd[6] == 'e' && cmd[7] == '=') {
-            v = cmd + 8;
-            while (*v && *v != ' ' && *v != '\t' && *v != '\r' && *v != '\n' &&
-                   n < (int)sizeof(boot_console) - 1)
+        start = cmd;
+        while (*cmd && *cmd != ' ' && *cmd != '\t' && *cmd != '\r' &&
+               *cmd != '\n')
+            cmd++;
+        len = (int)(cmd - start);
+        if (len > 8 && strncmp(start, "console=", 8) == 0) {
+            v = start + 8;
+            while (v < start + len && n < (int)sizeof(boot_console) - 1)
                 boot_console[n++] = *v++;
             boot_console[n] = '\0';
             if (n == 0)
                 strcpy(boot_console, "tty0");
-            return;
+        } else if (len > 5 && strncmp(start, "root=", 5) == 0) {
+            v = start + 5;
+            while (v < start + len && n < (int)sizeof(boot_root_spec) - 1)
+                boot_root_spec[n++] = *v++;
+            boot_root_spec[n] = '\0';
         }
-        while (*cmd && *cmd != ' ' && *cmd != '\t' && *cmd != '\r' && *cmd != '\n')
-            cmd++;
     }
+}
+
+static int ascii_ci_equal(const char *a, const char *b)
+{
+    for (;;) {
+        char ca = *a++, cb = *b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+        if (ca != cb)
+            return 0;
+        if (ca == '\0')
+            return 1;
+    }
+}
+
+static int root_spec_matches(const fs_volume_info_t *info)
+{
+    if (strncmp(boot_root_spec, "UUID=", 5) == 0)
+        return info->has_uuid && ascii_ci_equal(info->uuid, boot_root_spec + 5);
+    if (strncmp(boot_root_spec, "LABEL=", 6) == 0)
+        return ascii_ci_equal(info->label, boot_root_spec + 6);
+    return 0;
+}
+
+static int root_is_partition_dev(int dev)
+{
+    return (dev >= 4 && dev <= 7) || (dev >= 12 && dev <= 15);
+}
+
+/* Map /dev/hda2, /dev/sda1, /dev/cd0, /dev/fd0 to (block dev, partition). */
+static int root_devname_target(const char *spec, int *dev, int *part)
+{
+    const char *n;
+    if (strncmp(spec, "/dev/", 5) != 0)
+        return 0;
+    n = spec + 5;
+    if (strlen(n) == 4 && n[3] >= '1' && n[3] <= '4') {
+        int base = -1;
+        if (strncmp(n, "hda", 3) == 0) base = 4;
+        else if (strncmp(n, "hdb", 3) == 0) base = 5;
+        else if (strncmp(n, "hdc", 3) == 0) base = 6;
+        else if (strncmp(n, "hdd", 3) == 0) base = 7;
+        else if (strncmp(n, "sda", 3) == 0) base = 12;
+        else if (strncmp(n, "sdb", 3) == 0) base = 13;
+        else if (strncmp(n, "sdc", 3) == 0) base = 14;
+        else if (strncmp(n, "sdd", 3) == 0) base = 15;
+        if (base >= 0) {
+            *dev = base;
+            *part = n[3] - '0';
+            return 1;
+        }
+    }
+    if (strcmp(n, "cd0") == 0) { *dev = 16; *part = 0; return 1; }
+    if (strcmp(n, "fd0") == 0) { *dev = 17; *part = 0; return 1; }
+    return 0;
+}
+
+static int try_mount_root_candidate(int dev, int part, int match_spec)
+{
+    fs_volume_info_t info;
+    if (fs_probe_volume(dev, part, &info) < 0)
+        return 0;
+    if (match_spec && !root_spec_matches(&info))
+        return 0;
+    if (fs_mount(dev, part, info.fstype, "/") == 0) {
+        printk("[KERNEL] root mounted: dev %d part %d type %s label '%s'\n",
+               dev, part, info.fstype, info.label);
+        return 1;
+    }
+    return 0;
+}
+
+static int mount_root_filesystem(void)
+{
+    int ids[32];
+    int n = block_get_ids(ids, 32);
+    int spec_ok = 0;
+
+    if (boot_root_spec[0]) {
+        int dev, part;
+        if (strncmp(boot_root_spec, "UUID=", 5) == 0 ||
+            strncmp(boot_root_spec, "LABEL=", 6) == 0) {
+            for (int i = 0; i < n; i++) {
+                int id = ids[i];
+                if (root_is_partition_dev(id)) {
+                    for (int p = 1; p <= 4; p++)
+                        if (try_mount_root_candidate(id, p, 1))
+                            return 1;
+                } else if (id >= 16) {
+                    if (try_mount_root_candidate(id, 0, 1))
+                        return 1;
+                }
+            }
+            /* Second pass: filesystems directly on a raw IDE/AHCI disk
+             * (no partition table).  Partitions were preferred above so a
+             * partitioned disk is not probed as a whole. */
+            for (int i = 0; i < n; i++) {
+                int id = ids[i];
+                if (!root_is_partition_dev(id) && id < 16 &&
+                    try_mount_root_candidate(id, 0, 1))
+                    return 1;
+            }
+            printk("[KERNEL] root= '%s' not found\n", boot_root_spec);
+            return 0;
+        }
+        if (root_devname_target(boot_root_spec, &dev, &part)) {
+            if (try_mount_root_candidate(dev, part, 0)) {
+                spec_ok = 1;
+            } else {
+                printk("[KERNEL] root device '%s' not usable\n",
+                       boot_root_spec);
+            }
+            if (spec_ok)
+                return 1;
+        } else {
+            printk("[KERNEL] unsupported root= spec '%s'\n", boot_root_spec);
+        }
+    }
+
+    /* Fallback: the BCB root_partition on any registered partition device. */
+    int root_part = 2;
+    if (g_boot_info && g_boot_info->root_partition >= 1 &&
+        g_boot_info->root_partition <= 4)
+        root_part = (int)g_boot_info->root_partition;
+    for (int i = 0; i < n; i++) {
+        if (root_is_partition_dev(ids[i]) &&
+            try_mount_root_candidate(ids[i], root_part, 0))
+            return 1;
+    }
+    printk("[KERNEL] failed to mount root filesystem (partition %d)\n",
+           root_part);
+    return 0;
 }
 
 /* =========================================================================
@@ -235,8 +260,8 @@ void kernel_main(boot_info_t *boot)
                    (uint32_t)(e->base + e->length), e->type);
         }
         if (g_boot_info->version >= 2) {
-            printk("[BOOT] v2 slot %u generation %u, boot volume LBA %u..%u\n",
-                   g_boot_info->boot_slot, g_boot_info->boot_generation,
+            printk("[BOOT] v2 generation %u, boot volume LBA %u..%u\n",
+                   g_boot_info->boot_generation,
                    g_boot_info->boot_volume_lba,
                    g_boot_info->boot_volume_lba +
                        g_boot_info->boot_volume_sectors - 1);
@@ -329,6 +354,9 @@ void kernel_main(boot_info_t *boot)
     devfs_init();   /* register devfs type (init mounts it at /dev) */
     minix3_init();  /* register minix3 filesystem driver */
     ext2_init();    /* register ext2 filesystem driver */
+    fat_init();     /* register FAT12/16/32 driver */
+    iso9660_init(); /* register ISO9660 driver */
+    bootvol_init(); /* register the boot volume filesystem */
     procfs_init();  /* register procfs type (init mounts it at /proc) */
     tmpfs_init();   /* register tmpfs type (init mounts it at /tmp) */
 
@@ -337,43 +365,13 @@ void kernel_main(boot_info_t *boot)
     /* ------------------------------------------------------------------
      * Mount root filesystem
      * ------------------------------------------------------------------ */
-    /* Disk layout (see tools/mkimage.py):
-     *   partition 1 = FAT16 boot partition (boot loader + /boot/kernel.elf)
-     *   partition 2 = ext2 root filesystem (/init, /bin, ...)
-     * The boot loader records the root partition in boot_info.  The physical
-     * disk is whichever block device actually carries that partition: IDE
-     * disks register their partition-table device as 4..7 and AHCI disks as
-     * 12..15 (see part_mbr.c), so try each candidate instead of guessing
-     * from the presence of an AHCI controller. */
-    {
-        static const int root_candidates[] = { 4, 5, 6, 7, 12, 13, 14, 15 };
-        int root_part = 2;
-        int mounted = 0;
-        uint32_t i;
-
-        if (g_boot_info && g_boot_info->root_partition)
-            root_part = (int)g_boot_info->root_partition;
-        if (root_part < 1 || root_part > 4)
-            root_part = 2;
-
-        for (i = 0; i < sizeof(root_candidates) / sizeof(root_candidates[0]); i++) {
-            int dev = root_candidates[i];
-            if (fs_mount(dev, root_part, "ext2", "/") == 0) {
-                mounted = 1;
-                break;
-            }
-            if (fs_mount(dev, root_part, "minix3", "/") == 0) {
-                mounted = 1;
-                break;
-            }
-        }
-        if (!mounted) {
-            printk("[KERNEL] Failed to mount root filesystem (partition %d on any IDE/AHCI disk)\n",
-                   root_part);
-            sti();
-            while (1)
-                hlt();
-        }
+    /* Root is selected by `root=UUID=...` / `root=LABEL=...` from the boot
+     * command line, by `root=/dev/...`, or by the BCB root_partition
+     * fallback.  Filesystem identity is probed, so ext2/FAT/ISO all work. */
+    if (!mount_root_filesystem()) {
+        sti();
+        while (1)
+            hlt();
     }
     
     /* ------------------------------------------------------------------
@@ -384,10 +382,6 @@ void kernel_main(boot_info_t *boot)
         sti();
         while (1);
     }
-
-    /* The slot booted far enough for init to exist: clear its attempt
-     * counter so a later reboot does not count this boot as a failure. */
-    bootctl_mark_slot_good();
 
     printk("[KERNEL] Init process spawned, entering scheduler loop\n\n");
     

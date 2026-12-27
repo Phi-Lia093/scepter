@@ -443,6 +443,26 @@ int fs_is_pseudo_fs(const char *fs_name)
     return -1;
 }
 
+int fs_probe_volume(int device_id, int partition_id,
+                    fs_volume_info_t *info)
+{
+    if (!info)
+        return -1;
+    for (int i = 0; i < MAX_MOUNT_POINTS; i++) {
+        if (!fs_drivers[i].in_use ||
+            (fs_drivers[i].flags & FS_FLAG_PSEUDO) ||
+            !fs_drivers[i].ops.probe)
+            continue;
+        memset(info, 0, sizeof(*info));
+        strncpy(info->fstype, fs_drivers[i].fs_name,
+                sizeof(info->fstype) - 1);
+        if (fs_drivers[i].ops.probe(device_id, partition_id, info) == 0)
+            return 0;
+    }
+    memset(info, 0, sizeof(*info));
+    return -1;
+}
+
 int fs_is_mounted(const char *mount_path)
 {
     if (!mount_path) return 0;

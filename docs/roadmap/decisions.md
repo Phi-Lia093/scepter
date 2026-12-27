@@ -42,12 +42,16 @@
      features. A 486 uses PIC/PIT and IDE. AHCI remains disabled on CPUs without
      a usable TSC until a PIT-based timeout path is written.
 
-6. **Boot redesign is part of Milestone 1.**
-   - Replace the FAT16 boot path with a raw Scepter boot volume, a fixed Boot
-     Control Block and A/B kernel slots.
-   - Keep the root filesystem separate from the kernel slots. The root remains
+6. **Boot redesign is part of Milestone 1; simplified in 5.2.**
+   - Replace the FAT16 boot path with a raw Scepter boot volume and fixed Boot
+     Control Block.
+   - Phase 5.2 superseded the original A/B kernel slots: the boot volume is
+     now a `bootfs` filesystem with exactly two files, `bcb` and a single
+     `kernel.img`.  There is no slot/fallback policy; a failed validation or
+     load is a boot error.
+   - Keep the root filesystem separate from the boot volume. The root remains
      ext2 for now; later root/media filesystems are separate work.
-   - The raw boot volume, Boot Control Block and A/B slots replace the FAT16
+   - The raw boot volume, Boot Control Block and bootfs replace the FAT16
      stage 2 path; the temporary FAT16 fallback partition has been removed.
 
 7. **FPU/SSE context is required before POSIX/FP validation.**
