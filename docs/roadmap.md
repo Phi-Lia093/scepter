@@ -185,6 +185,14 @@ win.
   foreground jobs. A dynamic musl test passed `tcsetpgrp`/`tcgetpgrp` and a
   negative-PID `kill` that terminated a child process group. Shell pipelines
   still work. `pause` (29) was also added because musl's `pause()` used it.
+- File-backed VMAs now hold a refcounted `open_file_t` reference instead of
+  relying on the original fd number. `fork` and `vma_split_at` take additional
+  references, page faults read through the held file, and shared writeback on
+  `munmap`/exit uses it. A dynamic musl test mmapped a file, closed the fd,
+  reopened a different file (which took the same fd number), then faulted the
+  old mapping; the page still came from the original file. fd allocation also
+  now chooses the lowest free descriptor, matching Linux and exercising the
+  reuse case.
 
 ### 2.2 Not done yet
 
@@ -206,9 +214,7 @@ win.
   background-read/write enforcement. Foreground group signaling and basic
   shell job-group setup work.
 - Dynamic loading has only been exercised with the interpreter/libc itself;
-  loading additional file-backed shared libraries is not yet tested. File-backed
-  VMA lifetime (holding the backing open file across fd close) still needs
-  hardening.
+  loading additional file-backed shared libraries is not yet tested.
 - The boot loader still uses FAT16 and stage 2 still reads a file.
 - x87 use on a no-FPU machine faults, but user `#NM`/`#UD` exceptions are still
   routed through the kernel panic path rather than delivered as signals. Full
@@ -545,8 +551,8 @@ current `init`/coreutils.
 1. Finish the remaining Linux ABI: `rt_sigtimedwait`, relative `*at` through a
    directory fd, and controlling-terminal/session semantics
    (`TIOCSCTTY`/`SIGTTIN`/`SIGTTOU`).
-2. Harden file-backed VMA lifetime and test additional shared libraries beyond
-   the interpreter/libc. Verify `MAP_FIXED` and partial `munmap` under that use.
+2. Test additional shared libraries beyond the interpreter/libc. Verify
+   `MAP_FIXED` and partial `munmap` under that use.
 3. Remove the legacy private syscall numbers from the kernel dispatcher now
    that the default userland uses only the Linux i386 ABI.
 4. Start the raw boot redesign in parallel: control-block format, image-builder

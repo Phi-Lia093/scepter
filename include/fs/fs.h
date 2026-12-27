@@ -373,6 +373,16 @@ int fs_set_cloexec(int fd, int on);
 /** Read at an explicit offset without changing the file offset. */
 int fs_pread(int fd, void *buf, size_t count, uint32_t offset);
 
+/* Reference-counted open_file helpers for VMAs.  A VMA holds its own
+ * reference so an mmap survives close(fd) and fd-number reuse. */
+open_file_t *fs_get_file(int fd);
+open_file_t *fs_file_get(open_file_t *file);
+void fs_file_put(open_file_t *file);
+int fs_pread_file(open_file_t *file, void *buf, size_t count,
+                  uint32_t offset);
+int fs_pwrite_file(open_file_t *file, const void *buf, size_t count,
+                   uint32_t offset);
+
 /** Write at an explicit offset without changing the file offset. */
 int fs_pwrite(int fd, const void *buf, size_t count, uint32_t offset);
 

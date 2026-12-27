@@ -31,7 +31,8 @@ typedef struct vma {
     uintptr_t vm_type;        /* VMA_HEAP, VMA_STACK, VMA_MMAP, VMA_CODE */
 
     /* ---- File-backed mmap support ---- */
-    int         vm_fd;          /* backing fd for VMA_MMAP (-1 = anonymous) */
+    int         vm_fd;          /* original fd number (-1 = anonymous)      */
+    struct open_file *vm_file;  /* refcounted backing file (NULL = none)    */
     uintptr_t vm_file_off;    /* base offset in the backing file          */
     int         vm_shared;      /* 1 = MAP_SHARED (write-back on unmap)     */
     uintptr_t vm_phys_base;   /* physical base for VM_IO device maps      */

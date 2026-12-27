@@ -234,6 +234,9 @@ static void open_file_put(open_file_t *file)
  * File Descriptor Entry Management
  * ========================================================================= */
 
+static int alloc_fd_number(void);
+static fd_entry_t *find_fd_entry(int fd);
+
 static fd_entry_t *alloc_fd_entry(open_file_t *file)
 {
     /* Enforce RLIMIT_NOFILE. */
@@ -248,12 +251,21 @@ static fd_entry_t *alloc_fd_entry(open_file_t *file)
     fd_entry_t *fde = (fd_entry_t *)kalloc(sizeof(fd_entry_t));
     if (!fde) return NULL;
 
-    fde->fd      = current->next_fd++;
+    fde->fd      = alloc_fd_number();
     fde->file    = file;
     fde->cloexec = 0;
 
     list_add_tail(&fde->node, &current->files);
     return fde;
+}
+
+/* Linux always hands out the lowest available descriptor. */
+static int alloc_fd_number(void)
+{
+    for (int fd = 0; ; fd++) {
+        if (!find_fd_entry(fd))
+            return fd;
+    }
 }
 
 static fd_entry_t *find_fd_entry(int fd)
@@ -263,6 +275,61 @@ static fd_entry_t *find_fd_entry(int fd)
         if (fde->fd == fd) return fde;
     }
     return NULL;
+}
+
+open_file_t *fs_file_get(open_file_t *file)
+{
+    if (file)
+        file->refcount++;
+    return file;
+}
+
+void fs_file_put(open_file_t *file)
+{
+    open_file_put(file);
+}
+
+open_file_t *fs_get_file(int fd)
+{
+    fd_entry_t *fde = find_fd_entry(fd);
+    if (!fde || !fde->file)
+        return NULL;
+    return fs_file_get(fde->file);
+}
+
+static int fs_file_io_at(open_file_t *file, void *buf, size_t count,
+                         uint32_t offset, int write_op)
+{
+    if (!file || file->pipe)
+        return -1;
+    fs_ops_t *ops = &fs_drivers[file->fs_id].ops;
+    if (!ops->seek || (write_op ? !ops->write : !ops->read))
+        return -1;
+
+    uint32_t saved = file->offset;
+    uint32_t new_offset = 0;
+    if (ops->seek(file->file_private, (int32_t)offset, SEEK_SET,
+                  &new_offset) != 0)
+        return -1;
+
+    int n = write_op ? ops->write(file->file_private, buf, count)
+                     : ops->read(file->file_private, buf, count);
+
+    uint32_t restore_off = 0;
+    ops->seek(file->file_private, (int32_t)saved, SEEK_SET, &restore_off);
+    file->offset = saved;
+    return n;
+}
+
+int fs_pread_file(open_file_t *file, void *buf, size_t count, uint32_t offset)
+{
+    return fs_file_io_at(file, buf, count, offset, 0);
+}
+
+int fs_pwrite_file(open_file_t *file, const void *buf, size_t count,
+                   uint32_t offset)
+{
+    return fs_file_io_at(file, (void *)buf, count, offset, 1);
 }
 
 static void free_fd_entry(int fd)
@@ -563,7 +630,7 @@ int fs_pipe(int fds[2])
 
     fd_entry_t *rfde = (fd_entry_t *)kalloc(sizeof(fd_entry_t));
     if (!rfde) { kfree(rfile); pipe_read_release(pipe); return -1; }
-    rfde->fd      = current->next_fd++;
+    rfde->fd      = alloc_fd_number();
     rfde->file    = rfile;
     rfde->cloexec = 0;
     list_add_tail(&rfde->node, &current->files);
@@ -575,7 +642,7 @@ int fs_pipe(int fds[2])
 
     fd_entry_t *wfde = (fd_entry_t *)kalloc(sizeof(fd_entry_t));
     if (!wfde) { kfree(wfile); fs_close(rfde->fd); pipe_write_release(pipe); return -1; }
-    wfde->fd      = current->next_fd++;
+    wfde->fd      = alloc_fd_number();
     wfde->file    = wfile;
     wfde->cloexec = 0;
     list_add_tail(&wfde->node, &current->files);

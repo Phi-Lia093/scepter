@@ -90,13 +90,15 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
     /* Zero the page */
     memset(page_virt, 0, PAGE_SIZE);
 
-    /* File-backed mapping: load the page content from the file.
-     * The fd belongs to the faulting process (vma->vm_fd was captured
-     * at mmap() time and its refcount keeps the open_file alive). */
-    if (vma->vm_fd >= 0 && vma->vm_type == VMA_MMAP) {
+    /* File-backed mapping: load the page content from the file.  The VMA
+     * holds its own open_file reference, so this remains valid after the
+     * original fd is closed and even after the fd number is reused. */
+    if (vma->vm_type == VMA_MMAP && !(vma->vm_flags & VM_IO)) {
         uint32_t file_off = vma->vm_file_off + (vaddr - vma->vm_start);
-        extern int fs_pread(int fd, void *buf, size_t count, uint32_t offset);
-        fs_pread(vma->vm_fd, page_virt, PAGE_SIZE, file_off);
+        if (vma->vm_file)
+            fs_pread_file(vma->vm_file, page_virt, PAGE_SIZE, file_off);
+        else if (vma->vm_fd >= 0)
+            fs_pread(vma->vm_fd, page_virt, PAGE_SIZE, file_off);
     }
     
     /* Get physical address */

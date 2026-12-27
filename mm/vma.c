@@ -32,6 +32,7 @@ vma_t *vma_create(uintptr_t start, uintptr_t end, uint32_t flags, uint32_t type)
     vma->vm_flags = flags;
     vma->vm_type = type;
     vma->vm_fd = -1;         /* anonymous by default */
+    vma->vm_file = NULL;
     vma->vm_file_off = 0;
     vma->vm_shared = 0;
     vma->vm_phys_base = 0;
@@ -49,6 +50,12 @@ void vma_destroy(vma_t *vma)
     /* Remove from list if still linked */
     if (!list_empty(&vma->list)) {
         list_del(&vma->list);
+    }
+
+    /* Drop the VMA's reference to a file-backed mmap. */
+    if (vma->vm_file) {
+        fs_file_put(vma->vm_file);
+        vma->vm_file = NULL;
     }
     
     /* Free VMA structure */
@@ -101,8 +108,9 @@ int vma_split_at(task_struct_t *task, vma_t *vma, uintptr_t addr)
         return -1;
 
     right->vm_fd = vma->vm_fd;
+    right->vm_file = fs_file_get(vma->vm_file);
     right->vm_shared = vma->vm_shared;
-    if (vma->vm_fd >= 0)
+    if (vma->vm_file || vma->vm_fd >= 0)
         right->vm_file_off = vma->vm_file_off + (addr - vma->vm_start);
     if (vma->vm_flags & VM_IO)
         right->vm_phys_base = vma->vm_phys_base + (addr - vma->vm_start);
@@ -268,7 +276,7 @@ void mm_writeback_shared(task_struct_t *task)
     list_for_each(pos, &task->mm.vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
 
-        if (vma->vm_type != VMA_MMAP || vma->vm_fd < 0 || !vma->vm_shared)
+        if (vma->vm_type != VMA_MMAP || !vma->vm_file || !vma->vm_shared)
             continue;
         /* Device mappings (VM_IO) have no backing file to write back to. */
         if (vma->vm_flags & VM_IO)
@@ -280,9 +288,7 @@ void mm_writeback_shared(task_struct_t *task)
 
             uint32_t file_off = vma->vm_file_off + (a - vma->vm_start);
             /* The page is mapped into user space; read it directly. */
-            extern int fs_pwrite(int fd, const void *buf, size_t count,
-                                 uint32_t offset);
-            fs_pwrite(vma->vm_fd, (const void *)a, 0x1000, file_off);
+            fs_pwrite_file(vma->vm_file, (const void *)a, 0x1000, file_off);
         }
     }
 }

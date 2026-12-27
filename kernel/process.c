@@ -296,6 +296,7 @@ int sys_fork(registers_t *regs)
             return -1;
         }
         cvma->vm_fd       = pvma->vm_fd;
+        cvma->vm_file     = fs_file_get(pvma->vm_file);
         cvma->vm_file_off = pvma->vm_file_off;
         cvma->vm_shared   = pvma->vm_shared;
         

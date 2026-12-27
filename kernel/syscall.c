@@ -673,7 +673,7 @@ static int mm_unmap_range(task_struct_t *task, uint32_t start, uint32_t end)
                 return -ENOMEM;
         }
 
-        if (vma->vm_fd >= 0 && vma->vm_shared &&
+        if (vma->vm_file && vma->vm_shared &&
             !(vma->vm_flags & VM_IO)) {
             for (uint32_t a = vma->vm_start; a < vma->vm_end; a += 0x1000) {
                 if (mmu_user_present(task, a)) {
@@ -681,7 +681,7 @@ static int mm_unmap_range(task_struct_t *task, uint32_t start, uint32_t end)
                         vma->vm_file_off + (a - vma->vm_start);
                     char page[0x1000];
                     if (copy_from_user(page, (void *)a, 0x1000) == 0)
-                        fs_pwrite(vma->vm_fd, page, 0x1000, file_off);
+                        fs_pwrite_file(vma->vm_file, page, 0x1000, file_off);
                 }
             }
         }
@@ -792,6 +792,13 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
     vma->vm_fd       = is_anon ? -1 : fd;
     vma->vm_file_off = offset;
     vma->vm_shared   = (flags & LINUX_MAP_SHARED) ? 1 : 0;
+    if (!is_anon) {
+        vma->vm_file = fs_get_file(fd);
+        if (!vma->vm_file) {
+            vma_destroy(vma);
+            return -EBADF;
+        }
+    }
 
     /* Device memory mapping (e.g. /dev/fb0): ask the filesystem for the
      * device's physical base and mark the VMA VM_IO so page faults map
