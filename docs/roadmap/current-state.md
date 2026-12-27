@@ -229,7 +229,8 @@
   PIO fallback.  A 3.5" 1.44 MB floppy driver uses DMA channel 2 and exposes
   `/dev/fd0` and `/dev/fd1` (block devices 17 and 18) with lazy media
   detection.  `fat` reads and writes FAT12/FAT16/FAT32 (8.3, VFAT LFN,
-  create/write/append/truncate, mkdir/rmdir/unlink/rename); `iso9660` reads
+  create/write/append/truncate, mkdir/rmdir/unlink/rename, DOS timestamps,
+  FAT32 FSInfo, read-only attribute enforcement, chmod/utime); `iso9660` reads
   basic ISO9660/PVD.  Root discovery accepts `root=UUID=...` /
   `root=LABEL=...` (ext2, FAT, ISO9660) and `root=/dev/...`, with the BCB
   `root_partition` fallback; userland `mount` and the mount syscall auto-probe
@@ -280,17 +281,19 @@ following are non-blocking and remain as follow-up work:
   ceiling is not managed.
 - Storage limits: ISO9660 is basic PVD only (no Joliet, Rock Ridge,
   multi-extent or interleaved files); the floppy driver is 3.5" 1.44 MB
-  drives A/B only; FAT has no exFAT, no long-name case-only rename update and
-  no directory-into-its-own-subtree protection.  No USB storage, El Torito,
-  installer/rescue media or userland self-update command yet.  AHCI is left
-  unchanged and is not the default test/boot disk.
+  drives A/B only; FAT has no exFAT, no backup-FSInfo update, no long-name
+  case-only rename update and no directory-into-its-own-subtree protection.
+  FAT timestamps have DOS two-second/date-only semantics.  No USB storage,
+  El Torito, installer/rescue media or userland self-update command yet.
+  AHCI is left unchanged and is not the default test/boot disk.
 - There are no Linux sockets, no threads/futex and no SMP.
 - The QEMU matrix smoke tests cover the four CPUs at 128 MiB, plus
   `486,-fpu` at 512 MiB and 1 GiB, the `isapc` TSC/PIT clocksource fallbacks,
   storage runs with FAT12 floppy drives A and B, FAT16/FAT32 disks, an
   ISO9660 CD over ATAPI DMA and the bootfs volume, plus FAT write/delete/
-  mkdir/rename tests on all three FAT variants; AHCI and the remaining device
-  combinations have not all been re-run on this revision.
+  mkdir/rename, FSInfo, timestamp and read-only attribute tests on all three
+  FAT variants; AHCI and the remaining device combinations have not all been
+  re-run on this revision.
 - The missing hardware support is detailed in section 2.3.
 
 ### 2.3 Hardware gaps
@@ -305,7 +308,7 @@ following are non-blocking and remain as follow-up work:
 | Console/video | VGA text; stage-2 INT 10h VBE BIOS linear mode; DISPI VBE fallback | Real VBE card coverage beyond QEMU not validated |
 | Input | PS/2 keyboard and mouse, serial console | No USB HID, serial mouse or touchpad-specific support |
 | Storage | IDE/ATA PIO LBA28+LBA48 and bus-master DMA, ATAPI CD over DMA (PIO fallback), 1.44 MB floppy drives A/B, MBR; AHCI unchanged (not default) | No SCSI, USB storage, GPT or other floppy formats |
-| Filesystems | ext2, minix3, read/write FAT12/16/32, ISO9660 (basic, read-only), tmpfs, devfs, procfs, bootfs mount (`bootvol`), root UUID/LABEL, mount auto-probe | No exFAT, ext3 journal, Joliet/Rock Ridge or ISO multi-extent |
+| Filesystems | ext2, minix3, read/write FAT12/16/32 (LFN, FSInfo, timestamps, read-only attribute), ISO9660 (basic, read-only), tmpfs, devfs, procfs, bootfs mount (`bootvol`), root UUID/LABEL, mount auto-probe | No exFAT/backup FSInfo, ext3 journal, Joliet/Rock Ridge or ISO multi-extent |
 | Networking | RTL8139; raw frames; ARP/ICMP echo | No NE2000/3c90x/e1000, TCP/UDP/DHCP/DNS or socket API |
 | Audio | PC speaker | No SB16/AdLib/AC'97/OSS-style PCM |
 | Power | ACPI shutdown | No APM fallback, sleep states or battery/thermal interface |

@@ -77,8 +77,11 @@ media/installer work is deferred as requested.**
   FAT12 packed entries, exFAT rejected).  It supports create/write/append/
   truncate, mkdir/rmdir, unlink and rename (including cross-directory renames
   and directory `..` updates), with cluster and directory allocation.
-  `iso9660` is a read-only basic ISO9660/PVD driver (no Joliet/Rock Ridge,
-  multi-extent or interleaved files).
+  FAT32 FSInfo free-count/next-free updates, DOS creation/access/write
+  timestamps, read-only attribute enforcement (write/truncate/unlink/rename/
+  utime are denied) and chmod/utime hooks are implemented.  `iso9660` is a
+  read-only basic ISO9660/PVD driver (no Joliet/Rock Ridge, multi-extent or
+  interleaved files).
 - Root discovery supports `root=UUID=...` and `root=LABEL=...` for ext2, FAT
   and ISO9660 (and `root=/dev/...` for an explicit device); the BCB
   `root_partition` remains the fallback.  Partitions are probed before raw
@@ -100,7 +103,8 @@ media/installer work is deferred as requested.**
   as a bootfs file.
 - Deferred (as requested): USB mass storage, El Torito, floppy/CD install
   boot media, installer/rescue media, and a userland self-update command.
-  FAT write support, multi-floppy drives and ATAPI DMA are implemented.
+  FAT write support including FSInfo/timestamps/read-only attributes,
+  multi-floppy drives and ATAPI DMA are implemented.
 
 ### 5.3 POSIX sockets and networking
 

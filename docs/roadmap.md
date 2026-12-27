@@ -55,8 +55,9 @@ in missing pages.  The legacy 16-bit uid/gid syscalls are removed.
 **Storage/filesystems (5.2) implemented:** IDE/ATA is the default disk with
 LBA48 and bus-master DMA (PIO fallback), ATAPI CD-ROM over DMA (`/dev/cd0`),
 and a 1.44 MB floppy driver for drives A/B (`/dev/fd0`, `/dev/fd1`);
-read/write FAT12/FAT16/FAT32 and basic read-only ISO9660 drivers; root
-discovery by UUID/label (ext2/FAT/ISO) and `/dev/...`; userland mount
+read/write FAT12/FAT16/FAT32 (LFN, FSInfo, timestamps, read-only attribute)
+and basic read-only ISO9660 drivers; root discovery by UUID/label
+(ext2/FAT/ISO) and `/dev/...`; userland mount
 auto-probing (including `/dev/hda1` as `bootvol`); the two-file
 `bootfs`/`bootvol` boot volume and single-kernel boot sequence.  USB/El
 Torito/installer/rescue media and floppy/CD boot remain deferred.

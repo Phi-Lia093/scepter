@@ -3,8 +3,8 @@
  *
  * The driver reads the BPB, walks the on-disk FAT for cluster chains, and
  * exposes files/directories through the Scepter VFS.  Read and write paths
- * use bread()/bwrite(); cluster allocation and directory entry updates are
- * performed in place.
+ * use bread()/bwrite(); cluster allocation, directory entry updates, FAT32
+ * FSInfo, DOS timestamps and the read-only attribute are maintained in place.
  * ============================================================================ */
 
 #include "fs/fat.h"
@@ -14,6 +14,7 @@
 #include "lib/printk.h"
 #include "lib/string.h"
 #include "errno.h"
+#include "timer.h"
 
 /* ============================================================================
  * On-disk constants
@@ -65,7 +66,10 @@ typedef struct fat_fs {
     uint32_t cluster_count;
     uint32_t fat_type;          /* 12, 16 or 32 */
     uint32_t volume_id;         /* 32-bit volume serial from the boot sector */
-    uint32_t free_clusters;     /* counted once at mount time */
+    uint32_t free_clusters;     /* maintained by cluster alloc/free */
+    uint32_t fsinfo_sector;     /* FAT32 FSInfo sector, 0 if unavailable */
+    uint32_t next_free_cluster; /* FSInfo allocation hint */
+    int      fsinfo_valid;      /* signatures in the FSInfo sector are valid */
     char     label[64];         /* trimmed boot-sector volume label */
 } fat_fs_t;
 
@@ -134,6 +138,130 @@ static uint32_t fat_get_le32(const uint8_t *p)
            ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) |
            ((uint32_t)p[3] << 24);
+}
+
+static void fat_set_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+/* Civil date <-> days since 1970-01-01 (Howard Hinnant's algorithms). */
+static int64_t fat_days_from_civil(int y, unsigned m, unsigned d)
+{
+    y -= (m <= 2);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? (unsigned)-3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+static void fat_civil_from_days(int64_t z, int *year, unsigned *month,
+                                unsigned *day)
+{
+    z += 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int y = (int)yoe + (int)era * 400;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned mp = (5 * doy + 2) / 153;
+    unsigned d = doy - (153 * mp + 2) / 5 + 1;
+    unsigned m = mp + (mp < 10 ? 3 : (unsigned)-9);
+    y += (m <= 2);
+    *year = y;
+    *month = m;
+    *day = d;
+}
+
+static uint32_t fat_dos_to_unix(uint16_t date, uint16_t time)
+{
+    unsigned day = date & 0x1F;
+    unsigned month = (date >> 5) & 0x0F;
+    unsigned year = ((date >> 9) & 0x7F) + 1980;
+    unsigned hour = (time >> 11) & 0x1F;
+    unsigned minute = (time >> 5) & 0x3F;
+    unsigned second = (time & 0x1F) * 2;
+
+    if (date == 0 || month < 1 || month > 12 || day < 1 || day > 31 ||
+        hour > 23 || minute > 59)
+        return 0;
+    int64_t days = fat_days_from_civil((int)year, month, day);
+    int64_t t = days * 86400 + (int64_t)hour * 3600 + minute * 60 + second;
+    if (t < 0)
+        return 0;
+    if (t > 0xFFFFFFFFll)
+        return 0xFFFFFFFFu;
+    return (uint32_t)t;
+}
+
+static void fat_unix_to_dos(uint64_t unix_sec, uint16_t *date, uint16_t *time)
+{
+    int64_t min_days = fat_days_from_civil(1980, 1, 1);
+    int64_t max_days = fat_days_from_civil(2107, 12, 31);
+    uint64_t days_u = unix_sec / 86400u;
+    uint32_t sod = (uint32_t)(unix_sec % 86400u);
+    int64_t days;
+
+    if (days_u > (uint64_t)(max_days + 1)) {
+        days = max_days;
+        sod = 86398;
+    } else {
+        days = (int64_t)days_u;
+        if (days < min_days) {
+            days = min_days;
+            sod = 0;
+        }
+        if (days > max_days) {
+            days = max_days;
+            sod = 86398;
+        }
+    }
+    int y;
+    unsigned m, d;
+    fat_civil_from_days(days, &y, &m, &d);
+    unsigned hour = sod / 3600;
+    unsigned minute = (sod % 3600) / 60;
+    unsigned second = sod % 60;
+    *date = (uint16_t)(((y - 1980) << 9) | (m << 5) | d);
+    *time = (uint16_t)((hour << 11) | (minute << 5) | (second / 2));
+}
+
+static void fat_now_dos(uint16_t *date, uint16_t *time)
+{
+    fat_unix_to_dos((uint64_t)clock_realtime_sec(), date, time);
+}
+
+static void fat_stamp_new_entry(uint8_t raw[FAT_DENTRY_SIZE])
+{
+    uint16_t date, time;
+    fat_now_dos(&date, &time);
+    raw[13] = 0;
+    raw[14] = (uint8_t)(time & 0xFF);
+    raw[15] = (uint8_t)(time >> 8);
+    raw[16] = (uint8_t)(date & 0xFF);
+    raw[17] = (uint8_t)(date >> 8);
+    raw[18] = (uint8_t)(date & 0xFF);
+    raw[19] = (uint8_t)(date >> 8);
+    raw[22] = (uint8_t)(time & 0xFF);
+    raw[23] = (uint8_t)(time >> 8);
+    raw[24] = (uint8_t)(date & 0xFF);
+    raw[25] = (uint8_t)(date >> 8);
+}
+
+static void fat_touch_entry(uint8_t raw[FAT_DENTRY_SIZE])
+{
+    uint16_t date, time;
+    fat_now_dos(&date, &time);
+    raw[18] = (uint8_t)(date & 0xFF);
+    raw[19] = (uint8_t)(date >> 8);
+    raw[22] = (uint8_t)(time & 0xFF);
+    raw[23] = (uint8_t)(time >> 8);
+    raw[24] = (uint8_t)(date & 0xFF);
+    raw[25] = (uint8_t)(date >> 8);
 }
 
 /* Copy an 11-byte FAT label into out, removing leading/trailing spaces and
@@ -284,6 +412,51 @@ static int fat_write_sector(fat_fs_t *fs, uint32_t sector, const uint8_t *buf)
     if (sector >= fs->total_sectors)
         return -1;
     return fat_write_sector_raw(fs->device_id, fs->partition_id, sector, buf);
+}
+
+/* FAT32 FSInfo: signatures, free-cluster count and next-free hint. */
+static void fat_fsinfo_init(fat_fs_t *fs)
+{
+    uint8_t b[FAT_SECTOR_SIZE];
+    uint32_t next;
+
+    fs->fsinfo_valid = 0;
+    fs->next_free_cluster = 2;
+    if (fs->fat_type != 32 || fs->fsinfo_sector == 0)
+        return;
+    if (fat_read_sector(fs, fs->fsinfo_sector, b) < 0)
+        return;
+    if (fat_get_le32(b + 0) != 0x41615252u ||
+        fat_get_le32(b + 484) != 0x61417272u ||
+        fat_get_le32(b + 508) != 0xAA550000u)
+        return;
+    fs->fsinfo_valid = 1;
+    next = fat_get_le32(b + 492);
+    if (next >= 2 && next <= fs->cluster_count + 1)
+        fs->next_free_cluster = next;
+}
+
+static void fat_fsinfo_update(fat_fs_t *fs)
+{
+    uint8_t b[FAT_SECTOR_SIZE];
+
+    if (fs->fat_type != 32 || fs->fsinfo_sector == 0)
+        return;
+    if (fat_read_sector(fs, fs->fsinfo_sector, b) < 0)
+        return;
+    if (!fs->fsinfo_valid ||
+        fat_get_le32(b + 0) != 0x41615252u ||
+        fat_get_le32(b + 484) != 0x61417272u ||
+        fat_get_le32(b + 508) != 0xAA550000u) {
+        memset(b, 0, sizeof(b));
+        fat_set_le32(b + 0, 0x41615252u);
+        fat_set_le32(b + 484, 0x61417272u);
+        fat_set_le32(b + 508, 0xAA550000u);
+    }
+    fat_set_le32(b + 488, fs->free_clusters);
+    fat_set_le32(b + 492, fs->next_free_cluster);
+    if (fat_write_sector(fs, fs->fsinfo_sector, b) == 0)
+        fs->fsinfo_valid = 1;
 }
 
 /* Write len bytes into every FAT copy at byte_offset within the FAT area. */
@@ -462,8 +635,17 @@ static int fat_zero_cluster(fat_fs_t *fs, uint32_t cluster)
  * end-of-chain.  Returns 0 and sets *out on success. */
 static int fat_alloc_cluster(fat_fs_t *fs, uint32_t *out)
 {
-    for (uint32_t c = 2; c <= fs->cluster_count + 1; c++) {
+    uint32_t start = fs->next_free_cluster;
+    uint32_t last = fs->cluster_count + 1;
+
+    if (start < 2 || start > last)
+        start = 2;
+    for (uint32_t i = 0; i < fs->cluster_count; i++) {
+        uint32_t c = start + i;
         uint32_t value;
+
+        if (c > last)
+            c -= fs->cluster_count;
         if (fat_read_entry(fs, c, &value) < 0)
             return -1;
         if (value != 0)
@@ -476,6 +658,8 @@ static int fat_alloc_cluster(fat_fs_t *fs, uint32_t *out)
         }
         if (fs->free_clusters > 0)
             fs->free_clusters--;
+        fs->next_free_cluster = (c + 1 > last) ? 2 : c + 1;
+        fat_fsinfo_update(fs);
         *out = c;
         return 0;
     }
@@ -487,22 +671,34 @@ static void fat_free_chain(fat_fs_t *fs, uint32_t first)
 {
     uint32_t cluster = first;
     uint32_t guard = 0;
+    uint32_t lowest = 0xFFFFFFFFu;
+    int changed = 0;
 
     while (fat_cluster_valid(fs, cluster) &&
            guard++ <= fs->cluster_count) {
         uint32_t value;
         if (fat_read_entry(fs, cluster, &value) < 0)
-            return;
+            break;
         if (fat_write_entry(fs, cluster, 0) < 0)
-            return;
+            break;
         if (fs->free_clusters < fs->cluster_count)
             fs->free_clusters++;
+        if (cluster < lowest)
+            lowest = cluster;
+        changed = 1;
         if (fs->fat_type == 12 ? value >= 0x0FF8 :
             fs->fat_type == 16 ? value >= 0xFFF8 : value >= 0x0FFFFFF8)
-            return;
+            break;
         if (value < 2 || value > fs->cluster_count + 1)
-            return;
+            break;
         cluster = value;
+    }
+    if (changed) {
+        uint32_t last = fs->cluster_count + 1;
+        if (fs->next_free_cluster < 2 || fs->next_free_cluster > last ||
+            lowest < fs->next_free_cluster)
+            fs->next_free_cluster = lowest;
+        fat_fsinfo_update(fs);
     }
 }
 
@@ -585,6 +781,7 @@ static int fat_parse_bpb(fat_fs_t *fs, const uint8_t *boot)
     uint64_t fat_bytes;
     uint32_t fat_type;
     uint32_t root_cluster = 0;
+    uint32_t fsinfo_sector = 0;
 
     /* A FAT boot sector starts with a short or near jump and ends with the
      * 0x55AA signature. */
@@ -657,6 +854,9 @@ static int fat_parse_bpb(fat_fs_t *fs, const uint8_t *boot)
         if (root_cluster < 2 ||
             (uint64_t)root_cluster > clusters + 1)
             return -1;
+        fsinfo_sector = fat_get_le16(boot + 48);
+        if (fsinfo_sector >= reserved || fsinfo_sector >= total)
+            fsinfo_sector = 0;
         fs->volume_id = fat_get_le32(boot + 67);
         fat_trim_label(fs->label, sizeof(fs->label), boot + 71, 11);
     } else {
@@ -699,6 +899,9 @@ static int fat_parse_bpb(fat_fs_t *fs, const uint8_t *boot)
     fs->cluster_count = (uint32_t)clusters;
     fs->fat_type = fat_type;
     fs->free_clusters = 0;
+    fs->fsinfo_sector = fsinfo_sector;
+    fs->next_free_cluster = 2;
+    fs->fsinfo_valid = 0;
 
     return 0;
 }
@@ -1548,6 +1751,7 @@ static void fat_build_short_entry(uint8_t raw[FAT_DENTRY_SIZE],
     raw[29] = (uint8_t)((size >> 8) & 0xFF);
     raw[30] = (uint8_t)((size >> 16) & 0xFF);
     raw[31] = (uint8_t)((size >> 24) & 0xFF);
+    fat_stamp_new_entry(raw);
 }
 
 /* Build a VFAT LFN entry for one 13-character segment. */
@@ -2088,7 +2292,7 @@ static int fat_resize_file(fat_fs_t *fs, uint32_t *first_cluster,
 }
 
 static void fat_fill_stat(uint8_t attr, uint32_t size, uint32_t inode,
-                          stat_t *st)
+                          const uint8_t *raw, stat_t *st)
 {
     memset(st, 0, sizeof(*st));
     st->inode = inode;
@@ -2098,14 +2302,21 @@ static void fat_fill_stat(uint8_t attr, uint32_t size, uint32_t inode,
     st->atime = 0;
     st->mtime = 0;
 
+    if (raw) {
+        st->ctime = fat_dos_to_unix(fat_get_le16(raw + 16),
+                                    fat_get_le16(raw + 14));
+        st->atime = fat_dos_to_unix(fat_get_le16(raw + 18), 0);
+        st->mtime = fat_dos_to_unix(fat_get_le16(raw + 24),
+                                    fat_get_le16(raw + 22));
+    }
     if (attr & FAT_ATTR_DIRECTORY) {
         st->type = DT_DIR;
         st->size = 0;
-        st->mode = 0755;
+        st->mode = (attr & FAT_ATTR_READ_ONLY) ? 0555 : 0755;
     } else {
         st->type = DT_REG;
         st->size = size;
-        st->mode = 0644;
+        st->mode = (attr & FAT_ATTR_READ_ONLY) ? 0444 : 0644;
     }
 }
 
@@ -2142,6 +2353,7 @@ static int fat_mount(int dev_id, int part_id, void **fs_private)
     }
 
     fs->free_clusters = fat_count_free_clusters(fs);
+    fat_fsinfo_init(fs);
 
     printk("[fat] FAT%u volume: %u clusters, %u sectors/cluster, "
            "%u FAT(s), %u free clusters\n",
@@ -2183,6 +2395,7 @@ static int fat_sync_file_entry(fat_file_info_t *file)
 {
     if (!file || !file->has_entry)
         return 0;
+    fat_touch_entry(file->raw);
     fat_patch_dir_raw(file->fs, file->raw, file->first_cluster, file->size);
     return fat_dir_write_raw_at(file->fs, file->parent_cluster,
                                 file->short_pos, file->raw);
@@ -2232,11 +2445,17 @@ static int fat_vfs_open(void *fs_private, const char *path, int flags,
             if ((e.attr & FAT_ATTR_DIRECTORY) &&
                 (flags & O_ACCMODE) != O_RDONLY)
                 return -1;
+            if ((flags & O_ACCMODE) != O_RDONLY &&
+                (e.attr & FAT_ATTR_READ_ONLY))
+                return -1;
             if (flags & O_TRUNC) {
                 if (e.attr & FAT_ATTR_DIRECTORY)
                     return -1;
+                if (e.attr & FAT_ATTR_READ_ONLY)
+                    return -1;
                 if (fat_resize_file(fs, &e.first_cluster, &e.size, 0) < 0)
                     return -1;
+                fat_touch_entry(e.raw);
                 fat_patch_dir_raw(fs, e.raw, e.first_cluster, e.size);
                 if (fat_dir_write_raw_at(fs, parent_cluster, e.short_pos,
                                          e.raw) < 0)
@@ -2341,6 +2560,8 @@ static int fat_vfs_write(void *file_private, const void *buf, size_t count)
         return -1;
     if (file->is_dir)
         return -1;
+    if (file->attr & FAT_ATTR_READ_ONLY)
+        return -1;
     if ((file->flags & O_ACCMODE) == O_RDONLY)
         return -1;
     if (file->offset < 0)
@@ -2377,6 +2598,8 @@ static int fat_vfs_truncate(void *file_private, uint32_t length)
     fat_file_info_t *file = (fat_file_info_t *)file_private;
 
     if (!file || file->is_dir)
+        return -1;
+    if (file->attr & FAT_ATTR_READ_ONLY)
         return -1;
     if ((uint32_t)((file->flags & O_ACCMODE)) == O_RDONLY)
         return -1;
@@ -2480,7 +2703,7 @@ static int fat_vfs_stat(void *fs_private, const char *path, stat_t *st)
         return -1;
 
     (void)is_root;
-    fat_fill_stat(e.attr, e.size, e.first_cluster, st);
+    fat_fill_stat(e.attr, e.size, e.first_cluster, e.raw, st);
     return 0;
 }
 
@@ -2491,7 +2714,7 @@ static int fat_vfs_fstat(void *file_private, stat_t *st)
     if (!file || !st)
         return -1;
 
-    fat_fill_stat(file->attr, file->size, file->first_cluster, st);
+    fat_fill_stat(file->attr, file->size, file->first_cluster, file->raw, st);
     return 0;
 }
 
@@ -2604,6 +2827,8 @@ static int fat_vfs_unlink(void *fs_private, const char *path)
         return -1;
     if (e.attr & FAT_ATTR_DIRECTORY)
         return -1;
+    if (e.attr & FAT_ATTR_READ_ONLY)
+        return -1;
     if (fat_delete_entry(fs, parent_cluster, &e) < 0)
         return -1;
     if (fat_cluster_valid(fs, e.first_cluster))
@@ -2672,6 +2897,8 @@ static int fat_vfs_rmdir(void *fs_private, const char *path)
         return -1;
     if (!(e.attr & FAT_ATTR_DIRECTORY))
         return -1;
+    if (e.attr & FAT_ATTR_READ_ONLY)
+        return -1;
     if (fat_dir_is_empty(fs, e.first_cluster) != 1)
         return -1;
     if (fat_delete_entry(fs, parent_cluster, &e) < 0)
@@ -2706,6 +2933,8 @@ static int fat_vfs_rename(void *fs_private, const char *old_path,
         return -1;
     if (fat_dir_lookup(fs, old_parent, old_leaf, &olde) < 0)
         return -1;
+    if (olde.attr & FAT_ATTR_READ_ONLY)
+        return -1;
 
     if (old_parent == new_parent && strcmp(old_leaf, new_leaf) == 0)
         return 0;
@@ -2714,6 +2943,8 @@ static int fat_vfs_rename(void *fs_private, const char *old_path,
         if (old_parent == new_parent &&
             newe.short_pos == olde.short_pos)
             return 0;
+        if (newe.attr & FAT_ATTR_READ_ONLY)
+            return -1;
         if (newe.attr & FAT_ATTR_DIRECTORY) {
             if (!(olde.attr & FAT_ATTR_DIRECTORY))
                 return -1;
@@ -2731,6 +2962,11 @@ static int fat_vfs_rename(void *fs_private, const char *old_path,
     if (fat_create_entry(fs, new_parent, new_leaf, olde.attr,
                          olde.first_cluster, olde.size, &newe) < 0)
         return -1;
+    /* Rename must preserve creation/access/modification timestamps. */
+    memcpy(newe.raw + 13, olde.raw + 13, 7);
+    memcpy(newe.raw + 22, olde.raw + 22, 4);
+    if (fat_dir_write_raw_at(fs, new_parent, newe.short_pos, newe.raw) < 0)
+        return -1;
     if ((olde.attr & FAT_ATTR_DIRECTORY) && old_parent != new_parent) {
         if (fat_dir_set_parent(fs, olde.first_cluster, new_parent) < 0)
             return -1;
@@ -2738,6 +2974,99 @@ static int fat_vfs_rename(void *fs_private, const char *old_path,
     if (fat_delete_entry(fs, old_parent, &olde) < 0)
         return -1;
     return 0;
+}
+
+static int fat_vfs_chmod(void *fs_private, const char *path, uint32_t mode)
+{
+    fat_fs_t *fs = (fat_fs_t *)fs_private;
+    fat_dirent_t e;
+    char parent_path[MAX_PATH_LEN];
+    char leaf[FAT_MAX_NAME + 1];
+    uint32_t parent_cluster;
+
+    if (!fs || !path)
+        return -1;
+    if (fat_split_path(path, parent_path, sizeof(parent_path),
+                       leaf, sizeof(leaf)) < 0 || leaf[0] == '\0')
+        return -1;
+    if (fat_resolve_parent(fs, parent_path, &parent_cluster) < 0)
+        return -1;
+    if (fat_dir_lookup(fs, parent_cluster, leaf, &e) < 0)
+        return -1;
+    if ((mode & 0222) == 0)
+        e.raw[11] |= FAT_ATTR_READ_ONLY;
+    else
+        e.raw[11] &= (uint8_t)~FAT_ATTR_READ_ONLY;
+    return fat_dir_write_raw_at(fs, parent_cluster, e.short_pos, e.raw);
+}
+
+static int fat_vfs_fchmod(void *file_private, uint32_t mode)
+{
+    fat_file_info_t *file = (fat_file_info_t *)file_private;
+
+    if (!file || !file->has_entry)
+        return -1;
+    if ((mode & 0222) == 0) {
+        file->attr |= FAT_ATTR_READ_ONLY;
+        file->raw[11] |= FAT_ATTR_READ_ONLY;
+    } else {
+        file->attr &= (uint8_t)~FAT_ATTR_READ_ONLY;
+        file->raw[11] &= (uint8_t)~FAT_ATTR_READ_ONLY;
+    }
+    return fat_dir_write_raw_at(file->fs, file->parent_cluster,
+                                file->short_pos, file->raw);
+}
+
+static void fat_set_entry_times(uint8_t raw[FAT_DENTRY_SIZE],
+                                uint64_t atime, uint64_t mtime)
+{
+    uint16_t adate, mdate, mtime_dos, unused_time;
+
+    fat_unix_to_dos(atime, &adate, &unused_time);
+    fat_unix_to_dos(mtime, &mdate, &mtime_dos);
+    raw[18] = (uint8_t)(adate & 0xFF);
+    raw[19] = (uint8_t)(adate >> 8);
+    raw[22] = (uint8_t)(mtime_dos & 0xFF);
+    raw[23] = (uint8_t)(mtime_dos >> 8);
+    raw[24] = (uint8_t)(mdate & 0xFF);
+    raw[25] = (uint8_t)(mdate >> 8);
+}
+
+static int fat_vfs_utime(void *fs_private, const char *path,
+                         uint64_t atime, uint64_t mtime)
+{
+    fat_fs_t *fs = (fat_fs_t *)fs_private;
+    fat_dirent_t e;
+    char parent_path[MAX_PATH_LEN];
+    char leaf[FAT_MAX_NAME + 1];
+    uint32_t parent_cluster;
+
+    if (!fs || !path)
+        return -1;
+    if (fat_split_path(path, parent_path, sizeof(parent_path),
+                       leaf, sizeof(leaf)) < 0 || leaf[0] == '\0')
+        return -1;
+    if (fat_resolve_parent(fs, parent_path, &parent_cluster) < 0)
+        return -1;
+    if (fat_dir_lookup(fs, parent_cluster, leaf, &e) < 0)
+        return -1;
+    if (e.attr & FAT_ATTR_READ_ONLY)
+        return -1;
+    fat_set_entry_times(e.raw, atime, mtime);
+    return fat_dir_write_raw_at(fs, parent_cluster, e.short_pos, e.raw);
+}
+
+static int fat_vfs_futime(void *file_private, uint64_t atime, uint64_t mtime)
+{
+    fat_file_info_t *file = (fat_file_info_t *)file_private;
+
+    if (!file || !file->has_entry)
+        return -1;
+    if (file->attr & FAT_ATTR_READ_ONLY)
+        return -1;
+    fat_set_entry_times(file->raw, atime, mtime);
+    return fat_dir_write_raw_at(file->fs, file->parent_cluster,
+                                file->short_pos, file->raw);
 }
 
 static int fat_probe_root_label(fat_fs_t *fs, char *out, size_t out_size)
@@ -2830,6 +3159,10 @@ static fs_ops_t fat_ops = {
     .rmdir    = fat_vfs_rmdir,
     .unlink   = fat_vfs_unlink,
     .rename   = fat_vfs_rename,
+    .chmod    = fat_vfs_chmod,
+    .fchmod   = fat_vfs_fchmod,
+    .utime    = fat_vfs_utime,
+    .futime   = fat_vfs_futime,
     .stat     = fat_vfs_stat,
     .fstat    = fat_vfs_fstat,
     .statfs   = fat_vfs_statfs,

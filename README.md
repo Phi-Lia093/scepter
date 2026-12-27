@@ -180,8 +180,10 @@ loader that supplies no boot info.
   fallback.  The 3.5" 1.44 MB floppy driver exposes `/dev/fd0` and `/dev/fd1`
   (drives A/B) and probes media lazily on first access.
 - `fat` supports read/write FAT12/FAT16/FAT32, including 8.3 and VFAT long
-  names, create/write/append/truncate, mkdir/rmdir, unlink and rename.
-  `iso9660` is read-only (basic PVD, no Joliet/Rock Ridge).
+  names, create/write/append/truncate, mkdir/rmdir, unlink and rename, FAT32
+  FSInfo updates, DOS creation/access/write timestamps (with `chmod`/`utime`
+  hooks) and read-only attribute enforcement.  `iso9660` is read-only
+  (basic PVD, no Joliet/Rock Ridge).
 - `mount` without `-t` probes the filesystem type, so
   `mount /dev/hda1 /mnt` mounts the bootfs volume as `bootvol`.  The mount
   syscall also accepts an empty or `auto` type.

@@ -73,8 +73,11 @@ ATAPI DMA, bootvol mount/denial checks and in-place bootvol writes.  The ATAPI
 CD path logged `ATAPI DMA read active` with no PIO fallback.  A dedicated FAT
 write test (FAT12 on fd0, FAT16/FAT32 on IDE) created, wrote, appended,
 truncated, renamed (including across directories and with LFN), mkdir/rmdir,
-unlink and remounted successfully on all three variants.  `ftruncate` through
-musl's `ftruncate64` syscall was fixed and exercised by that test.  Root
+unlink and remounted successfully on all three variants.  That test also
+verified nonzero DOS timestamps, `utime` timestamp setting, read-only attribute
+enforcement (write-open/unlink/rename/utime denied, `chmod` toggling) and
+FAT32 FSInfo free-count/next-free updates.  `ftruncate` through musl's
+`ftruncate64` syscall was fixed and exercised by that test.  Root
 discovery was verified with `root=LABEL=ScepterRoot` and a canonical ext2
 UUID, plus FAT label/serial and ISO label matching.  The userland
 `mount /dev/hda1 /mnt` auto-probe was verified for bootfs, FAT and ISO9660.
