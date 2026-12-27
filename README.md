@@ -27,6 +27,16 @@ The driver searches `PATH` and the usual install locations (on Windows,
 variables `SCEPTER_CLANG`, `SCEPTER_LLD`, `SCEPTER_CMAKE`, `SCEPTER_NINJA`,
 `SCEPTER_QEMU`.
 
+## Musl sysroot
+
+The pinned musl source is vendored at `third_party/musl`.  The static i486
+sysroot for the Linux ABI migration is built into the ignored `build-musl/`
+directory:
+
+```text
+python tools/build_musl.py
+```
+
 ## Build and run
 
 ```text
