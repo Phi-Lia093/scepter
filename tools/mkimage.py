@@ -55,6 +55,10 @@ BOOT_SLOT_TYPE_ELF = 1
 BCB_SLOT_STRUCT_SIZE = 296
 BCB_SLOTS_OFFSET = 40
 BCB_CRC_OFFSET = 632
+BCB_FLAGS_OFFSET = 636
+
+BOOT_FLAG_FORCE_CHS = 1
+BOOT_FLAG_FORCE_E820 = 2
 
 
 def _part_entry(status: int, ptype: int, start_lba: int, sectors: int) -> bytes:
@@ -78,7 +82,8 @@ def _slot_layout(kernel_bytes: bytes, initramfs_bytes: bytes) -> tuple[int, int]
 
 
 def _build_control_block(kernel_bytes: bytes, cmdline: bytes,
-                         initramfs_bytes: bytes = b"") -> bytes:
+                         initramfs_bytes: bytes = b"",
+                         boot_flags: int = 0) -> bytes:
     """Build the 4 KiB Boot Control Block and its CRC32."""
     initramfs_offset, initramfs_size = _slot_layout(kernel_bytes,initramfs_bytes)
     bcb = bytearray(BOOT_CONTROL_BLOCK_SIZE)
@@ -109,6 +114,7 @@ def _build_control_block(kernel_bytes: bytes, cmdline: bytes,
         bcb[off + 32:off + 32 + len(cmd)] = cmd
         # boot_result and attempt_counter remain zero.
 
+    struct.pack_into("<I", bcb, BCB_FLAGS_OFFSET, boot_flags)
     struct.pack_into("<I", bcb, BCB_CRC_OFFSET, 0)
     crc = zlib.crc32(bcb) & 0xFFFFFFFF
     struct.pack_into("<I", bcb, BCB_CRC_OFFSET, crc)
@@ -116,9 +122,11 @@ def _build_control_block(kernel_bytes: bytes, cmdline: bytes,
 
 
 def _build_boot_volume(kernel_bytes: bytes, cmdline: bytes,
-                       initramfs_bytes: bytes = b"") -> bytes:
+                       initramfs_bytes: bytes = b"",
+                       boot_flags: int = 0) -> bytes:
     raw = bytearray(PART1_SECTORS * SECTOR)
-    bcb = _build_control_block(kernel_bytes, cmdline, initramfs_bytes)
+    bcb = _build_control_block(kernel_bytes, cmdline, initramfs_bytes,
+                               boot_flags)
     raw[0:BOOT_CONTROL_BLOCK_SIZE] = bcb
     raw[BOOT_CONTROL_BLOCK_BACKUP:
         BOOT_CONTROL_BLOCK_BACKUP + BOOT_CONTROL_BLOCK_SIZE] = bcb
@@ -137,7 +145,7 @@ def _build_boot_volume(kernel_bytes: bytes, cmdline: bytes,
 
 def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
                 out: Path, cmdline: str = "",
-                initramfs: Path | None = None) -> None:
+                initramfs: Path | None = None, boot_flags: int = 0) -> None:
     kernel_bytes = kernel.read_bytes()
     initramfs_bytes = initramfs.read_bytes() if initramfs else b""
     if kernel_bytes[:4] != b"\x7fELF" or kernel_bytes[4] != 1:
@@ -156,7 +164,8 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
         raise SystemExit(f"stage2 is too large ({len(stage2_bytes)} bytes)")
 
     cmdline_bytes = cmdline.encode("ascii")
-    raw_boot = _build_boot_volume(kernel_bytes, cmdline_bytes, initramfs_bytes)
+    raw_boot = _build_boot_volume(kernel_bytes, cmdline_bytes, initramfs_bytes,
+                                  boot_flags)
 
     # ---- root partition (ext2) ----
     root_size = PART2_SECTORS * SECTOR
@@ -197,6 +206,8 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
     if initramfs_bytes:
         print(f"  initramfs      : {len(initramfs_bytes)} bytes "
               f"(crc 0x{zlib.crc32(initramfs_bytes) & 0xFFFFFFFF:08x})")
+    if boot_flags:
+        print(f"  boot flags     : 0x{boot_flags:x}")
     print(f"  ext2 root      : LBA {PART2_START}..{DISK_SECTORS - 1}, "
           f"{len(files)} userspace files")
     print(f"  MBR boot flag  : partition 1 (type 0xDA)")
@@ -217,9 +228,18 @@ def main() -> None:
     ap.add_argument("--initramfs", type=Path, default=None,
                     help="optional raw initramfs blob stored after the kernel "
                          "in each slot")
+    ap.add_argument("--force-chs", action="store_true",
+                    help="test flag: force stage-2 CHS disk reads")
+    ap.add_argument("--force-e820", action="store_true",
+                    help="test flag: force the E801/AH=88 memory fallback")
     args = ap.parse_args()
+    flags = 0
+    if args.force_chs:
+        flags |= BOOT_FLAG_FORCE_CHS
+    if args.force_e820:
+        flags |= BOOT_FLAG_FORCE_E820
     build_image(args.kernel, args.crt_root, args.stage1, args.stage2, args.output,
-                args.cmdline, args.initramfs)
+                args.cmdline, args.initramfs, flags)
 
 
 if __name__ == "__main__":

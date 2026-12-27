@@ -224,6 +224,14 @@ win.
   from the buddy allocator. A 2 MiB initramfs boot on QEMU 486 verified the
   stage-2 CRC/load, the v2 fields, and the `[MM] initramfs reserved` range.
   The default image boots to the shell with v2 and no initramfs.
+- The 486-era boot fallbacks are implemented and tested. Stage 1 and stage 2
+  read through INT 13h LBA first and fall back to CHS geometry when LBA is
+  unavailable. Stage 2 also falls back to E801 and then INT 15h AH=88 when
+  E820 returns nothing. Test-only switches force the paths on QEMU:
+  `--force-chs`/`--force-e820` in the Boot Control Block, and
+  `-DSCEPTER_FORCE_STAGE1_CHS=ON` for stage 1. Forced stage-1 CHS, forced
+  stage-2 CHS and forced E801 all booted to the shell on QEMU 486. A `-vga
+  none` boot leaves VBE absent and the kernel keeps 80x25 text mode.
 - User-mode CPU exceptions are converted to Linux signals instead of killing
   the kernel. `#UD` maps to `SIGILL`, `#DE`/`#NM`/`#MF`/`#XF` to `SIGFPE`,
   `#DB`/`#BP` to `SIGTRAP`, `#AC` to `SIGBUS`, and `#GP`/`#SS`/`#NP`/`#TS` and
@@ -277,9 +285,9 @@ win.
   shell job-group setup work.
 - Additional shared-library coverage is still narrow: one `dlopen`/`dlsym`
   test has been run; broader library and dlclose/reload coverage remains.
-- The raw boot path and boot-info v2/initramfs handoff work, but CHS disk
-  fallback, E820/E801 memory fallback, real VBE mode setting and
-  boot-result/attempt-counter bookkeeping are still missing.
+- The raw boot path, boot-info v2/initramfs handoff and CHS/E820 fallbacks
+  work, but real VBE mode setting from stage 2 and boot-result/attempt-counter
+  bookkeeping are still missing.
 - The buddy allocator manages at most `min(RAM/4, 896 MiB)`.
 - There are no Linux sockets, no threads/futex and no SMP; advanced
   controlling-terminal/session checking is also still missing.
@@ -289,7 +297,7 @@ win.
 
 | Subsystem | Present | Material gap |
 | --- | --- | --- |
-| Boot | BIOS MBR, LBA INT 13h, raw boot volume BCB/A-B slots, ELF32 stage 2, E820, v2/initramfs handoff | No CHS/E820 fallback, real VBE setup, boot-result bookkeeping, El Torito, floppy/USB boot, or UEFI |
+| Boot | BIOS MBR, LBA INT 13h + CHS fallback, raw boot volume BCB/A-B slots, ELF32 stage 2, E820/E801/AH=88 fallback, v2/initramfs handoff | No real VBE setup, boot-result bookkeeping, El Torito, floppy/USB boot, or UEFI |
 | CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/FXSR context | No SMP, no PAE/highmem; 486+ only |
 | Memory | E820, 4 KiB paging, buddy/slab, COW, 3 GiB/1 GiB split | Only a quarter of RAM is managed; no DMA zone or highmem |
 | Timers | PIT at 100 Hz, RTC, APIC timer infrastructure | No calibrated TSC/LAPIC/HPET clocksource, no POSIX timers |
@@ -596,8 +604,8 @@ current `init`/coreutils.
   produces misleading results.
 - **The boot redesign is part of Milestone 1 but is separable from the kernel
   ABI work.** The FAT16 boot path has been removed; do not reintroduce two
-  permanent boot designs.  The remaining work is the CHS/E820 BIOS fallbacks,
-  real VBE handoff and boot-result bookkeeping.
+  permanent boot designs.  The remaining work is real VBE handoff and
+  boot-result bookkeeping; the CHS/E820 fallback tests are now covered.
 - **Highmem/PAE touches memory, DMA and user ABI.** Decide it in the correctness
   phase, before many drivers exist.
 - **Do not revive the removed raw `SYS_NET_*` API.** Sockets need a Linux
@@ -616,8 +624,8 @@ current `init`/coreutils.
    including partial `munmap` and `MAP_FIXED` interactions.
 3. Make the remaining old 16-bit uid/gid and `set*` compatibility calls
    Linux-correct (or drop them); the 32-bit Linux identity calls are present.
-4. Finish the boot redesign: CHS/E820 fallbacks, real VBE mode setup and
-   boot-result/attempt bookkeeping.
+4. Finish the boot redesign: real VBE mode setup and boot-result/attempt
+   bookkeeping (CHS/E820 fallbacks are implemented and tested).
 5. Keep the 386 rejection guard and CPU detection; test only the 486-and-later
    QEMU matrix.
 6. After Milestone 1, begin the correctness foundation in section 5.1.

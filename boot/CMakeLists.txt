@@ -16,10 +16,18 @@ set(STAGE2_BIN ${BOOT_BINARY_DIR}/stage2.bin)
 
 set(BOOT_TARGET i386-unknown-none-elf)
 
+# Test-only switch: build a stage 1 that skips the LBA read and exercises CHS.
+option(SCEPTER_FORCE_STAGE1_CHS "Force stage 1 to use CHS disk reads" OFF)
+if(SCEPTER_FORCE_STAGE1_CHS)
+    set(STAGE1_EXTRA_FLAGS -DSTAGE1_FORCE_CHS)
+else()
+    set(STAGE1_EXTRA_FLAGS "")
+endif()
+
 # ---- stage 1 ----------------------------------------------------------------
 add_custom_command(
     OUTPUT ${STAGE1_BIN}
-    COMMAND ${CMAKE_C_COMPILER} --target=${BOOT_TARGET} -m32 -c
+    COMMAND ${CMAKE_C_COMPILER} --target=${BOOT_TARGET} -m32 ${STAGE1_EXTRA_FLAGS} -c
             ${CMAKE_CURRENT_SOURCE_DIR}/stage1.S -o ${BOOT_BINARY_DIR}/stage1.o
     COMMAND ${SCEPTER_LLD} -m elf_i386 -T ${CMAKE_CURRENT_SOURCE_DIR}/stage1.ld
             --oformat=binary ${BOOT_BINARY_DIR}/stage1.o -o ${STAGE1_BIN}

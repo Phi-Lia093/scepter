@@ -24,6 +24,10 @@
 
 #define BOOT_SLOT_TYPE_ELF 1U
 
+/* Test/force flags in the control block.  Normal images leave these clear. */
+#define BOOT_FLAG_FORCE_CHS   (1U << 0)
+#define BOOT_FLAG_FORCE_E820  (1U << 1)
+
 #define BOOT_KERNEL_CMDLINE_LEN 256U
 
 typedef struct __attribute__((packed)) {
@@ -52,7 +56,8 @@ typedef struct __attribute__((packed)) {
     uint32_t slot_offset[BOOT_CONTROL_BLOCK_SLOTS];
     boot_slot_t slots[BOOT_CONTROL_BLOCK_SLOTS];
     uint32_t crc32;
-    uint8_t  reserved[BOOT_CONTROL_BLOCK_SIZE - 636];
+    uint32_t boot_flags;
+    uint8_t  reserved[BOOT_CONTROL_BLOCK_SIZE - 640];
 } boot_control_block_t;
 
 _Static_assert(sizeof(boot_slot_t) == 296, "boot_slot_t layout changed");
@@ -60,5 +65,7 @@ _Static_assert(sizeof(boot_control_block_t) == BOOT_CONTROL_BLOCK_SIZE,
                "boot_control_block_t must be 4 KiB");
 _Static_assert(__builtin_offsetof(boot_control_block_t, crc32) == 632,
                "boot control block crc offset changed");
+_Static_assert(__builtin_offsetof(boot_control_block_t, boot_flags) == 636,
+               "boot control block flags offset changed");
 
 #endif /* SCEPTER_BOOT_CONTROL_BLOCK_H */

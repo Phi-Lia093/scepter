@@ -86,7 +86,12 @@ initramfs can be appended to each slot with `--initramfs`:
 python tools/scepter.py run --cmdline "console=ttyS0"
 python tools/scepter.py run --serial-console
 python tools/scepter.py image --initramfs build/initramfs.bin
+python tools/scepter.py image --force-chs --force-e820
 ```
+
+The two force flags are test-only Boot Control Block switches for the stage-2
+CHS and E801/AH=88 fallback paths.  For the stage-1 CHS path, configure with
+`-DSCEPTER_FORCE_STAGE1_CHS=ON` before building.
 
 With `console=ttyS0`, init opens `/dev/ttyS0` instead of the VGA `/dev/tty0`,
 so the shell prompt and all userland output appear in `build/serial.log`

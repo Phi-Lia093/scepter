@@ -174,8 +174,82 @@ static void __attribute__((noreturn)) fatal(const char *msg)
 }
 
 /* ------------------------------------------------------------------------- */
-/* BIOS disk access (uses INT 13h LBA extensions; stage1 already proved it)  */
+/* BIOS disk access (INT 13h LBA with a CHS fallback for 486-era BIOSes)     */
 /* ------------------------------------------------------------------------- */
+
+static u8 disk_force_chs;
+static u8 chs_ready;
+static u16 chs_sectors;
+static u16 chs_heads;
+static u32 chs_cylinders;
+
+static u8 disk_read_geometry(void)
+{
+    u32 ax = 0x0800u, bx = 0, cx = 0, dx = (u32)boot_drive, flags = 0;
+
+    if (chs_ready)
+        return chs_sectors != 0 && chs_heads != 0;
+    chs_ready = 1;
+
+    unreal_leave();
+    __asm__ volatile(
+        "int $0x13\n\t"
+        "pushfl\n\t"
+        "popl %%esi\n\t"
+        : "+a"(ax), "+b"(bx), "+c"(cx), "+d"(dx), "=S"(flags)
+        :
+        : "memory", "cc");
+    unreal_enter();
+
+    if (flags & 1)
+        return 0;
+
+    u32 spt = cx & 0x3Fu;
+    u32 heads = ((dx >> 8) & 0xFFu) + 1u;
+    u32 cyl = (((cx >> 8) & 0xFFu) | ((cx & 0xC0u) << 2)) + 1u;
+    if (spt == 0 || heads == 0 || heads > 256u || cyl == 0)
+        return 0;
+
+    chs_sectors = (u16)spt;
+    chs_heads = (u16)heads;
+    chs_cylinders = cyl;
+    serial_puts("stage2: CHS geometry heads=");
+    serial_puthex8((u8)(heads & 0xFFu));
+    serial_puts(" spt=");
+    serial_puthex8((u8)spt);
+    serial_puts("\n");
+    return 1;
+}
+
+static u8 disk_read_chs_one(u32 lba, u16 seg, u16 off)
+{
+    u32 per_cyl = (u32)chs_sectors * chs_heads;
+    u32 cyl = lba / per_cyl;
+    u32 rem = lba % per_cyl;
+    u32 head = rem / chs_sectors;
+    u32 sector = rem % chs_sectors + 1u;
+    u16 ax = 0x0201u;
+    u16 bx = off;
+    u16 cx = (u16)(((cyl & 0xFFu) << 8) |
+                   (((cyl >> 8) & 0x3u) << 6) |
+                   (sector & 0x3Fu));
+    u16 dx = (u16)((head << 8) | boot_drive);
+    u32 flags = 0;
+
+    unreal_leave();
+    __asm__ volatile(
+        "movw %5, %%es\n\t"
+        "int $0x13\n\t"
+        "pushfl\n\t"
+        "popl %%esi\n\t"
+        : "+a"(ax), "+c"(cx), "+d"(dx), "+b"(bx), "=S"(flags)
+        : "r"(seg)
+        : "memory", "cc");
+    unreal_enter();
+
+    (void)flags;
+    return (u8)(ax >> 8);
+}
 
 static u8 disk_read(u32 lba, u16 count, u16 seg, u16 off)
 {
@@ -183,38 +257,43 @@ static u8 disk_read(u32 lba, u16 count, u16 seg, u16 off)
     u16 ax;
     u8 dl;
 
-    dap.size = 16;
-    dap.zero = 0;
-    dap.count = count;
-    dap.off = off;
-    dap.seg = seg;
-    dap.lba_lo = lba;
-    dap.lba_hi = 0;
+    if (!disk_force_chs) {
+        dap.size = 16;
+        dap.zero = 0;
+        dap.count = count;
+        dap.off = off;
+        dap.seg = seg;
+        dap.lba_lo = lba;
+        dap.lba_hi = 0;
 
-    ax = 0x4200;
-    dl = boot_drive;
+        ax = 0x4200;
+        dl = boot_drive;
 
-    unreal_leave();
-    __asm__ volatile("int $0x13"
-                     : "+a"(ax)
-                     : "d"(dl), "S"(&dap)
-                     : "memory", "cc");
-    unreal_enter();
+        unreal_leave();
+        __asm__ volatile("int $0x13"
+                         : "+a"(ax)
+                         : "d"(dl), "S"(&dap)
+                         : "memory", "cc");
+        unreal_enter();
 
-    if (ax >> 8) {
-        serial_puts("disk_read lba=0x");
-        serial_puthex8((u8)(lba >> 24));
-        serial_puthex8((u8)(lba >> 16));
-        serial_puthex8((u8)(lba >> 8));
-        serial_puthex8((u8)lba);
-        serial_puts(" err=0x");
-        serial_puthex8((u8)(ax >> 8));
-        serial_puts(" dl=0x");
-        serial_puthex8(boot_drive);
-        serial_puts("\n");
+        if ((ax >> 8) == 0)
+            return 0;
     }
 
-    return (u8)(ax >> 8);
+    if (!disk_read_geometry())
+        return 9;
+
+    for (u32 i = 0; i < count; i++) {
+        u8 err = disk_read_chs_one(lba + i, seg, (u16)(off + i * 512u));
+        if (err) {
+            serial_puts("stage2: CHS read err=0x");
+            serial_puthex8(err);
+            serial_puts("\n");
+            return err;
+        }
+    }
+    (void)chs_cylinders;
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -252,6 +331,71 @@ static u32 e820_bios(u32 cont, void *buf, u32 *out_ebx, u32 *out_ecx,
     *out_ecx = ecx;
     *out_cf = (u8)(flags & 1);
     return eax;
+}
+
+static void bootinfo_add_e820(boot_info_t *bi, uint64_t base,
+                              uint64_t length, u32 type)
+{
+    if (length == 0 || bi->e820_count >= BOOT_INFO_MAX_E820)
+        return;
+    boot_e820_entry_t *e = &bi->e820[bi->e820_count++];
+    e->base = base;
+    e->length = length;
+    e->type = type;
+    e->acpi = 0;
+}
+
+/* E801 and INT 15h AH=88 memory fallbacks for a BIOS without E820. */
+static void bootinfo_collect_e820_legacy(boot_info_t *bi)
+{
+    u32 ax, bx, cx, dx, flags;
+
+    bi->e820_count = 0;
+
+    ax = 0xE801u; bx = 0; cx = 0; dx = 0;
+    unreal_leave();
+    __asm__ volatile(
+        "cld\n\t"
+        "int $0x15\n\t"
+        "pushfl\n\t"
+        "popl %%esi\n\t"
+        : "+a"(ax), "+b"(bx), "+c"(cx), "+d"(dx), "=S"(flags)
+        :
+        : "memory", "cc");
+    unreal_enter();
+
+    if (!(flags & 1)) {
+        u32 low = (ax ? ax : cx) & 0xFFFFu;
+        u32 high = (bx ? bx : dx) & 0xFFFFu;
+        bootinfo_add_e820(bi, 0, 0x9FC00u, BOOT_E820_USABLE);
+        if (low)
+            bootinfo_add_e820(bi, 0x100000u,
+                              (uint64_t)low * 1024u, BOOT_E820_USABLE);
+        if (high)
+            bootinfo_add_e820(bi, 0x1000000u,
+                              (uint64_t)high * 65536u, BOOT_E820_USABLE);
+    }
+
+    if (bi->e820_count == 0) {
+        ax = 0x8800u; flags = 0;
+        unreal_leave();
+        __asm__ volatile(
+            "cld\n\t"
+            "int $0x15\n\t"
+            "pushfl\n\t"
+            "popl %%esi\n\t"
+            : "+a"(ax), "=S"(flags)
+            :
+            : "memory", "cc");
+        unreal_enter();
+        if (!(flags & 1)) {
+            bootinfo_add_e820(bi, 0, 0x9FC00u, BOOT_E820_USABLE);
+            if (ax)
+                bootinfo_add_e820(bi, 0x100000u,
+                                  (uint64_t)(ax & 0xFFFFu) * 1024u,
+                                  BOOT_E820_USABLE);
+        }
+    }
 }
 
 static void bootinfo_collect_e820(boot_info_t *bi)
@@ -507,8 +651,26 @@ static int raw_try_boot(boot_info_t *bi)
     serial_puthex8((u8)bcb->active_slot);
     serial_puts("\n");
 
+    disk_force_chs = (bcb->boot_flags & BOOT_FLAG_FORCE_CHS) ? 1 : 0;
+    if (disk_force_chs)
+        serial_puts("stage2: forcing CHS disk reads\n");
+
     bi->boot_partition = part_num;
     bi->root_partition = bcb->root_partition;
+
+    if (bcb->boot_flags & BOOT_FLAG_FORCE_E820) {
+        serial_puts("stage2: forcing E801/88 memory fallback\n");
+        bootinfo_collect_e820_legacy(bi);
+    } else {
+        bootinfo_collect_e820(bi);
+        if (bi->e820_count == 0)
+            bootinfo_collect_e820_legacy(bi);
+    }
+    if (bi->e820_count == 0)
+        fatal("BIOS memory map unavailable");
+    serial_puts("stage2: E820 entries: ");
+    serial_puthex8((u8)bi->e820_count);
+    serial_puts("\n");
 
     u8 tried[2] = { 0, 0 };
     for (i = 0; i < 2; i++) {
@@ -583,12 +745,6 @@ void stage2_main(u32 drive)
     bi->boot_drive = boot_drive;
     bi->root_partition = 2;
     bi->cmdline[0] = '\0';
-    bootinfo_collect_e820(bi);
-    if (bi->e820_count == 0)
-        fatal("BIOS E820 memory map unavailable");
-    serial_puts("stage2: E820 entries: ");
-    serial_puthex8((u8)bi->e820_count);
-    serial_puts("\n");
 
     raw_try_boot(bi);
     fatal("no valid raw boot volume or slot");

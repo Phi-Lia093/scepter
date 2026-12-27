@@ -189,12 +189,17 @@ def build() -> None:
                    check=True)
 
 
-def image(cmdline: str = "", initramfs: str | None = None) -> None:
+def image(cmdline: str = "", initramfs: str | None = None,
+          force_chs: bool = False, force_e820: bool = False) -> None:
     cmd = [sys.executable, str(ROOT / "tools" / "mkimage.py")]
     if cmdline:
         cmd += ["--cmdline", cmdline]
     if initramfs:
         cmd += ["--initramfs", initramfs]
+    if force_chs:
+        cmd += ["--force-chs"]
+    if force_e820:
+        cmd += ["--force-e820"]
     subprocess.run(cmd, check=True)
 
 
@@ -203,10 +208,11 @@ def image(cmdline: str = "", initramfs: str | None = None) -> None:
 # --------------------------------------------------------------------------
 
 def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool,
-        cmdline: str = "", initramfs: str | None = None) -> int:
+        cmdline: str = "", initramfs: str | None = None,
+        force_chs: bool = False, force_e820: bool = False) -> int:
     if not no_build:
         build()
-        image(cmdline, initramfs)
+        image(cmdline, initramfs, force_chs, force_e820)
     elif not IMAGE.exists():
         raise SystemExit("error: no scepter.img (run without --no-build first)")
 
@@ -354,6 +360,10 @@ def main() -> int:
                        help="kernel command line for the boot control block")
     p_run.add_argument("--initramfs", default=None,
                        help="optional raw initramfs blob for each slot")
+    p_run.add_argument("--force-chs", action="store_true",
+                       help="test flag: force stage-2 CHS disk reads")
+    p_run.add_argument("--force-e820", action="store_true",
+                       help="test flag: force E801/AH=88 memory fallback")
     p_run.add_argument("--serial-console", action="store_true",
                        help="set cmdline 'console=ttyS0' (shell on the serial port; "
                             "output goes to build/serial.log)")
@@ -364,6 +374,10 @@ def main() -> int:
                          help="kernel command line written to the boot control block")
     p_image.add_argument("--initramfs", default=None,
                          help="optional raw initramfs blob stored after the kernel")
+    p_image.add_argument("--force-chs", action="store_true",
+                         help="test flag: force stage-2 CHS disk reads")
+    p_image.add_argument("--force-e820", action="store_true",
+                         help="test flag: force E801/AH=88 memory fallback")
 
     args = ap.parse_args()
     cmd = args.command or "all"
@@ -374,13 +388,17 @@ def main() -> int:
             build()
             image()
         elif cmd == "image":
-            image(getattr(args, "cmdline", ""), getattr(args, "initramfs", None))
+            image(getattr(args, "cmdline", ""), getattr(args, "initramfs", None),
+                  getattr(args, "force_chs", False),
+                  getattr(args, "force_e820", False))
         elif cmd == "run":
             boot_cmdline = args.cmdline
             if args.serial_console:
                 boot_cmdline = ("console=ttyS0 " + boot_cmdline).strip()
             return run(args.headless, args.timeout, args.gdb, args.no_build,
-                       boot_cmdline, getattr(args, "initramfs", None))
+                       boot_cmdline, getattr(args, "initramfs", None),
+                       getattr(args, "force_chs", False),
+                       getattr(args, "force_e820", False))
         elif cmd == "clean":
             clean()
     except subprocess.CalledProcessError as exc:
