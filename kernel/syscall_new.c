@@ -10,6 +10,7 @@
 #include "kernel/process.h"
 #include "kernel/signal.h"
 #include "fs/fs.h"
+#include "linux/fcntl.h"
 #include "timer.h"
 #include "driver/char/rtc.h"
 #include "mm/buddy.h"
@@ -429,12 +430,12 @@ int sys_pipe2(int *user_fds, int flags)
     if (fs_pipe(fds) < 0)
         return -ENFILE;
 
-    /* Apply O_CLOEXEC (per-fd) and O_NONBLOCK (per open file). */
-    if (flags & O_CLOEXEC)
+    /* Apply Linux O_CLOEXEC (per-fd) and O_NONBLOCK (per open file). */
+    if (flags & LINUX_O_CLOEXEC)
         fs_fd_set_cloexec(fds[0]);
-    if (flags & O_CLOEXEC)
+    if (flags & LINUX_O_CLOEXEC)
         fs_fd_set_cloexec(fds[1]);
-    if (flags & O_NONBLOCK) {
+    if (flags & LINUX_O_NONBLOCK) {
         fs_fd_set_nonblock(fds[0]);
         fs_fd_set_nonblock(fds[1]);
     }

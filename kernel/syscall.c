@@ -8,6 +8,8 @@
 #include "kernel/sched.h"
 #include "kernel/process.h"
 #include "kernel/tls.h"
+#include "kernel/linux_abi.h"
+#include "linux/fcntl.h"
 #include "mm/vma.h"
 #include "paging.h"
 #include "mm/slab.h"
@@ -27,20 +29,20 @@ extern wait_queue_head_t select_wq;
  * ============================================================================ */
 
 /**
- * sys_open - Open a file
+ * sys_open - Open a file (Linux i386 ABI)
  * @param user_path User pointer to path string
- * @param flags Open flags (O_RDONLY, O_WRONLY, etc.)
- * @return File descriptor on success, -1 on error
+ * @param flags Linux O_* open flags
+ * @return File descriptor on success, -errno on error
  */
 static int sys_open(const char *user_path, int flags, uint32_t mode)
 {
     char kernel_path[256];
-    
+
     /* Validate path pointer (at least 1 byte) */
     if (!valid_user_pointer(user_path, 1)) {
         return -EFAULT;
     }
-    
+
     /* Copy path string from userspace (with limit) */
     size_t len = 0;
     while (len < sizeof(kernel_path) - 1) {
@@ -53,20 +55,33 @@ static int sys_open(const char *user_path, int flags, uint32_t mode)
         len++;
     }
     kernel_path[sizeof(kernel_path) - 1] = '\0';
-    
+
+    int kflags = linux_open_flags_to_kernel(flags);
+    if (kflags < 0)
+        return kflags;
+
+    /* Linux O_CREAT|O_EXCL: fail if the path already exists.  The VFS has no
+     * native exclusive-create flag, so perform the check at the boundary. */
+    if ((flags & (LINUX_O_CREAT | LINUX_O_EXCL)) ==
+        (LINUX_O_CREAT | LINUX_O_EXCL)) {
+        stat_t existing;
+        if (fs_stat(kernel_path, &existing) == 0)
+            return -EEXIST;
+    }
+
     /* Permission check: existing files require R_OK / W_OK per the open
      * mode.  If the file does not exist yet (O_CREAT), fs_access_perm
      * returns -ENOENT which we allow so the create can proceed. */
-    int need = (flags & (O_WRONLY | O_RDWR)) ? 2 : 4;   /* W_OK / R_OK */
+    int need = (kflags & (O_WRONLY | O_RDWR)) ? 2 : 4;   /* W_OK / R_OK */
     int r = fs_access_perm(kernel_path, need);
     if (r < 0 && r != -ENOENT)
         return r;
-    
+
     /* Apply the umask to the creation mode (Linux masks in the kernel). */
     mode &= ~current->umask;
 
-    /* Call kernel VFS */
-    int fd = fs_open(kernel_path, flags, mode);
+    /* Call kernel VFS with internal flags. */
+    int fd = fs_open(kernel_path, kflags, mode);
     if (fd < 0) {
         /* Propagate a specific errno (e.g. FIFO ENXIO); default to ENOENT. */
         if (fd < -1 && fd >= -4095)
@@ -234,7 +249,7 @@ static int sys_dup2(int oldfd, int newfd)
 
 static int sys_dup3(int oldfd, int newfd, int flags)
 {
-    int cloexec = (flags & O_CLOEXEC) ? 1 : 0;
+    int cloexec = (flags & LINUX_O_CLOEXEC) ? 1 : 0;
     int r = fs_dup2_fd(oldfd, newfd, cloexec);
     if (r < 0)
         return -EBADF;
@@ -847,7 +862,8 @@ static int sys_fcntl(int fd, int cmd, uint32_t arg)
             }
             if (!file)
                 return -EBADF;
-            return (cmd == F_GETFL) ? file->flags : file->owner;
+            return (cmd == F_GETFL) ? kernel_open_flags_to_linux(file->flags)
+                                    : file->owner;
         }
         case F_GETLK:
         case F_SETLK:
@@ -865,8 +881,12 @@ static int sys_fcntl(int fd, int cmd, uint32_t arg)
             if (!file)
                 return -EBADF;
             if (cmd == F_SETFL) {
+                int kflags = linux_open_flags_to_kernel((int)arg);
+                if (kflags < 0)
+                    return kflags;
                 /* Only the settable flags change; access mode preserved. */
-                file->flags = (file->flags & O_ACCMODE) | (arg & ~O_ACCMODE);
+                file->flags = (file->flags & O_ACCMODE) |
+                              (kflags & ~O_ACCMODE);
             } else {
                 file->owner = (int)arg;
             }
@@ -1608,7 +1628,8 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_wait4((int)arg1, (int *)arg2, (int)arg3, NULL);
 
         case SYS_CREAT:
-            return sys_open((const char *)arg1, O_CREAT | O_WRONLY | O_TRUNC,
+            return sys_open((const char *)arg1,
+                            LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC,
                             (uint32_t)arg2);
 
         case SYS_LINK:
