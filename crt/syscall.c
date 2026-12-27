@@ -806,8 +806,8 @@ void cfmakeraw(struct termios *t)
     t->c_cc[VTIME] = 0;
 }
 
-speed_t cfgetispeed(const struct termios *t) { (void)t; return 0; }
-speed_t cfgetospeed(const struct termios *t) { (void)t; return 0; }
+speed_t cfgetispeed(const struct termios *t) { return t ? t->c_ispeed : 0; }
+speed_t cfgetospeed(const struct termios *t) { return t ? t->c_ospeed : 0; }
 
 /* ============================================================================
  * Filesystem mount/umount/sync

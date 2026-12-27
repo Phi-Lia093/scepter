@@ -89,13 +89,18 @@
 #define PENDIN  0x2000
 #define IEXTEN  0x8000
 
-/* termios structure - layout must match crt/include/termios.h */
+/* Linux i386 struct termios (60 bytes).  This is the userspace ABI used by
+ * musl and the rebuilt userland; the kernel's tty state keeps the same
+ * layout so TCGETS/TCSETS can copy it directly. */
 struct kernel_termios {
     uint32_t c_iflag;
     uint32_t c_oflag;
     uint32_t c_cflag;
     uint32_t c_lflag;
+    uint8_t  c_line;
     uint8_t  c_cc[NCCS];
+    uint32_t c_ispeed;
+    uint32_t c_ospeed;
 };
 
 /* ioctl commands (Linux-compatible) */

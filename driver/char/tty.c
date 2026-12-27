@@ -623,11 +623,19 @@ static int tty_ioctl(int prim_id, int scnd_id, unsigned int command, uint32_t ar
             return -1;
         return 0;
     }
-    case TIOCSPGRP:
-        tty_set_foreground((int)arg);
+    case TIOCSPGRP: {
+        int pgid;
+        if (copy_from_user(&pgid, (void *)arg, sizeof(pgid)) < 0)
+            return -1;
+        tty_set_foreground(pgid);
         return 0;
-    case TIOCGPGRP:
-        return tty_get_foreground();
+    }
+    case TIOCGPGRP: {
+        int pgid = tty_get_foreground();
+        if (copy_to_user((void *)arg, &pgid, sizeof(pgid)) < 0)
+            return -1;
+        return 0;
+    }
     default:
         return -1;
     }

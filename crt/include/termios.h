@@ -91,7 +91,10 @@ struct termios {
     tcflag_t c_oflag;   /* output mode flags */
     tcflag_t c_cflag;   /* control mode flags */
     tcflag_t c_lflag;   /* local mode flags */
+    cc_t     c_line;
     cc_t     c_cc[NCCS];
+    speed_t  c_ispeed;
+    speed_t  c_ospeed;
 };
 
 #define TCSANOW   0
