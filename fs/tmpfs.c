@@ -26,8 +26,8 @@ typedef struct tmpfs_node {
     uint8_t    type;        /* DT_REG / DT_DIR */
     uint32_t   inode;       /* synthetic inode number */
     uint32_t   size;        /* file size in bytes */
-    uint32_t   atime;       /* access time                        */
-    uint32_t   mtime;       /* seconds since boot (approx) */
+    uint64_t   atime;       /* access time                        */
+    uint64_t   mtime;       /* seconds since boot (approx) */
     uint8_t   *data;        /* regular file contents */
     uint32_t   capacity;    /* allocated bytes for data */
 
@@ -534,7 +534,7 @@ static int tmpfs_mknod(void *fs_private, const char *path, uint32_t mode,
 }
 
 static int tmpfs_utime(void *fs_private, const char *path,
-                       uint32_t atime, uint32_t mtime)
+                       uint64_t atime, uint64_t mtime)
 {
     tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
     tmpfs_node_t *n = lookup(root, path);
@@ -544,7 +544,7 @@ static int tmpfs_utime(void *fs_private, const char *path,
     return 0;
 }
 
-static int tmpfs_futime(void *file_private, uint32_t atime, uint32_t mtime)
+static int tmpfs_futime(void *file_private, uint64_t atime, uint64_t mtime)
 {
     tmpfs_file_t *f = (tmpfs_file_t *)file_private;
     if (!f || !f->node) return -1;

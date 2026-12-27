@@ -85,9 +85,9 @@ void linux_stat64_from_stat(struct linux_stat64 *dst, const stat_t *src)
     }
     dst->st_mode |= (src->mode & 07777u);
 
-    dst->st_atime_sec = src->atime;
-    dst->st_mtime_sec = src->mtime;
-    dst->st_ctime_sec = src->ctime;
+    dst->st_atime_sec = (uint32_t)src->atime;
+    dst->st_mtime_sec = (uint32_t)src->mtime;
+    dst->st_ctime_sec = (uint32_t)src->ctime;
 }
 
 void linux_statx_from_stat(struct linux_statx *dst, const stat_t *src)

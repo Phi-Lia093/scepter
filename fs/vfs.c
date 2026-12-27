@@ -1433,7 +1433,7 @@ int fs_mknod(const char *path, uint32_t mode, uint32_t dev)
     return fs_drivers[mp->fs_id].ops.mknod(mp->fs_private, rel, mode, dev);
 }
 
-int fs_utime(const char *path, uint32_t atime, uint32_t mtime)
+int fs_utime(const char *path, uint64_t atime, uint64_t mtime)
 {
     if (!path) return -1;
     char abs[MAX_PATH_LEN];
@@ -1448,7 +1448,7 @@ int fs_utime(const char *path, uint32_t atime, uint32_t mtime)
     return fs_drivers[mp->fs_id].ops.utime(mp->fs_private, rel, atime, mtime);
 }
 
-int fs_futime(int fd, uint32_t atime, uint32_t mtime)
+int fs_futime(int fd, uint64_t atime, uint64_t mtime)
 {
     fd_entry_t *fde = find_fd_entry(fd);
     if (!fde || !fde->file)

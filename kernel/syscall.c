@@ -1898,13 +1898,13 @@ static int utime_path_failure(const char *path)
     return -ENOENT;
 }
 
-static int sys_utimensat(int dirfd, const char *user_path, void *user_times,
-                         int flags)
+static int utimensat_common(int dirfd, const char *user_path, void *user_times,
+                            int flags, int times64)
 {
     char path[MAX_PATH_LEN];
-    uint32_t now = (uint32_t)rtc_get_boot_unix_time() +
+    uint64_t now = (uint64_t)rtc_get_boot_unix_time() +
                    timer_get_ticks() / 100;
-    uint32_t atime, mtime;
+    uint64_t atime, mtime;
     stat_t old;
     open_file_t *f = NULL;
     int use_fd = (user_path == NULL);
@@ -1933,23 +1933,36 @@ static int sys_utimensat(int dirfd, const char *user_path, void *user_times,
     }
 
     if (user_times) {
-        struct linux_timespec32 ts[2];
-        if (!valid_user_pointer(user_times, sizeof(ts)))
-            return -EFAULT;
-        if (copy_from_user(&ts, user_times, sizeof(ts)) < 0)
-            return -EFAULT;
-        if (ts[0].tv_nsec == LINUX_UTIME_NOW)
+        int64_t sec[2], nsec[2];
+        if (times64) {
+            struct linux_timespec64 ts[2];
+            if (!valid_user_pointer(user_times, sizeof(ts)))
+                return -EFAULT;
+            if (copy_from_user(&ts, user_times, sizeof(ts)) < 0)
+                return -EFAULT;
+            sec[0] = ts[0].tv_sec;   nsec[0] = ts[0].tv_nsec;
+            sec[1] = ts[1].tv_sec;   nsec[1] = ts[1].tv_nsec;
+        } else {
+            struct linux_timespec32 ts[2];
+            if (!valid_user_pointer(user_times, sizeof(ts)))
+                return -EFAULT;
+            if (copy_from_user(&ts, user_times, sizeof(ts)) < 0)
+                return -EFAULT;
+            sec[0] = ts[0].tv_sec;   nsec[0] = ts[0].tv_nsec;
+            sec[1] = ts[1].tv_sec;   nsec[1] = ts[1].tv_nsec;
+        }
+        if (nsec[0] == LINUX_UTIME_NOW)
             atime = now;
-        else if (ts[0].tv_nsec == LINUX_UTIME_OMIT)
+        else if (nsec[0] == LINUX_UTIME_OMIT)
             atime = old.atime;
         else
-            atime = (uint32_t)ts[0].tv_sec;
-        if (ts[1].tv_nsec == LINUX_UTIME_NOW)
+            atime = (uint64_t)sec[0];
+        if (nsec[1] == LINUX_UTIME_NOW)
             mtime = now;
-        else if (ts[1].tv_nsec == LINUX_UTIME_OMIT)
+        else if (nsec[1] == LINUX_UTIME_OMIT)
             mtime = old.mtime;
         else
-            mtime = (uint32_t)ts[1].tv_sec;
+            mtime = (uint64_t)sec[1];
     } else {
         atime = mtime = now;
     }
@@ -1962,6 +1975,18 @@ static int sys_utimensat(int dirfd, const char *user_path, void *user_times,
     if (fs_utime(path, atime, mtime) < 0)
         return -ENOENT;
     return 0;
+}
+
+static int sys_utimensat(int dirfd, const char *user_path, void *user_times,
+                         int flags)
+{
+    return utimensat_common(dirfd, user_path, user_times, flags, 0);
+}
+
+static int sys_utimensat_time64(int dirfd, const char *user_path,
+                                void *user_times, int flags)
+{
+    return utimensat_common(dirfd, user_path, user_times, flags, 1);
 }
 
 static int sys_futimesat(int dirfd, const char *user_path, void *user_times)
@@ -2673,10 +2698,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_utimensat((int)arg1, (const char *)arg2,
                                  (void *)arg3, (int)arg4);
 
-        /* Time64 utimensat is only needed for post-2038 timestamps; let musl
-         * use the 32-bit utimensat path for normal timestamps. */
         case SYS_UTIMENSAT_TIME64:
-            return -ENOSYS;
+            return sys_utimensat_time64((int)arg1, (const char *)arg2,
+                                        (void *)arg3, (int)arg4);
 
         case SYS_SYNCFS:
             return sys_syncfs((int)arg1);

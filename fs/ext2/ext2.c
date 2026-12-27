@@ -1051,7 +1051,7 @@ static int ext2_vfs_mknod(void *fs_private, const char *path, uint32_t mode,
  * ============================================================================ */
 
 static int ext2_vfs_utime(void *fs_private, const char *path,
-                          uint32_t atime, uint32_t mtime)
+                          uint64_t atime, uint64_t mtime)
 {
     ext2_fs_info_t *fs = (ext2_fs_info_t *)fs_private;
     if (!fs || !path) return -1;

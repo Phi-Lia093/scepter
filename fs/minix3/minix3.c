@@ -1377,7 +1377,7 @@ static int minix3_vfs_mknod(void *fs_private, const char *path,
  * minix3_vfs_utime - Set access + modification times of a path.
  */
 static int minix3_vfs_utime(void *fs_private, const char *path,
-                            uint32_t atime, uint32_t mtime)
+                            uint64_t atime, uint64_t mtime)
 {
     minix3_fs_info_t *fs = (minix3_fs_info_t *)fs_private;
     if (!fs || !path) return -1;
