@@ -16,6 +16,8 @@
 /* ---- Process (1..2) ---- */
 #define SYS_EXIT    1
 #define SYS_FORK    2
+#define SYS_CLONE   120  /* clone(flags, child_stack, ptid, ctid, tls) */
+#define SYS_VFORK   190  /* vfork */
 
 /* ---- File I/O (3..8) ---- */
 #define SYS_READ    3
@@ -188,6 +190,7 @@
 #define SYS_LSTAT64   196
 #define SYS_FSTAT64   197
 #define SYS_GETDENTS64 220
+#define SYS_UGETRLIMIT 191  /* legacy Linux i386 getrlimit */
 
 /* ---- Linux i386 statfs64 (Linux i386 ABI 268..269) ---- */
 #define SYS_STATFS64  268
@@ -211,6 +214,9 @@
 
 /* ---- statx (Linux i386 ABI 383); currently falls back to stat64 ---- */
 #define SYS_STATX     383
+
+/* ---- PRLIMIT64 (Linux i386 340) ---- */
+#define SYS_PRLIMIT64 340
 
 /* ---- sendfile (187) ---- */
 #define SYS_SENDFILE 187    /* Copy data between file descriptors */

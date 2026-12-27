@@ -56,6 +56,7 @@ int sys_sysinfo(void *user_info);
 int sys_getrusage(int who, void *user_ru);
 int sys_getrlimit(int resource, void *user_rlim);
 int sys_setrlimit(int resource, void *user_rlim);
+int sys_prlimit64(int pid, int resource, void *new_limit, void *old_limit);
 
 /* ---- Hostname / reboot ---- */
 int sys_sethostname(const char *user_name, int len);

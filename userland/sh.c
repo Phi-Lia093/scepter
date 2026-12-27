@@ -393,7 +393,8 @@ static int is_builtin(const char *cmd)
            strcmp(cmd, "umask") == 0 || strcmp(cmd, "source") == 0 ||
            strcmp(cmd, ".") == 0 || strcmp(cmd, "jobs") == 0 ||
            strcmp(cmd, "fg") == 0 || strcmp(cmd, "bg") == 0 ||
-           strcmp(cmd, "exec") == 0 || strcmp(cmd, "history") == 0;
+           strcmp(cmd, "exec") == 0 || strcmp(cmd, "history") == 0 ||
+           strcmp(cmd, "read") == 0;
 }
 
 static int do_builtin(command_t *c)
@@ -425,6 +426,25 @@ static int do_builtin(command_t *c)
             first = 0;
         }
         if (nl) printf("\n");
+        return 0;
+    }
+
+    if (strcmp(cmd, "read") == 0) {
+        char buf[256];
+        size_t n = 0;
+        char ch;
+        while (n < sizeof(buf) - 1) {
+            ssize_t r = read(STDIN_FILENO, &ch, 1);
+            if (r <= 0)
+                break;
+            if (ch == '\n')
+                break;
+            if (ch != '\r')
+                buf[n++] = ch;
+        }
+        buf[n] = '\0';
+        if (c->argv[1])
+            setenv(c->argv[1], buf, 1);
         return 0;
     }
 
@@ -857,7 +877,7 @@ static int glob_match(const char *pat, const char *s)
  * Fills out[] with 0 or more strings (malloc'd; caller frees). */
 static int expand_word(const char *word, char *out[], int max)
 {
-    if (strstr(word, "$?")) {
+    if (strchr(word, '$')) {
         char tmp[512];
         char *d = tmp;
         for (const char *p = word; *p && d < tmp + sizeof(tmp) - 16; ) {
@@ -865,6 +885,30 @@ static int expand_word(const char *word, char *out[], int max)
                 int n = snprintf(d, 16, "%d", last_status);
                 d += n;
                 p += 2;
+            } else if (p[0] == '$' && p[1] == '$') {
+                int n = snprintf(d, 16, "%d", (int)getpid());
+                d += n;
+                p += 2;
+            } else if (p[0] == '$' &&
+                       ((p[1] >= 'a' && p[1] <= 'z') ||
+                        (p[1] >= 'A' && p[1] <= 'Z') || p[1] == '_')) {
+                const char *q = p + 1;
+                char name[64];
+                size_t len = 0;
+                while ((*q >= 'a' && *q <= 'z') ||
+                       (*q >= 'A' && *q <= 'Z') ||
+                       (*q >= '0' && *q <= '9') || *q == '_') {
+                    if (len < sizeof(name) - 1)
+                        name[len++] = *q;
+                    q++;
+                }
+                name[len] = '\0';
+                const char *v = getenv(name);
+                if (v) {
+                    while (*v && d < tmp + sizeof(tmp) - 16)
+                        *d++ = *v++;
+                }
+                p = q;
             } else {
                 *d++ = *p++;
             }
@@ -1013,16 +1057,9 @@ static void run_line(char *line)
 
 int main(int argc, char *argv[], char *envp[])
 {
-    (void)argc;
-    (void)argv;
     (void)envp;
 
-    /* Become a process-group leader so foreground job groups can be
-     * independent of init's process group. */
-    setpgid(0, 0);
-    tcsetpgrp(STDIN_FILENO, getpgrp());
-
-    /* Sensible environment defaults. */
+    /* Sensible environment defaults (also for non-interactive shells). */
     if (!getenv("PATH"))
         setenv("PATH", "/bin", 0);
     if (!getenv("HOME"))
@@ -1030,7 +1067,29 @@ int main(int argc, char *argv[], char *envp[])
     if (!getenv("SHELL"))
         setenv("SHELL", "/bin/sh", 0);
 
-    /* Print /etc/motd if present. */
+    /* POSIX sh -c COMMAND [NAME [ARG...]]. */
+    if (argc > 2 && strcmp(argv[1], "-c") == 0) {
+        if (argc > 3)
+            setenv("0", argv[3], 1);
+        else
+            setenv("0", argv[0], 1);
+        run_line(argv[2]);
+        return last_status;
+    }
+
+    /* Non-interactive script mode: sh SCRIPT [ARG...] */
+    if (argc > 1) {
+        setenv("0", argv[1], 1);
+        return run_script_file(argv[1]);
+    }
+
+    /* Become a process-group leader so foreground job groups can be
+     * independent of init's process group.  Non-interactive shells (popen,
+     * scripts) must not steal the terminal. */
+    setpgid(0, 0);
+    tcsetpgrp(STDIN_FILENO, getpgrp());
+
+    /* Print /etc/motd if present (interactive only). */
     int motd = open("/etc/motd", O_RDONLY);
     if (motd >= 0) {
         char buf[512];
@@ -1040,12 +1099,6 @@ int main(int argc, char *argv[], char *envp[])
         close(motd);
     } else {
         printf("\nScepter OS - /bin/sh (type 'help' for builtins)\n");
-    }
-
-    /* Non-interactive mode: sh SCRIPT [ARG...] */
-    if (argc > 1) {
-        setenv("0", argv[1], 1);
-        return run_script_file(argv[1]);
     }
 
     for (;;) {

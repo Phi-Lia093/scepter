@@ -80,6 +80,14 @@ static int sig_default_terminates(int sig)
     }
 }
 
+/* Signals whose default action is to ignore them.  Such a signal is
+ * discarded before it is queued, so it must not interrupt a blocking
+ * syscall (notably SIGCHLD while a parent is reading a child's pipe). */
+static int sig_default_ignores(int sig)
+{
+    return sig == SIGCHLD || sig == SIGURG || sig == SIGWINCH;
+}
+
 /* Signals whose default action is to stop the task (until SIGCONT). */
 static int sig_default_stops(int sig)
 {
@@ -251,6 +259,17 @@ int send_signal(uint32_t pid, int signum)
     task_struct_t *task = find_task_by_pid(pid);
     if (!task)
         return -1;
+
+    /* Discard signals that are ignored by disposition.  Still wake blocked
+     * waiters so wait4() can re-scan for a zombie child. */
+    uint32_t handler = task->sig_handlers[signum];
+    if (handler == SIG_IGN ||
+        (handler == SIG_DFL && sig_default_ignores(signum))) {
+        wake_up(&timer_wq);
+        if (task->state == TASK_BLOCKED)
+            wake_up(&task->wait);
+        return 0;
+    }
 
     task->pending |= (1u << signum);
     wake_up(&timer_wq);

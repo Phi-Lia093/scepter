@@ -36,9 +36,9 @@ extern int copy_to_user(void *user_dst, const void *kernel_src, size_t n);
 
 /* fcntl record-lock commands (Linux ABI) */
 #ifndef F_GETLK
-#define F_GETLK  5
-#define F_SETLK  6
-#define F_SETLKW 7
+#define F_GETLK  12  /* Linux i386 record-lock commands */
+#define F_SETLK  13
+#define F_SETLKW 14
 #define F_RDLCK  0
 #define F_WRLCK  1
 #define F_UNLCK  2
@@ -199,6 +199,21 @@ static flock_rec_t *rec_conflict(open_file_t *file, int type,
 {
     list_head_t *head = task_list_head();
     list_head_t *pos;
+    flock_rec_t *rec;
+
+    /* Duplicated/forked descriptors share the same open_file, so its own
+     * record-lock list must be checked too.  POSIX locks are per-process and
+     * therefore conflict across a fork even though the file is the same. */
+    list_for_each_entry(rec, &file->locks, node) {
+        if (rec->type == F_UNLCK) continue;
+        if (rec->owner == owner) continue;
+        if (!ranges_overlap(start, len, rec->start, rec->len))
+            continue;
+        if (type == F_WRLCK || rec->type == F_WRLCK) {
+            if (conflicting_owner) *conflicting_owner = (int)rec->owner;
+            return rec;
+        }
+    }
 
     list_for_each(pos, head) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
@@ -209,7 +224,6 @@ static flock_rec_t *rec_conflict(open_file_t *file, int type,
             if (!of || of == file) continue;
             if (!same_file(file, of)) continue;
 
-            flock_rec_t *rec;
             list_for_each_entry(rec, &of->locks, node) {
                 if (rec->type == F_UNLCK) continue;
                 if (rec->owner == owner) continue;  /* own locks never conflict */
@@ -268,7 +282,7 @@ int fs_fcntl_lock(int fd, int cmd, struct flock_k *user_flk)
         return -EFAULT;
 
     /* Normalise l_whence/l_start into an absolute start offset. */
-    uint32_t start = flk.l_start;
+    uint32_t start = (uint32_t)flk.l_start;
     if (flk.l_whence == 1) {            /* SEEK_CUR */
         start += file->offset;
     } else if (flk.l_whence == 2) {     /* SEEK_END */
@@ -320,20 +334,20 @@ int fs_fcntl_lock(int fd, int cmd, struct flock_k *user_flk)
         }
         case F_GETLK: {
             int blocker = 0;
-            flock_rec_t *rec = rec_conflict(file, F_WRLCK, start, len,
+            flock_rec_t *rec = rec_conflict(file, flk.l_type, start, len,
                                             current->pid, &blocker);
             struct flock_k out;
             if (rec) {
                 out.l_type  = (short)rec->type;
                 out.l_whence = 0;
-                out.l_start = (int)rec->start;
-                out.l_len   = (int)rec->len;
+                out.l_start = (int64_t)rec->start;
+                out.l_len   = (int64_t)rec->len;
                 out.l_pid   = (int)rec->owner;
             } else {
                 out.l_type  = F_UNLCK;
                 out.l_whence = 0;
-                out.l_start = (int)start;
-                out.l_len   = (int)len;
+                out.l_start = (int64_t)start;
+                out.l_len   = (int64_t)len;
                 out.l_pid   = 0;
             }
             if (copy_to_user(user_flk, &out, sizeof(out)) < 0)

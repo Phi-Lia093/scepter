@@ -57,6 +57,10 @@ int pipe_read(pipe_t *p, char *buf, size_t count)
 
             wake_up(&p->write_wq);   /* space freed: wake blocked writers */
             vfs_poll_wakeup();       /* wake select()/poll() waiters      */
+            /* Linux pipe reads return whatever is available instead of
+             * waiting for the full user request.  This is required for
+             * stdio readers such as fscanf() that ask for a whole buffer. */
+            return (int)total;
         } else if (p->writers == 0) {
             vfs_poll_wakeup();       /* EOF state changed                 */
             return (int)total;       /* EOF (0 if nothing read yet)       */

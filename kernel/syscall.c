@@ -1030,9 +1030,9 @@ static int sys_uname(struct utsname *user_buf)
 #define F_SETFD  2
 #define F_GETFL  3
 #define F_SETFL  4
-#define F_GETLK  5
-#define F_SETLK  6
-#define F_SETLKW 7
+#define F_GETLK  12   /* Linux i386 record-lock commands */
+#define F_SETLK  13
+#define F_SETLKW 14
 #define F_SETOWN 8
 #define F_GETOWN 9
 #define FD_CLOEXEC 1
@@ -2118,6 +2118,12 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_FORK:
             return sys_fork(regs);
 
+        case SYS_CLONE:
+            return sys_clone(regs, arg1, arg2, arg3, arg4, arg5);
+
+        case SYS_VFORK:
+            return sys_vfork(regs);
+
         case SYS_READ:
             return sys_read((int)arg1, (char *)arg2, (size_t)arg3);
 
@@ -2296,7 +2302,12 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_setrlimit((int)arg1, (void *)arg2);
 
         case SYS_GETRLIMIT:
+        case SYS_UGETRLIMIT:
             return sys_getrlimit((int)arg1, (void *)arg2);
+
+        case SYS_PRLIMIT64:
+            return sys_prlimit64((int)arg1, (int)arg2, (void *)arg3,
+                                 (void *)arg4);
 
         case SYS_GETRUSAGE:
             return sys_getrusage((int)arg1, (void *)arg2);

@@ -300,6 +300,11 @@ win.
   hangup now work.
 - Additional shared-library coverage is still narrow: one `dlopen`/`dlsym`
   test has been run; broader library and dlclose/reload coverage remains.
+- The vendored musl `libc-test` is now driven by `tools/run_libc_test.py`.
+  The 53-test non-threaded dynamic functional subset passes 50 tests; `popen`
+  (second half, shell `kill`), `strptime` and `utime` still fail. The static
+  twins, math, regression and API targets, plus Open POSIX Test Suite, LTP and
+  real POSIX programs, have not yet been run.
 - The raw boot path, boot-info v2/initramfs handoff and CHS/E820 fallbacks
   work, but real VBE mode setting from stage 2 and boot-result/attempt-counter
   bookkeeping are still missing.
@@ -632,7 +637,9 @@ current `init`/coreutils.
 
 ## 8. Immediate next actions
 
-1. Run the POSIX test suites and fix the remaining Linux ABI edge cases.
+1. Continue the POSIX suites (`tools/run_libc_test.py`) and fix the remaining
+   Linux ABI edge cases: `popen`, `strptime`, `utime`, then static/regression/
+   math and the Open POSIX/LTP subsets.
 2. Expand shared-library coverage beyond the single `dlopen`/`dlsym` test,
    including partial `munmap` and `MAP_FIXED` interactions.
 3. Make the remaining old 16-bit uid/gid and `set*` compatibility calls

@@ -185,6 +185,24 @@ loader that supplies no boot info.
   (`TIOCSCTTY`/`TIOCNOTTY`), enforce background `SIGTTIN` and `TOSTOP`
   `SIGTTOU`, and hang up on session-leader exit.
 
+## POSIX validation
+
+The MIT-licensed musl `libc-test` suite is vendored at
+`third_party/libc-test`.  Build and run the non-threaded dynamic functional
+subset with:
+
+```sh
+python tools/run_libc_test.py
+```
+
+The runner cross-builds the suite with the musl sysroot, stages the test
+binaries plus `runtest` in the guest root, boots QEMU headless, and parses the
+`RESULT`/`FAIL` lines.  `--filter argv,fcntl` selects by test name/glob.  The
+subset currently excludes pthread/TLS, socket, SysV IPC and dlopen tests,
+which belong to later milestones.  Besides the dynamic subset, the suite's
+static twins, math, regression and API targets, the Open POSIX Test Suite, LTP
+and real POSIX programs remain to be wired in.
+
 ## Source layout
 
 ```text
@@ -196,9 +214,9 @@ mm/ lib/        memory management, printk/string
 driver/ fs/ net/  device drivers, filesystems, networking
 userland/       musl-ported init, shell and coreutils
 runtime/        compiler runtime helpers (64-bit division, complex ops)
-third_party/    vendored musl 1.2.6
+third_party/    vendored musl 1.2.6 and libc-test
 tools/          scepter.py (driver), mkimage.py, ext2.py,
-                build_musl.py, build_musl_userland.py
+                build_musl.py, build_musl_userland.py, run_libc_test.py
 CMakeLists.txt  top-level kernel/boot build
 ```
 

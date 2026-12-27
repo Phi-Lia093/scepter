@@ -185,7 +185,9 @@ static void fork_cleanup_failed(task_struct_t *child)
  * @param regs CPU register state from syscall entry
  * @return Child PID to parent, 0 to child, -1 on error
  */
-int sys_fork(registers_t *regs)
+/* Shared fork path.  child_stack != 0 selects the i386 clone(2) return stack
+ * used by musl posix_spawn; memory is still copied (M1 has no shared VM). */
+static int fork_common(registers_t *regs, uint32_t child_stack)
 {
     task_struct_t *parent = current;
     
@@ -336,7 +338,13 @@ int sys_fork(registers_t *regs)
      * frame cloned from the parent's trap frame (see kernel/context.c),
      * so the child iret's back to user mode at the instruction after
      * the syscall. */
-    setup_first_stack(child, 0, 0, regs);
+    if (child_stack) {
+        registers_t cregs = *regs;
+        cregs.user_esp = child_stack;
+        setup_first_stack(child, 0, 0, &cregs);
+    } else {
+        setup_first_stack(child, 0, 0, regs);
+    }
     
     /* Add child to scheduler */
     child->state = TASK_READY;
@@ -344,9 +352,30 @@ int sys_fork(registers_t *regs)
     
     /* Return child PID to parent */
     return (int)child->pid;
-    
-    /* Return child PID to parent */
-    return (int)child->pid;
+}
+
+int sys_fork(registers_t *regs)
+{
+    return fork_common(regs, 0);
+}
+
+/* M1 has no shared address spaces/threads, so clone with CLONE_VM is a COW
+ * fork that honors the child-stack argument.  This is enough for musl
+ * posix_spawn (which uses CLONE_VM|CLONE_VFORK only to avoid copying memory
+ * before exec). */
+int sys_clone(registers_t *regs, uint32_t flags, uint32_t child_stack,
+              uint32_t ptid, uint32_t ctid, uint32_t tls)
+{
+    (void)flags;
+    (void)ptid;
+    (void)ctid;
+    (void)tls;
+    return fork_common(regs, child_stack);
+}
+
+int sys_vfork(registers_t *regs)
+{
+    return fork_common(regs, 0);
 }
 
 /* ============================================================================

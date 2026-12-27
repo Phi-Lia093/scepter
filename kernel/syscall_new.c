@@ -70,6 +70,22 @@ struct rlimit_k {
     uint32_t rlim_max;
 };
 
+/* Linux struct rlimit64 (used by prlimit64) */
+struct rlimit64_k {
+    uint64_t rlim_cur;
+    uint64_t rlim_max;
+};
+
+static uint64_t rlim_to64(uint32_t v)
+{
+    return v == RLIM_INFINITY ? ~(uint64_t)0 : (uint64_t)v;
+}
+
+static uint32_t rlim_from64(uint64_t v)
+{
+    return v >= (uint64_t)RLIM_INFINITY ? RLIM_INFINITY : (uint32_t)v;
+}
+
 /* Linux struct sched_param */
 struct sched_param_k {
     int sched_priority;
@@ -625,6 +641,8 @@ int sys_setrlimit(int resource, void *user_rlim)
     struct rlimit_k rl;
     if (copy_from_user(&rl, user_rlim, sizeof(rl)) < 0)
         return -EFAULT;
+    if (rl.rlim_cur > rl.rlim_max)
+        return -EINVAL;
 
     /* Non-root may only lower limits, never raise above the hard limit. */
     if (current->euid != 0) {
@@ -636,6 +654,54 @@ int sys_setrlimit(int resource, void *user_rlim)
 
     current->rlimit_cur[resource] = rl.rlim_cur;
     current->rlimit_max[resource] = rl.rlim_max;
+    return 0;
+}
+
+/* prlimit64(pid, resource, new_limit, old_limit): the 64-bit rlimit ABI used
+ * by current musl.  The kernel stores 32-bit limits; RLIM_INFINITY maps to the
+ * 64-bit all-ones value and any larger value is clamped to infinity. */
+int sys_prlimit64(int pid, int resource, void *new_limit, void *old_limit)
+{
+    if (resource < 0 || resource >= RLIM_NLIMITS)
+        return -EINVAL;
+    if (pid < 0)
+        return -EINVAL;
+
+    task_struct_t *target = current;
+    if (pid != 0) {
+        target = find_task_by_pid((uint32_t)pid);
+        if (!target)
+            return -ESRCH;
+    }
+
+    struct rlimit64_k nl;
+    if (new_limit) {
+        if (!valid_user_pointer(new_limit, sizeof(nl)))
+            return -EFAULT;
+        if (copy_from_user(&nl, new_limit, sizeof(nl)) < 0)
+            return -EFAULT;
+        if (nl.rlim_cur > nl.rlim_max)
+            return -EINVAL;
+        if (current->euid != 0 &&
+            (nl.rlim_max > rlim_to64(target->rlimit_max[resource]) ||
+             nl.rlim_cur > rlim_to64(target->rlimit_max[resource])))
+            return -EPERM;
+    }
+
+    if (old_limit) {
+        struct rlimit64_k old;
+        old.rlim_cur = rlim_to64(target->rlimit_cur[resource]);
+        old.rlim_max = rlim_to64(target->rlimit_max[resource]);
+        if (!valid_user_pointer(old_limit, sizeof(old)))
+            return -EFAULT;
+        if (copy_to_user(old_limit, &old, sizeof(old)) < 0)
+            return -EFAULT;
+    }
+
+    if (new_limit) {
+        target->rlimit_cur[resource] = rlim_from64(nl.rlim_cur);
+        target->rlimit_max[resource] = rlim_from64(nl.rlim_max);
+    }
     return 0;
 }
 

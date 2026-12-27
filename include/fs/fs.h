@@ -486,12 +486,13 @@ int fs_chroot(const char *path);
  * Advisory Locks (fs/locks.c)
  * ------------------------------------------------------------------------- */
 
-/* Kernel-side struct flock (must match crt/include/fcntl.h struct flock). */
+/* Kernel-side struct flock (Linux i386 64-bit flock layout, used together
+ * with the i386 F_GETLK64/F_SETLK64/F_SETLKW64 command numbers). */
 struct flock_k {
     short  l_type;    /* F_RDLCK / F_WRLCK / F_UNLCK          */
     short  l_whence;  /* SEEK_SET / SEEK_CUR / SEEK_END       */
-    int32_t l_start;  /* starting offset                       */
-    int32_t l_len;    /* length (0 = to EOF)                   */
+    int64_t l_start;  /* starting offset                       */
+    int64_t l_len;    /* length (0 = to EOF)                   */
     int32_t l_pid;    /* owning pid                            */
 };
 

@@ -79,6 +79,9 @@ void do_exit(int status) __attribute__((noreturn));
  * @return Child PID to parent, 0 to child, -1 on error
  */
 int sys_fork(struct registers *regs);
+int sys_vfork(struct registers *regs);
+int sys_clone(struct registers *regs, uint32_t flags, uint32_t child_stack,
+              uint32_t ptid, uint32_t ctid, uint32_t tls);
 
 /**
  * sys_wait4 - Wait for a child process to exit
