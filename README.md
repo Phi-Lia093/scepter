@@ -1,12 +1,15 @@
 # Scepter
 
-A small hobby operating system for **i386 / i686** (32-bit x86).
+A small hobby operating system for **32-bit x86 (486 and later)**.
 
 This tree has been consolidated onto that single target: the amd64 port, the
 `arch/<arch>` abstraction layer, GRUB/multiboot and the Linux-only build
 scripts are gone.  Everything needed to build, make a bootable disk image and
 boot in QEMU now runs from Python + CMake + Ninja + Clang/LLD, on Windows,
 Linux or macOS.
+
+The current ABI, CPU, boot and hardware plan is in
+[docs/roadmap.md](docs/roadmap.md).
 
 ## Requirements
 
