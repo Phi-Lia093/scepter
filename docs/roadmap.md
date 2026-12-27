@@ -152,6 +152,15 @@ win.
   musl test passed x87 state across `fork`/`sleep` on QEMU `486` and `pentium`,
   and both x87 and SSE state on `pentium3`. QEMU `486,-fpu` still boots the
   integer userland to the shell and never executes x87 state instructions.
+- Signal delivery now carries the Linux i386 `_fpstate_32` (624 bytes): the
+  112-byte legacy FPU header plus the 512-byte FXSAVE image on FXSR CPUs, or
+  the legacy header built from FNSAVE on older FPUs. `sigcontext.fpstate`
+  points at it, and old `sigreturn`/`rt_sigreturn` restore the saved state
+  after the handler returns. A handler that clobbers ST0/XMM0 no longer
+  destroys the interrupted process's FPU/SSE state. Dynamic musl tests passed
+  x87 state and the `_fpstate` legacy ST on `486`, `pentium` and `pentium3`,
+  plus XMM0 state and the `_fpstate` XMM area on `pentium3`; `486,-fpu`
+  reports no FPU context and skips.
 - Linux i386 `rt_sigaction`/`rt_sigreturn` are implemented with the Linux
   `k_sigaction` layout and per-action `sa_restorer`. Signal delivery now builds
   Linux i386 `sigframe`/`rt_sigframe` frames on the user stack; musl's
@@ -435,8 +444,8 @@ stage 2 works with the raw layout.
 - Add a context-switch stress test with multiple processes using x87 and SSE
   where available.
 - On a no-FPU 486SX, integer userspace still boots. x87 use is expected to fault;
-  no emulator is part of Milestone 1. Document whether the interim fault is a
-  panic or a signal until Linux signal frames are complete.
+  no emulator is part of Milestone 1. The `#NM` trap is delivered as `SIGFPE`
+  through the normal Linux signal frame.
 
 ### 4.5 Replace init and coreutils
 

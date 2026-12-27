@@ -23,6 +23,8 @@
 #include "kernel/signal.h"
 #include "kernel/sched.h"
 #include "kernel/process.h"
+#include "kernel/fpu.h"
+#include "cpu.h"
 #include "linux/signal.h"
 #include "linux/time.h"
 #include "timer.h"
@@ -456,6 +458,72 @@ static int restore_sigcontext(registers_t *regs,
     return (int)sc->eax;
 }
 
+/* Build the Linux i386 _fpstate_32.  For FXSR CPUs the 512-byte FXSAVE
+ * image follows the 112-byte legacy header; otherwise the legacy header is
+ * filled from the FNSAVE image and magic stays 0xffff. */
+static void fill_fpstate32(struct linux_fpstate32 *fp)
+{
+    fpu_save_task(current);
+    memset(fp, 0, sizeof(*fp));
+    const uint8_t *r = current->fpu_state;
+
+    fp->cw = *(const uint16_t *)(r + 0);
+    fp->sw = *(const uint16_t *)(r + 2);
+    fp->tag = *(const uint16_t *)(r + 4);
+    fp->ipoff = *(const uint32_t *)(r + 8);
+    fp->cssel = *(const uint16_t *)(r + 12);
+    fp->dataoff = *(const uint32_t *)(r + 16);
+    fp->datasel = *(const uint16_t *)(r + 20);
+    fp->status = (uint16_t)fp->sw;
+
+    if (cpu_has_feature(CPU_FEAT_FXSR)) {
+        for (int i = 0; i < 8; i++)
+            memcpy(&fp->_st[i], r + 32 + i * 16, sizeof(fp->_st[i]));
+        fp->magic = 0;
+        memcpy((uint8_t *)fp + 112, r, 512);
+    } else {
+        for (int i = 0; i < 8; i++)
+            memcpy(&fp->_st[i], r + 28 + i * 10, sizeof(fp->_st[i]));
+        fp->magic = 0xffff;
+    }
+    fpu_restore_task(current);
+}
+
+static void restore_fpstate32(const struct linux_fpstate32 *fp)
+{
+    uint8_t r[512];
+    memset(r, 0, sizeof(r));
+
+    if (cpu_has_feature(CPU_FEAT_FXSR)) {
+        memcpy(r, (const uint8_t *)fp + 112, 512);
+    } else {
+        *(uint16_t *)(r + 0) = (uint16_t)fp->cw;
+        *(uint16_t *)(r + 2) = (uint16_t)fp->sw;
+        *(uint16_t *)(r + 4) = (uint16_t)fp->tag;
+        *(uint32_t *)(r + 8) = fp->ipoff;
+        *(uint16_t *)(r + 12) = (uint16_t)fp->cssel;
+        *(uint32_t *)(r + 16) = fp->dataoff;
+        *(uint16_t *)(r + 20) = (uint16_t)fp->datasel;
+        for (int i = 0; i < 8; i++)
+            memcpy(r + 28 + i * 10, &fp->_st[i], sizeof(fp->_st[i]));
+    }
+    memcpy(current->fpu_state, r, sizeof(r));
+    fpu_restore_task(current);
+}
+
+static void restore_signal_fpu(const struct linux_sigcontext *sc)
+{
+    if (!cpu_has_feature(CPU_FEAT_FPU) || sc->fpstate == 0)
+        return;
+    if (!valid_user_pointer((void *)sc->fpstate,
+                            sizeof(struct linux_fpstate32)))
+        return;
+    struct linux_fpstate32 fp;
+    if (copy_from_user(&fp, (void *)sc->fpstate, sizeof(fp)) < 0)
+        return;
+    restore_fpstate32(&fp);
+}
+
 static void fill_siginfo(struct linux_siginfo *si, int sig)
 {
     memset(si, 0, sizeof(*si));
@@ -600,7 +668,9 @@ int sys_sigreturn(registers_t *regs)
 
     current->blocked = linux_mask_to_kernel(frame.sc.oldmask) &
                        ~((1u << SIGKILL) | (1u << SIGSTOP));
-    return restore_sigcontext(regs, &frame.sc);
+    int r = restore_sigcontext(regs, &frame.sc);
+    restore_signal_fpu(&frame.sc);
+    return r;
 }
 
 /**
@@ -620,7 +690,9 @@ int sys_rt_sigreturn(registers_t *regs)
     current->blocked = linux_mask_to_kernel(frame.uc.uc_sigmask[0]) &
                        ~((1u << SIGKILL) | (1u << SIGSTOP));
     apply_altstack(current, &frame.uc.uc_stack);
-    return restore_sigcontext(regs, &frame.uc.uc_mcontext);
+    int r = restore_sigcontext(regs, &frame.uc.uc_mcontext);
+    restore_signal_fpu(&frame.uc.uc_mcontext);
+    return r;
 }
 
 /**
@@ -729,17 +801,20 @@ void do_signal(registers_t *regs)
         }
 
         uint32_t restorer = task->sig_restorer[sig];
-        uint32_t frame_addr, frame_size;
+        uint32_t frame_addr, frame_size, fpu_addr = 0;
         uint32_t pinfo = 0, puc = 0;
+        int have_fpu = cpu_has_feature(CPU_FEAT_FPU);
 
         if (flags & SA_SIGINFO) {
             struct linux_rt_sigframe rf;
 
-            frame_size = sizeof(rf);
+            frame_size = sizeof(rf) +
+                         (have_fpu ? sizeof(struct linux_fpstate32) : 0);
             frame_addr = signal_esp - frame_size;
             frame_addr = ((frame_addr + 4) & ~15u) - 4;
             if (frame_addr < stack_limit)
                 continue;
+            fpu_addr = frame_addr + sizeof(rf);
 
             if (!(flags & SA_RESTORER) || restorer == 0) {
                 uint8_t tramp[7] = {
@@ -760,8 +835,16 @@ void do_signal(registers_t *regs)
                      offsetof(struct linux_rt_sigframe, uc);
             fill_siginfo(&rf.info, sig);
             fill_ucontext(&rf.uc, regs, old_blocked, task);
+            if (have_fpu)
+                rf.uc.uc_mcontext.fpstate = fpu_addr;
             if (copy_to_user((void *)frame_addr, &rf, sizeof(rf)) < 0)
                 continue;
+            if (have_fpu) {
+                struct linux_fpstate32 fp;
+                fill_fpstate32(&fp);
+                if (copy_to_user((void *)fpu_addr, &fp, sizeof(fp)) < 0)
+                    continue;
+            }
 
             pinfo = rf.pinfo;
             puc = rf.puc;
@@ -771,11 +854,13 @@ void do_signal(registers_t *regs)
         } else {
             struct linux_sigframe sf;
 
-            frame_size = sizeof(sf);
+            frame_size = sizeof(sf) +
+                         (have_fpu ? sizeof(struct linux_fpstate32) : 0);
             frame_addr = signal_esp - frame_size;
             frame_addr = ((frame_addr + 4) & ~15u) - 4;
             if (frame_addr < stack_limit)
                 continue;
+            fpu_addr = frame_addr + sizeof(sf);
 
             if (!(flags & SA_RESTORER) || restorer == 0) {
                 uint8_t tramp[8] = {
@@ -791,8 +876,16 @@ void do_signal(registers_t *regs)
             sf.pretcode = restorer;
             sf.sig = sig;
             fill_sigcontext(&sf.sc, regs, old_blocked);
+            if (have_fpu)
+                sf.sc.fpstate = fpu_addr;
             if (copy_to_user((void *)frame_addr, &sf, sizeof(sf)) < 0)
                 continue;
+            if (have_fpu) {
+                struct linux_fpstate32 fp;
+                fill_fpstate32(&fp);
+                if (copy_to_user((void *)fpu_addr, &fp, sizeof(fp)) < 0)
+                    continue;
+            }
 
             regs->eax = (uint32_t)sig;
             regs->edx = 0;
