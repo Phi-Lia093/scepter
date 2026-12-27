@@ -200,6 +200,9 @@
   functional twins (107 tests), regression (54), API and math.  Functional
   passes except `strptime` (musl 1.2.6 vs newer test-suite expectations); the
   syscall/regression/API suites pass, including `dlopen`/`dlsym`/`dlclose`.
+  All syscall handlers now live in `kernel/syscall.c`; the former
+  `kernel/syscall_new.c` and its header were merged into it, and
+  [docs/syscalls.md](../syscalls.md) records the 174-number dispatch table.
   `daemon-failure` exposed a missing `RLIMIT_NOFILE` check in `dup()`/`open()`
   (now enforced); `lseek-large` led to 64-bit file offsets
   (`open_file_t.offset`, `fs_seek`, per-fs offsets, `_llseek`); `execle-env`
@@ -294,7 +297,10 @@ following are non-blocking and remain as follow-up work:
   mkdir/rename, FSInfo, timestamp and read-only attribute tests on all three
   FAT variants; AHCI and the remaining device combinations have not all been
   re-run on this revision.
-- The missing hardware support is detailed in section 2.3.
+- The missing hardware support is detailed in section 2.3.  The complete
+  driver, CPU, memory and fallback-chain reference is
+  [docs/drivers.md](../drivers.md); the syscall reference is
+  [docs/syscalls.md](../syscalls.md).
 
 ### 2.3 Hardware gaps
 

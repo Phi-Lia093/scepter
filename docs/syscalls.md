@@ -1,0 +1,283 @@
+# Scepter syscall reference
+
+This document records the Linux i386-compatible system call ABI exposed by
+Scepter. It is derived from `include/kernel/syscall.h` and `kernel/syscall.c`.
+The older separate implementation file `kernel/syscall_new.c` and its header
+`include/kernel/syscall_new.h` have been merged into `kernel/syscall.c`; all
+syscall handlers now live in that file.
+
+## ABI and dispatch
+
+- Entry is `int 0x80` with the Linux i386 register convention: EAX holds the
+  syscall number; EBX, ECX, EDX, ESI, EDI and EBP carry arguments 1 through 6;
+  the result returns in EAX. Handlers return 0 or a negative `errno`.
+- `kernel/isr.s` builds a `registers_t` frame on the current process's kernel
+  stack, calls `syscall_handler(regs, num, arg1..arg6)`, stores the result in
+  the saved EAX slot, and runs `do_signal` before returning to user mode.
+- Path arguments are copied with user-pointer validation; paths are limited by
+  `MAX_PATH_LEN` (256 bytes). Time64 variants exist where listed below.
+- All 174 numbers defined in `include/kernel/syscall.h` have dispatcher cases:
+  173 reach an implementation handler and one is the explicit time64 nanosleep
+  fallback. Unknown numbers are logged as `[SYSCALL] Unknown syscall number`
+  and return `-ENOSYS`.
+- `SYS_CLOCK_NANOSLEEP_TIME64` is the one defined number that deliberately
+  returns `-ENOSYS`; musl falls back to the 32-bit clock-nanosleep call.
+- Handlers live in `kernel/syscall.c`; `kernel/linux_abi.c` holds flag and
+  structure conversion helpers; `kernel/uaccess.c` implements user-pointer
+  checks.
+
+## Compatibility families and behavior
+
+- **Identity:** only the 32-bit Linux i386 identity calls (`*32`) are provided.
+  The legacy 16-bit uid/gid calls were removed. Supplementary groups are
+  capped at 16 entries.
+- **Process creation:** `fork`, `vfork` and `clone` all produce COW child
+  processes. `clone` ignores flags, ptid, ctid and tls and honors
+  `child_stack`; Scepter has no shared-address-space threads. `exit_group`
+  uses the same path as `exit`; `set_tid_address` records a clear-tid pointer;
+  `tkill` behaves like `kill`; `tgkill` requires `tgid == tid`.
+- **Signals:** Linux real-time signal ABI handlers, signal masks, alternate
+  stacks, `rt_sigreturn`/`sigreturn`, `pause`, `alarm` and interval timers are
+  provided for the single-threaded process model.
+- **File I/O:** open/read/write paths use Linux flag conversion. `pread` and
+  `pwrite` take 32-bit offsets; `llseek` returns a 64-bit result;
+  `truncate64`/`ftruncate64` reject a nonzero high word with `-EFBIG`.
+  `fcntl` supports `F_DUPFD`, `F_GETFD`/`F_SETFD`, `F_GETFL`/`F_SETFL`,
+  `F_GETOWN`/`F_SETOWN` and advisory locks (`F_GETLK`/`F_SETLK`/`F_SETLKW`);
+  other commands return `-EINVAL`. `fcntl64` uses the same handler. `pipe2`
+  supports `O_CLOEXEC`/`O_NONBLOCK`; `close_range` ignores its flags.
+- **`*at` calls:** directory-fd relative names are converted to an absolute
+  path using the saved path of the directory fd; `AT_FDCWD` and absolute paths
+  pass through. `statx` handles `AT_EMPTY_PATH` by stating the fd. Several
+  wrappers ignore optional flags (`faccessat`, `fchmodat`, `linkat`, and
+  others); `renameat2` accepts only `flags == 0`.
+- **Stats:** `stat64`, `fstat64`, `fstatat64`, `statfs64` and `fstatfs64` are
+  available. `lstat64` shares the `stat64` lookup (there is no
+  symlink-follow distinction at this layer). `statx` fills the basic fields
+  and ignores `mask`.
+- **Links/symlinks:** `link`/`linkat`, `symlink`/`symlinkat` and
+  `readlink`/`readlinkat` dispatch to the mounted filesystem. Only filesystems
+  that implement those operations (ext2, minix3) succeed; FAT, ISO9660,
+  bootvol and the pseudo filesystems do not implement links/symlinks.
+  `readlink` copies at most 256 bytes.
+- **Mounts:** `mount` validates the target, resolves `/dev/...`, and accepts an
+  empty type or `auto` to probe the volume. `umount2` maps to `umount` and
+  ignores its flags.
+- **Time:** `time`, `gettimeofday`, `settimeofday` (root-only),
+  `clock_gettime`/`clock_getres`, `clock_nanosleep` (REALTIME/MONOTONIC;
+  `TIMER_ABSTIME` is handled), `nanosleep`, `utime`/`utimes`/`utimensat`, and
+  the listed time64 variants exist. `setitimer`/`getitimer` support
+  `ITIMER_REAL`, `ITIMER_VIRTUAL` and `ITIMER_PROF`.
+- **Memory:** `brk`, `mmap2` (page-granular offset), `munmap` and `mprotect`
+  operate on the VMA layer. `mlock`/`munlock`/`mlockall`/`munlockall` are
+  no-ops because there is no swap; `membarrier` supports only the query command;
+  `getcpu` reports CPU/node zero.
+- **No-op/compatibility calls:** `fadvise64` always succeeds; `syncfs` calls
+  `sync`; `fsync`/`fdatasync` validate the fd and succeed because writes are
+  synchronous; `personality` stores and returns the previous value; `prctl`
+  implements only `PR_SET_NAME`/`PR_GET_NAME`. `sethostname`/`setdomainname`
+  are root-only and copy at most 64 characters; the domain name is stored in
+  the `version` field because the five-field `uname` structure has no
+  domainname field.
+- **Sysinfo/rlimits:** `sysinfo` reports uptime, buddy total/free RAM, process
+  count and zero load/swap; `getrusage` reports self times and zero child
+  accounting; `getrlimit`/`setrlimit`/`prlimit64` operate on per-task limits.
+  `reboot` requires euid 0, validates Linux reboot magic values, powers off via
+  the QEMU ACPI port or resets through the keyboard controller; other commands
+  fall through to a halt loop.
+- **File offset and time width:** the user ABI is 32-bit. `llseek` and the
+  time64 syscall variants provide 64-bit values where listed; most filesystem
+  timestamps remain 32-bit. Filesystem support determines whether a given
+  metadata call succeeds.
+
+## Unsupported interfaces
+
+No socket/socketcall ABI, `futex`, System V IPC, POSIX message queues, AIO,
+`epoll`/`eventfd`/`timerfd`/`signalfd`, `inotify`/`fanotify`, `openat2`,
+`seccomp`, `bpf`, `keyctl`, `arch_prctl`, or full thread-group support is
+implemented. Unknown syscall numbers return `-ENOSYS`. `clone(CLONE_VM...)`
+remains a COW process. The classic `mmap` syscall (number 90) is not defined;
+userland uses `mmap2` (192). There is no legacy 16-bit uid/gid ABI.
+
+## Syscall table
+
+The table is sorted by Linux i386 syscall number. `Dispatch target` is the C
+handler called from `syscall_handler`; aliases share the same target. Names are
+shown without the `SYS_` prefix.
+| Nr | Syscall | Dispatch target |
+|---:|---|---|
+| 1 | `EXIT` | `sys_exit` |
+| 2 | `FORK` | `sys_fork` |
+| 3 | `READ` | `sys_read` |
+| 4 | `WRITE` | `sys_write` |
+| 5 | `OPEN` | `sys_open` |
+| 6 | `CLOSE` | `sys_close` |
+| 7 | `WAITPID` | `sys_wait4` |
+| 8 | `CREAT` | `sys_open` |
+| 9 | `LINK` | `sys_link` |
+| 10 | `UNLINK` | `sys_unlink` |
+| 11 | `EXECVE` | `sys_execve` |
+| 12 | `CHDIR` | `sys_chdir` |
+| 13 | `TIME` | `sys_time` |
+| 14 | `MKNOD` | `sys_mknod` |
+| 15 | `CHMOD` | `sys_chmod` |
+| 19 | `LSEEK` | `sys_lseek` |
+| 20 | `GETPID` | `sys_getpid` |
+| 21 | `MOUNT` | `sys_mount` |
+| 22 | `UMOUNT` | `sys_umount` |
+| 27 | `ALARM` | `sys_alarm` |
+| 29 | `PAUSE` | `sys_pause` |
+| 30 | `UTIME` | `sys_utime` |
+| 33 | `ACCESS` | `sys_access` |
+| 34 | `NICE` | `sys_nice` |
+| 36 | `SYNC` | `sys_sync` |
+| 37 | `KILL` | `sys_kill` |
+| 38 | `RENAME` | `sys_rename` |
+| 39 | `MKDIR` | `sys_mkdir` |
+| 40 | `RMDIR` | `sys_rmdir` |
+| 41 | `DUP` | `sys_dup` |
+| 42 | `PIPE` | `sys_pipe` |
+| 43 | `TIMES` | `sys_times` |
+| 45 | `BRK` | `sys_brk` |
+| 52 | `UMOUNT2` | `sys_umount2` |
+| 54 | `IOCTL` | `sys_ioctl` |
+| 55 | `FCNTL` | `sys_fcntl` |
+| 57 | `SETPGID` | `sys_setpgid` |
+| 60 | `UMASK` | `sys_umask` |
+| 61 | `CHROOT` | `sys_chroot` |
+| 63 | `DUP2` | `sys_dup2` |
+| 64 | `GETPPID` | `sys_getppid` |
+| 65 | `GETPGRP` | `sys_getpgrp` |
+| 66 | `SETSID` | `sys_setsid` |
+| 74 | `SETHOSTNAME` | `sys_sethostname` |
+| 75 | `SETRLIMIT` | `sys_setrlimit` |
+| 76 | `GETRLIMIT` | `sys_getrlimit` |
+| 77 | `GETRUSAGE` | `sys_getrusage` |
+| 78 | `GETTIMEOFDAY` | `sys_gettimeofday` |
+| 79 | `SETTIMEOFDAY` | `sys_settimeofday` |
+| 82 | `SELECT` | `sys_select` |
+| 83 | `SYMLINK` | `sys_symlink` |
+| 85 | `READLINK` | `sys_readlink` |
+| 88 | `REBOOT` | `sys_reboot` |
+| 91 | `MUNMAP` | `sys_munmap` |
+| 92 | `TRUNCATE` | `sys_truncate` |
+| 93 | `FTRUNCATE` | `sys_ftruncate` |
+| 94 | `FCHMOD` | `sys_fchmod` |
+| 96 | `GETPRIORITY` | `sys_getpriority` |
+| 97 | `SETPRIORITY` | `sys_setpriority` |
+| 104 | `SETITIMER` | `sys_setitimer` |
+| 105 | `GETITIMER` | `sys_getitimer` |
+| 114 | `WAIT4` | `sys_wait4` |
+| 116 | `SYSINFO` | `sys_sysinfo` |
+| 118 | `FSYNC` | `sys_fsync` |
+| 119 | `SIGRETURN` | `sys_sigreturn` |
+| 120 | `CLONE` | `sys_clone` |
+| 121 | `SETDOMAINNAME` | `sys_setdomainname` |
+| 122 | `UNAME` | `sys_uname` |
+| 125 | `MPROTECT` | `sys_mprotect` |
+| 132 | `GETPGID` | `sys_getpgid` |
+| 133 | `FCHDIR` | `sys_fchdir` |
+| 136 | `PERSONALITY` | `sys_personality` |
+| 140 | `LLSEEK` | `sys_llseek` |
+| 143 | `FLOCK` | `sys_flock` |
+| 145 | `READV` | `sys_readv` |
+| 146 | `WRITEV` | `sys_writev` |
+| 147 | `GETSID` | `sys_getsid` |
+| 148 | `FDATASYNC` | `sys_fdatasync` |
+| 150 | `MLOCK` | `sys_mlock` |
+| 151 | `MUNLOCK` | `sys_munlock` |
+| 152 | `MLOCKALL` | `sys_mlockall` |
+| 153 | `MUNLOCKALL` | `sys_munlockall` |
+| 154 | `SCHED_SETPARAM` | `sys_sched_setparam` |
+| 155 | `SCHED_GETPARAM` | `sys_sched_getparam` |
+| 157 | `SCHED_GETSCHEDULER` | `sys_sched_getscheduler` |
+| 158 | `SCHED_YIELD` | `sys_sched_yield` |
+| 159 | `SCHED_GET_PRIORITY_MAX` | `sys_sched_get_priority_max` |
+| 160 | `SCHED_GET_PRIORITY_MIN` | `sys_sched_get_priority_min` |
+| 161 | `SCHED_RR_GET_INTERVAL` | `sys_sched_rr_get_interval` |
+| 162 | `NANOSLEEP_LINUX` | `sys_nanosleep` |
+| 168 | `POLL` | `sys_poll` |
+| 172 | `PRCTL` | `sys_prctl` |
+| 173 | `RT_SIGRETURN` | `sys_rt_sigreturn` |
+| 174 | `RT_SIGACTION` | `sys_rt_sigaction` |
+| 175 | `RT_SIGPROCMASK` | `sys_rt_sigprocmask` |
+| 176 | `RT_SIGPENDING` | `sys_rt_sigpending` |
+| 177 | `RT_SIGTIMEDWAIT` | `sys_rt_sigtimedwait` |
+| 179 | `RT_SIGSUSPEND` | `sys_rt_sigsuspend` |
+| 180 | `PREAD` | `sys_pread` |
+| 181 | `PWRITE` | `sys_pwrite` |
+| 183 | `GETCWD` | `sys_getcwd` |
+| 186 | `SIGALTSTACK` | `sys_sigaltstack` |
+| 187 | `SENDFILE` | `sys_sendfile` |
+| 190 | `VFORK` | `sys_vfork` |
+| 191 | `UGETRLIMIT` | `sys_getrlimit` |
+| 192 | `MMAP2` | `sys_mmap` |
+| 193 | `TRUNCATE64` | `sys_truncate64` |
+| 194 | `FTRUNCATE64` | `sys_ftruncate64` |
+| 195 | `STAT64` | `sys_stat64` |
+| 196 | `LSTAT64` | `sys_stat64` |
+| 197 | `FSTAT64` | `sys_fstat64` |
+| 198 | `LCHOWN32` | `sys_lchown` |
+| 199 | `GETUID32` | `sys_getuid` |
+| 200 | `GETGID32` | `sys_getgid` |
+| 201 | `GETEUID32` | `sys_geteuid` |
+| 202 | `GETEGID32` | `sys_getegid` |
+| 203 | `SETREUID32` | `sys_setreuid` |
+| 204 | `SETREGID32` | `sys_setregid` |
+| 205 | `GETGROUPS32` | `sys_getgroups` |
+| 206 | `SETGROUPS32` | `sys_setgroups` |
+| 207 | `FCHOWN32` | `sys_fchown` |
+| 208 | `SETRESUID32` | `sys_setresuid` |
+| 209 | `GETRESUID32` | `sys_getresuid` |
+| 210 | `SETRESGID32` | `sys_setresgid` |
+| 211 | `GETRESGID32` | `sys_getresgid` |
+| 212 | `CHOWN32` | `sys_chown` |
+| 213 | `SETUID32` | `sys_setuid` |
+| 214 | `SETGID32` | `sys_setgid` |
+| 215 | `SETFSUID32` | `sys_setfsuid` |
+| 216 | `SETFSGID32` | `sys_setfsgid` |
+| 220 | `GETDENTS64` | `sys_getdents64` |
+| 221 | `FCNTL64` | `sys_fcntl` |
+| 238 | `TKILL` | `sys_tkill` |
+| 243 | `SET_THREAD_AREA` | `sys_set_thread_area` |
+| 244 | `GET_THREAD_AREA` | `sys_get_thread_area` |
+| 250 | `FADVISE64` | `sys_fadvise64` |
+| 252 | `EXIT_GROUP` | `sys_exit_group` |
+| 258 | `SET_TID_ADDRESS` | `sys_set_tid_address` |
+| 265 | `CLOCK_GETTIME` | `sys_clock_gettime` |
+| 266 | `CLOCK_GETRES` | `sys_clock_getres` |
+| 267 | `CLOCK_NANOSLEEP` | `sys_clock_nanosleep` |
+| 268 | `STATFS64` | `sys_statfs64` |
+| 269 | `FSTATFS64` | `sys_fstatfs64` |
+| 270 | `TGKILL` | `sys_tgkill` |
+| 271 | `UTIMES` | `sys_utimes` |
+| 295 | `OPENAT` | `sys_openat` |
+| 296 | `MKDIRAT` | `sys_mkdirat` |
+| 297 | `MKNODAT` | `sys_mknodat` |
+| 298 | `FCHOWNAT` | `sys_fchownat` |
+| 299 | `FUTIMESAT` | `sys_futimesat` |
+| 300 | `FSTATAT64` | `sys_fstatat64` |
+| 301 | `UNLINKAT` | `sys_unlinkat` |
+| 302 | `RENAMEAT` | `sys_renameat` |
+| 303 | `LINKAT` | `sys_linkat` |
+| 304 | `SYMLINKAT` | `sys_symlinkat` |
+| 305 | `READLINKAT` | `sys_readlinkat` |
+| 306 | `FCHMODAT` | `sys_fchmodat` |
+| 307 | `FACCESSAT` | `sys_faccessat` |
+| 318 | `GETCPU` | `sys_getcpu` |
+| 320 | `UTIMENSAT` | `sys_utimensat` |
+| 330 | `DUP3` | `sys_dup3` |
+| 331 | `PIPE2` | `sys_pipe2` |
+| 340 | `PRLIMIT64` | `sys_prlimit64` |
+| 344 | `SYNCFS` | `sys_syncfs` |
+| 353 | `RENAMEAT2` | `sys_renameat2` |
+| 355 | `GETRANDOM` | `sys_getrandom` |
+| 375 | `MEMBARRIER` | `sys_membarrier` |
+| 383 | `STATX` | `sys_statx` |
+| 403 | `CLOCK_GETTIME64` | `sys_clock_gettime64` |
+| 406 | `CLOCK_GETRES_TIME64` | `sys_clock_getres_time64` |
+| 407 | `CLOCK_NANOSLEEP_TIME64` | `ENOSYS (unsupported)` |
+| 412 | `UTIMENSAT_TIME64` | `sys_utimensat_time64` |
+| 421 | `RT_SIGTIMEDWAIT_TIME64` | `sys_rt_sigtimedwait_time64` |
+| 436 | `CLOSE_RANGE` | `sys_close_range` |
+
