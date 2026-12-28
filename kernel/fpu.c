@@ -96,14 +96,34 @@ void fpu_init(void)
     }
 
     fpu_fninit();
-    if (cpu_has_feature(CPU_FEAT_FXSR))
+    if (cpu_has_feature(CPU_FEAT_FXSR)) {
         fpu_fxsave(fpu_template);
-    else
+        /* FNINIT does not reset MXCSR.  A fresh task must start with the
+         * architecturally defined default (round-to-nearest, all exceptions
+         * masked) rather than whatever state the boot firmware left behind.
+         * The MXCSR field is at offset 24 in the FXSAVE image. */
+        if (cpu_has_feature(CPU_FEAT_SSE)) {
+            volatile uint32_t *mxcsr =
+                (volatile uint32_t *)(fpu_template + 24);
+            *mxcsr = 0x1F80u;
+        }
+    } else {
         fpu_fnsave(fpu_template);
+    }
 
     fpu_ready = true;
-    printk("[FPU] %s context switching enabled\n",
-           cpu_has_feature(CPU_FEAT_FXSR) ? "FXSAVE/FXRSTOR" : "FNSAVE/FRSTOR");
+    if (cpu_has_feature(CPU_FEAT_FXSR)) {
+        if (cpu_has_feature(CPU_FEAT_SSE2))
+            printk("[FPU] FXSAVE/FXRSTOR: x87+MMX+SSE+SSE2 context state, "
+                   "OSFXSR+OSXMMEXCPT enabled\n");
+        else if (cpu_has_feature(CPU_FEAT_SSE))
+            printk("[FPU] FXSAVE/FXRSTOR: x87+MMX+SSE context state, "
+                   "OSFXSR+OSXMMEXCPT enabled\n");
+        else
+            printk("[FPU] FXSAVE/FXRSTOR: x87/MMX context state enabled\n");
+    } else {
+        printk("[FPU] FNSAVE/FRSTOR: x87/MMX context state enabled\n");
+    }
 }
 
 void fpu_init_task(struct task_struct *task)

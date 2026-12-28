@@ -12,10 +12,12 @@
   permanent boot designs.  Boot-result/attempt bookkeeping, the boot manager,
   the INT 10h VBE path with the DISPI/text fallbacks, and the CHS/E820
   fallbacks are in place.
-- **Highmem/PAE touches memory, DMA and user ABI.** The correctness phase
-  decided against PAE/highmem for now: all usable low RAM below the 896 MiB
-  direct-map ceiling is managed and RAM above it is unmanaged.  Revisit the
-  decision in phase 5.5 only if a memory requirement justifies the ABI cost.
+- **Highmem/PAE touches memory, DMA and user ABI.** The follow-up memory
+  work now implements PAE/highmem at runtime (legacy paging remains the 486
+  fallback) and a real buddy allocator for the full E820 usable range.  The
+  static metadata span is 3,000,000 pages (about 11.4 GiB); handling larger
+  machines would require a separate metadata allocation strategy, not just
+  a new PTE format.
 - **Do not revive the removed raw `SYS_NET_*` API.** Sockets need a Linux
   socket/protocol layer and readiness integration.
 - **Threads and SMP are separate.** Threads are needed for broad POSIX software;
@@ -27,9 +29,9 @@
 
 ## 8. Immediate next actions
 
-Milestone 1, the correctness foundation (5.1), and the storage/filesystem
-portion of 5.2 are complete.  The next roadmap phase is 5.3 POSIX sockets and
-networking in
+Milestone 1, the correctness foundation (5.1), the storage/filesystem
+portion of 5.2, and the PAE/highmem + real-buddy follow-up are complete.  The
+next roadmap phase is 5.3 POSIX sockets and networking in
 [After Milestone 1](after-milestone-1.md#53-posix-sockets-and-networking).
 Remaining 5.2 boot-media/installer work is deferred as requested.  FAT write
 support is now implemented.  Known non-blocking follow-ups:

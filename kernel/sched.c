@@ -114,8 +114,8 @@ task_struct_t *alloc_task(void)
     task->next_fd = 0;
     
     /* Allocate a 32KB kernel stack plus one guard page directly below it.
-     * The guard page stays allocated in the bitmap but its direct-map PTE is
-     * cleared, so a stack overflow hits an unmapped page instead of
+     * The guard page stays reserved in the buddy metadata but its direct-map
+     * PTE is cleared, so a stack overflow hits an unmapped page instead of
      * silently corrupting the next allocation. */
     {
         uintptr_t stack_block = (uintptr_t)page_alloc(KERNEL_STACK_SIZE + PAGE_SIZE);
@@ -152,20 +152,16 @@ void free_task(task_struct_t *task)
         return;
     }
     
-    /* Free kernel stack (32KB = 8 pages) and its guard page.  The guard's
-     * direct-map PTE must be restored before the frame goes back to the
-     * page allocator. */
+    /* Free the kernel stack + guard allocation as one buddy block.  The
+     * guard's direct-map PTE must be restored before the frame goes back to
+     * the page allocator. */
     if (task->kernel_stack_guard) {
         map_page(NULL, task->kernel_stack_guard,
                  VIRT_TO_PHYS(task->kernel_stack_guard), 0x3);
         page_free((void *)task->kernel_stack_guard);
         task->kernel_stack_guard = 0;
     }
-    if (task->kernel_stack) {
-        for (int i = 0; i < KERNEL_STACK_PAGES; i++)
-            page_free((void *)(task->kernel_stack + i * PAGE_SIZE));
-    }
-    
+
     /* Free user data pages mapped in the task's page tables, then free the
      * user page tables themselves.  (sys_exec keeps the mmu_state state in
      * sync with the active CR3, so this walks the process's real, current
@@ -173,17 +169,10 @@ void free_task(task_struct_t *task)
     mmu_free_user_pages(task, 0, USER_STACK_TOP);
     mmu_free_user_tables(task);
     mmu_free_pgd(task);
-    
-    /* Free task structure itself.
-     * task_struct is kalloc'd directly from the buddy allocator (its size
-     * is > 2048 so kalloc skips the slab) and spans multiple pages;
-     * page_free/kfree would only release the first one. */
-    {
-        uint32_t pages = (sizeof(task_struct_t) + PAGE_SIZE - 1) >> PAGE_SHIFT;
-        for (uint32_t i = 0; i < pages; i++) {
-            page_free((void *)((uintptr_t)task + i * PAGE_SIZE));
-        }
-    }
+
+    /* task_struct is a large kalloc allocation backed by one buddy block;
+     * kfree() releases the whole block in the new allocator. */
+    kfree(task);
 }
 
 /* ============================================================================

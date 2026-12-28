@@ -63,9 +63,10 @@
    - After Milestone 1: use all usable low RAM, build the clock/timer
      abstraction and the IRQ/resource/DMA layer, then proceed to storage,
      networking, threads and wider hardware.
-   - The correctness phase manages all usable low RAM below the 896 MiB
-     direct-map ceiling and does not require PAE/highmem; RAM above the
-     ceiling is unmanaged for now.
+   - The correctness phase originally managed low RAM below the 896 MiB
+     direct-map ceiling; the follow-up memory work now uses PAE/highmem on
+     capable CPUs and a real buddy allocator for the full E820 usable range
+     (see [Current state](current-state.md)).
    - Threads and SMP are separate milestones. Threads are a compatibility
      requirement; SMP is a scaling feature.
 
@@ -97,8 +98,10 @@
   No x87 emulator is required in Milestone 1.
 - **586 and later:** full musl target; use CPUID/TSC/APIC/PSE features when
   present and keep PIC/PIT fallbacks.
-- **P6/Pentium III and later:** PAE, PGE and SSE remain optional, feature-gated
-  paths. SSE context is saved only when the CPU supports it.
+- **P6/Pentium III and later:** PAE is selected at boot by CPUID and enables
+  64-bit page-table entries and highmem above 4 GiB; PGE and SSE remain
+  optional, feature-gated paths. SSE context is saved only when the CPU
+  supports it.
 - **Hardware target:** PC-compatible BIOS machines from the 486 era through
   roughly 1995-2005, with the 486 as the software floor. This includes ISA/PCI,
   IDE/ATAPI, PS/2, VGA/VBE, Ethernet and optional USB/audio of that period.

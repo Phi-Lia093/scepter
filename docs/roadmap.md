@@ -35,9 +35,10 @@ Milestone 1 is complete under its exit criteria:
   creation, deletion and size changes.  `tools/bootctl.py` is the host-side
   boot manager (`--install`, `--validate`, `--show`).  Stage 2 sets VBE
   through the real INT 10h BIOS and keeps the DISPI and text fallbacks.
-- Per-task x87/SSE state is saved and restored with FNSAVE/FRSTOR or
-  FXSAVE/FXRSTOR, including across variants and signal delivery.  The 486SX
-  no-FPU case boots integer userspace.
+- Per-task x87/MMX/SSE/SSE2 state is saved and restored with FNSAVE/FRSTOR or
+  FXSAVE/FXRSTOR (XMM and MXCSR included), including across fork, context
+  switches and signal delivery.  New tasks get a clean FNINIT/MXCSR template.
+  The 486SX no-FPU case boots integer userspace.
 - The custom crt/libc and the private user-visible syscall ABI are gone; the
   default image uses the musl userland.
 
@@ -45,12 +46,15 @@ Known non-blocking test-suite limitations are tracked in
 [current state](roadmap/current-state.md#22-known-limitations) and
 [next actions](roadmap/next-steps.md).
 
-**Correctness foundation (5.1) is complete (2026-12-27):** all low RAM below
-the 896 MiB direct-map ceiling is managed with a DMA zone and ISA bounce
-pool; HPET/calibrated TSC/PIT clocksources and unified realtime/monotonic
-clocks are in place; PCI BAR/interrupt routing (INTx/PIRQ/MSI) and ISA
-IRQ/DMA ownership exist; and kernel write-to-user faults break COW and fault
-in missing pages.  The legacy 16-bit uid/gid syscalls are removed.
+**Correctness foundation (5.1) is complete (2026-12-27), with the memory
+follow-up completed on 2026-12-28:** the real buddy allocator manages the full
+E820 usable range, with PAE selected by CPUID on capable CPUs, a highmem kmap
+window and 64-bit physical addresses above 4 GiB, while 486 CPUs keep the
+two-level fallback.  A DMA zone and ISA bounce pool remain; HPET/calibrated
+TSC/PIT clocksources and unified realtime/monotonic clocks are in place; PCI
+BAR/interrupt routing (INTx/PIRQ/MSI) and ISA IRQ/DMA ownership exist; and
+kernel write-to-user faults break COW and fault in missing pages.  The legacy
+16-bit uid/gid syscalls are removed.
 
 **Storage/filesystems (5.2) implemented:** IDE/ATA is the default disk with
 LBA48 and bus-master DMA (PIO fallback), ATAPI CD-ROM over DMA (`/dev/cd0`),

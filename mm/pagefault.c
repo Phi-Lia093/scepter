@@ -6,6 +6,7 @@
 #include "mm/vma.h"
 #include "paging.h"
 #include "mm/buddy.h"
+#include "mm/highmem.h"
 #include "mm/mm.h"
 #include "kernel/sched.h"
 #include "kernel/process.h"
@@ -80,42 +81,58 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
         return 0;
     }
 
-    /* Allocate physical page */
-    void *page_virt = page_alloc(PAGE_SIZE);
-    if (!page_virt) {
+    /* Allocate a user page, preferring highmem. */
+    uint64_t page_phys = page_alloc_user_page();
+    if (!page_phys) {
         printk("[PAGEFAULT] Failed to allocate physical page\n");
         return -1;
     }
-    
-    /* Zero the page */
-    memset(page_virt, 0, PAGE_SIZE);
 
-    /* File-backed mapping: load the page content from the file.  The VMA
-     * holds its own open_file reference, so this remains valid after the
-     * original fd is closed and even after the fd number is reused. */
+    /* File-backed mappings read into a low-memory scratch page first: the
+     * filesystem may block, and a highmem kmap window must not be held with
+     * interrupts disabled across blocking I/O. */
     if (vma->vm_type == VMA_MMAP && !(vma->vm_flags & VM_IO)) {
-        uint32_t file_off = vma->vm_file_off + (vaddr - vma->vm_start);
-        if (vma->vm_file)
-            fs_pread_file(vma->vm_file, page_virt, PAGE_SIZE, file_off);
-        else if (vma->vm_fd >= 0)
-            fs_pread(vma->vm_fd, page_virt, PAGE_SIZE, file_off);
+        void *scratch = page_alloc(PAGE_SIZE);
+        if (!scratch) {
+            page_free_phys(page_phys);
+            return -1;
+        }
+        memset(scratch, 0, PAGE_SIZE);
+        {
+            uint32_t file_off = vma->vm_file_off + (vaddr - vma->vm_start);
+            if (vma->vm_file)
+                fs_pread_file(vma->vm_file, scratch, PAGE_SIZE, file_off);
+            else if (vma->vm_fd >= 0)
+                fs_pread(vma->vm_fd, scratch, PAGE_SIZE, file_off);
+        }
+        void *map = kmap_page(page_phys);
+        if (!map) {
+            page_free(scratch);
+            page_free_phys(page_phys);
+            return -1;
+        }
+        memcpy(map, scratch, PAGE_SIZE);
+        kunmap_page(map);
+        page_free(scratch);
+    } else {
+        void *map = kmap_page(page_phys);
+        if (!map) {
+            page_free_phys(page_phys);
+            return -1;
+        }
+        memset(map, 0, PAGE_SIZE);
+        kunmap_page(map);
     }
-    
-    /* Get physical address */
-    uintptr_t page_phys = VIRT_TO_PHYS((uintptr_t)page_virt);
-    
-    /* Convert VMA flags to PTE flags */
+
+    /* Convert VMA flags to PTE flags. */
     uint32_t pte_flags = vma_flags_to_pte(vma->vm_flags);
-    
-    /* Map page in the task's page directory (also keeps the mmu_state
-     * page-table cache in sync, which check_user_range()/copy_to_user()
-     * walk for user-range checks). */
+
     if (mmu_map_user(task, vaddr, page_phys, pte_flags) < 0) {
         printk("[PAGEFAULT] Failed to map page\n");
-        page_free(page_virt);
+        page_free_phys(page_phys);
         return -1;
     }
-    
+
     return 0;
 }
 
@@ -143,18 +160,13 @@ static void kill_current(uint32_t fault_addr, uint32_t error_code)
 static int cow_handle_fault(task_struct_t *task, uint32_t fault_addr)
 {
     uint32_t vaddr = PAGE_ALIGN_DOWN(fault_addr);
-    uint32_t pdi = vaddr >> 22;
-    uint32_t pti = (vaddr >> 12) & 0x3FF;
-    uint32_t *pt, pte, old_phys, refs;
+    uint64_t old_phys;
+    uint32_t pte_flags, refs;
     vma_t *vma;
 
-    if (pdi >= 768)
+    if (!mmu_user_lookup(task, vaddr, &old_phys, &pte_flags))
         return 0;
-    pt = task->mm.mmu.page_tables[pdi];
-    if (!pt)
-        return 0;
-    pte = pt[pti];
-    if (!(pte & 0x1) || (pte & 0x2))        /* not present or already writable */
+    if (pte_flags & 0x2)                    /* already writable */
         return 0;
 
     vma = vma_find(task, fault_addr);
@@ -162,27 +174,41 @@ static int cow_handle_fault(task_struct_t *task, uint32_t fault_addr)
         (vma->vm_flags & VM_IO) || vma->vm_shared)
         return 0;
 
-    old_phys = pte & ~0xFFFu;
     refs = page_ref_count(old_phys);
     if (refs == 0)
         return 0;
     if (refs == 1) {
         /* Last reference: no copy needed, just re-enable writes. */
-        pt[pti] = pte | 0x2u;
-        __asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
+        if (mmu_user_update(task, vaddr, old_phys, pte_flags | 0x2u) < 0)
+            return 0;
         return 1;
     }
 
     {
-        void *new_page = page_alloc(PAGE_SIZE);
-        if (!new_page)
+        uint64_t new_phys = page_alloc_user_page();
+        void *old_map, *new_map;
+
+        if (!new_phys)
             return 0;
-        memcpy(new_page, PHYS_TO_VIRT(old_phys), PAGE_SIZE);
-        pt[pti] = VIRT_TO_PHYS((uintptr_t)new_page) | (pte & 0xFFFu) | 0x2u;
+        old_map = kmap_page(old_phys);
+        new_map = kmap_page(new_phys);
+        if (!old_map || !new_map) {
+            if (old_map) kunmap_page(old_map);
+            if (new_map) kunmap_page(new_map);
+            page_free_phys(new_phys);
+            return 0;
+        }
+        memcpy(new_map, old_map, PAGE_SIZE);
+        kunmap_page(new_map);
+        kunmap_page(old_map);
+        if (mmu_user_update(task, vaddr, new_phys,
+                            (pte_flags & 0xFFFu) | 0x2u) < 0) {
+            page_free_phys(new_phys);
+            return 0;
+        }
         /* Drop this mapping's reference to the old frame; the other
          * address spaces keep it alive. */
-        page_free(PHYS_TO_VIRT(old_phys));
-        __asm__ volatile("invlpg (%0)" :: "r"(vaddr) : "memory");
+        page_free_phys(old_phys);
     }
     return 1;
 }
@@ -199,12 +225,10 @@ int mm_prepare_user_write(uint32_t addr)
 {
     task_struct_t *task = current;
     uint32_t vaddr = PAGE_ALIGN_DOWN(addr);
-    uint32_t pdi = vaddr >> 22;
-    uint32_t pti = (vaddr >> 12) & 0x3FF;
-    uint32_t *pt, pte;
+    uint32_t pte_flags;
     vma_t *vma;
 
-    if (!task || pdi >= 768)
+    if (!task || vaddr >= KERNEL_VMA)
         return -1;
 
     vma = vma_find(task, addr);
@@ -213,12 +237,10 @@ int mm_prepare_user_write(uint32_t addr)
     if (!(vma->vm_flags & VM_WRITE))
         return -1;
 
-    pt = task->mm.mmu.page_tables[pdi];
-    pte = pt ? pt[pti] : 0;
-    if (!(pte & 0x1))
+    if (!mmu_user_lookup(task, vaddr, NULL, &pte_flags))
         return allocate_page(task, addr, vma);
 
-    if (!(pte & 0x2)) {
+    if (!(pte_flags & 0x2)) {
         /* Read-only PTE.  Only a private writable VMA may be COW-broken. */
         if ((vma->vm_flags & VM_IO) || vma->vm_shared)
             return -1;

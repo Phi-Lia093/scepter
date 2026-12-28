@@ -51,19 +51,15 @@ static int check_user_range(const void *ptr, size_t len, int need_write)
     }
 
     for (uint32_t a = addr; a < end; a += 0x1000) {
-        uint32_t pdi = a >> 22;
-        if (pdi >= 768) {
-            return 0;   /* above 3GB is kernel space */
-        }
-        uint32_t *pt = task->mm.mmu.page_tables[pdi];
-        if (!pt) {
-            return 0;   /* no page table for this 4MB region */
-        }
-        uint32_t pte = pt[(a >> 12) & 0x3FF];
-        if (!(pte & 0x1)) {
+        uint64_t phys;
+        uint32_t flags;
+        if (!mmu_user_lookup(task, a, &phys, &flags)) {
             return 0;   /* not present */
         }
-        if (need_write && !(pte & 0x2)) {
+        if (!(flags & 0x4)) {
+            return 0;   /* supervisor-only mapping */
+        }
+        if (need_write && !(flags & 0x2)) {
             return 0;   /* read-only */
         }
     }

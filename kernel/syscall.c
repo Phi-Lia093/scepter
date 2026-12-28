@@ -2746,10 +2746,17 @@ int sys_sysinfo(void *user_info)
         return -EFAULT;
 
     struct sysinfo_k info;
+    uint64_t total_bytes = (uint64_t)buddy_total_pages() * PAGE_SIZE;
+    uint64_t free_bytes = (uint64_t)buddy_free_pages() * PAGE_SIZE;
+
     info.uptime   = (uint32_t)(clock_monotonic_ns() / 1000000000ULL);
     info.loads[0] = info.loads[1] = info.loads[2] = 0;
-    info.totalram = buddy_total_pages() * 4096U;
-    info.freeram  = buddy_free_pages() * 4096U;
+    /* Linux i386 sysinfo fields are 32-bit; clamp rather than wrap when a
+     * PAE machine has more than 4 GiB of RAM. */
+    info.totalram = total_bytes > 0xFFFFFFFFULL ? 0xFFFFFFFFu
+                                                : (uint32_t)total_bytes;
+    info.freeram  = free_bytes > 0xFFFFFFFFULL ? 0xFFFFFFFFu
+                                               : (uint32_t)free_bytes;
     info.sharedram = 0;
     info.bufferram = 0;
     info.totalswap = 0;

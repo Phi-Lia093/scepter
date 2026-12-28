@@ -79,9 +79,12 @@ syscall handlers now live in that file.
   are root-only and copy at most 64 characters; the domain name is stored in
   the `version` field because the five-field `uname` structure has no
   domainname field.
-- **Sysinfo/rlimits:** `sysinfo` reports uptime, buddy total/free RAM, process
-  count and zero load/swap; `getrusage` reports self times and zero child
-  accounting; `getrlimit`/`setrlimit`/`prlimit64` operate on per-task limits.
+- **Sysinfo/rlimits:** `sysinfo` reports uptime, real-buddy total/free RAM
+  (DMA + lowmem + highmem), process count and zero load/swap; its 32-bit
+  `totalram`/`freeram` ABI fields clamp rather than wrap above 4 GiB (the
+  `/proc/meminfo` view reports the full usable total in kB). `getrusage`
+  reports self times and zero child accounting;
+  `getrlimit`/`setrlimit`/`prlimit64` operate on per-task limits.
   `reboot` requires euid 0, validates Linux reboot magic values, powers off via
   the QEMU ACPI port or resets through the keyboard controller; other commands
   fall through to a halt loop.

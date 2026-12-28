@@ -2,239 +2,532 @@
 #include "mm/mm.h"
 #include "lib/printk.h"
 #include "lib/string.h"
+#include "cpu.h"
 #include <stdint.h>
 #include <stddef.h>
 
 /* =========================================================================
- * Simple Bitmap-Based Page Allocator
- * 
- * Instead of complex buddy allocation, uses a simple bitmap where each bit
- * represents one page (0=free, 1=allocated). Simple, fast, and bulletproof.
+ * Real Buddy Allocator
+ *
+ * Blocks are aligned relative to the managed base (which is page aligned).
+ * An order-N block contains 2^N pages and its index is the page index
+ * relative to that base divided by 2^N.  Splitting and coalescing use the
+ * classic buddy XOR relation.  Free blocks are tracked in one bitmap per
+ * order.  Three zones (DMA, lowmem, highmem) are protected from coalescing
+ * across their boundaries so a high-order allocation never straddles a zone.
+ *
+ * page_meta[] encodes the block order at the first page of every allocated
+ * block (order + 1) and a reserved bit (0x80) for holes.  Interior pages
+ * and free pages have page_meta == 0.
  * ========================================================================= */
 
+#define BUDDY_RESERVED 0x80u
+#define BUDDY_ORDER_MASK 0x0Fu
+#define BUDDY_FREE_BITS_BYTES ((BUDDY_MAX_PAGES * 2u + 7u) / 8u)
 
-/* Maximum pages we can track (1GB / 4KB = 256K pages = 32KB bitmap) */
-#define MAX_PAGES 262144
+static uintptr_t buddy_base_phys;
+static uint64_t  buddy_end_phys;
+static uintptr_t buddy_lowmem_end;
+static uint32_t  buddy_page_count;
+static uint32_t  buddy_dma_pages_count;
+static uint32_t  buddy_low_pages_count;
+static uint32_t  buddy_free_page_count;
+static uint32_t  buddy_reserved_page_count;
+static uint32_t  buddy_free_dma_count;
+static uint32_t  buddy_free_low_count;
+static uint32_t  buddy_free_high_count;
+static int       buddy_ready;
 
-/* Page allocator state */
-typedef struct {
-    uintptr_t base_phys;      /* Starting physical address */
-    uint32_t total_pages;     /* Total pages available */
-    uint32_t free_pages;      /* Currently free pages */
-    uint32_t bitmap[MAX_PAGES / 32];  /* Bitmap: 32 pages per uint32_t */
-} page_allocator_t;
+static uint8_t page_meta[BUDDY_MAX_PAGES];
+static uint16_t page_refs[BUDDY_MAX_PAGES];
 
-static page_allocator_t allocator;
+/* Per-order free bitmaps packed into one array.  For N pages the sum of
+ * block counts over all orders is less than 2*N bits. */
+static uint8_t free_bit_storage[BUDDY_FREE_BITS_BYTES];
+static uint8_t *free_bits[MAX_ORDER + 1];
+static uint32_t order_blocks[MAX_ORDER + 1];
+static uint32_t order_bit_bytes[MAX_ORDER + 1];
 
-/* Per-frame reference count (0 = free or permanently reserved, 1 = owned by
- * one mapping/allocation).  Copy-on-write forks raise the count for pages
- * shared between address spaces; page_free() only returns a frame to the
- * bitmap when the last reference is dropped. */
-static uint16_t page_refs[MAX_PAGES];
-
-/* =========================================================================
- * Bitmap Helper Functions
- * ========================================================================= */
-
-/* Convert physical address to virtual address */
-static inline void *phys_to_virt(uintptr_t phys)
+static inline int free_test(int order, uint32_t idx)
 {
-    return PHYS_TO_VIRT(phys);
+    return (free_bits[order][idx >> 3] & (uint8_t)(1u << (idx & 7))) != 0;
 }
 
-/* Convert virtual address to physical address */
-static inline uintptr_t virt_to_phys(void *virt)
+static inline void free_set(int order, uint32_t idx)
 {
-    return VIRT_TO_PHYS(virt);
+    free_bits[order][idx >> 3] |= (uint8_t)(1u << (idx & 7));
 }
 
-/* Set a bit in the bitmap (mark page as allocated) */
-static inline void bitmap_set(uint32_t page_idx)
+static inline void free_clear(int order, uint32_t idx)
 {
-    uint32_t word_idx = page_idx / 32;
-    uint32_t bit_idx = page_idx % 32;
-    allocator.bitmap[word_idx] |= (1U << bit_idx);
+    free_bits[order][idx >> 3] &= (uint8_t)~(1u << (idx & 7));
 }
 
-/* Clear a bit in the bitmap (mark page as free) */
-static inline void bitmap_clear(uint32_t page_idx)
+/* Zone 0 = ISA DMA, zone 1 = lowmem above DMA, zone 2 = highmem. */
+static inline int zone_of_rel(uint32_t rel)
 {
-    uint32_t word_idx = page_idx / 32;
-    uint32_t bit_idx = page_idx % 32;
-    allocator.bitmap[word_idx] &= ~(1U << bit_idx);
+    if (rel < buddy_dma_pages_count)
+        return 0;
+    if (rel < buddy_low_pages_count)
+        return 1;
+    return 2;
 }
 
-/* Test if a bit is set in the bitmap */
-static inline int bitmap_test(uint32_t page_idx)
+static void zone_bounds(int zone, uint32_t *start, uint32_t *end)
 {
-    uint32_t word_idx = page_idx / 32;
-    uint32_t bit_idx = page_idx % 32;
-    return (allocator.bitmap[word_idx] & (1U << bit_idx)) != 0;
+    if (zone == 0) {
+        *start = 0;
+        *end = buddy_dma_pages_count;
+    } else if (zone == 1) {
+        *start = buddy_dma_pages_count;
+        *end = buddy_low_pages_count;
+    } else {
+        *start = buddy_low_pages_count;
+        *end = buddy_page_count;
+    }
+    if (*end > buddy_page_count)
+        *end = buddy_page_count;
+    if (*start > *end)
+        *start = *end;
 }
 
-/* Find N consecutive free pages in bitmap, searching only page indices
- * below *limit* (a DMA-zoned allocation passes the 16 MiB boundary). */
-static int find_free_pages(uint32_t count, uint32_t limit)
+static void account_alloc(uint32_t rel, int order)
 {
-    uint32_t consecutive = 0;
-    uint32_t start_idx = 0;
+    uint32_t pages = 1u << order;
+    int zone = zone_of_rel(rel);
 
-    if (limit > allocator.total_pages)
-        limit = allocator.total_pages;
+    if (buddy_free_page_count >= pages)
+        buddy_free_page_count -= pages;
+    if (zone == 0) {
+        if (buddy_free_dma_count >= pages)
+            buddy_free_dma_count -= pages;
+    } else if (zone == 1) {
+        if (buddy_free_low_count >= pages)
+            buddy_free_low_count -= pages;
+    } else {
+        if (buddy_free_high_count >= pages)
+            buddy_free_high_count -= pages;
+    }
+}
 
-    for (uint32_t i = 0; i < limit; i++) {
-        if (!bitmap_test(i)) {
-            /* Free page */
-            if (consecutive == 0) {
-                start_idx = i;
-            }
-            consecutive++;
+static void account_free(uint32_t rel, int order)
+{
+    uint32_t pages = 1u << order;
+    int zone = zone_of_rel(rel);
 
-            if (consecutive == count) {
-                return (int)start_idx;
-            }
-        } else {
-            /* Allocated page, reset counter */
-            consecutive = 0;
+    buddy_free_page_count += pages;
+    if (zone == 0)
+        buddy_free_dma_count += pages;
+    else if (zone == 1)
+        buddy_free_low_count += pages;
+    else
+        buddy_free_high_count += pages;
+}
+
+/* Remove one order-`order` free block and split it down to `need`.
+ * The lower child is returned; upper children are inserted into the free
+ * bitmaps. */
+static uint32_t take_and_split(int order, uint32_t idx, int need)
+{
+    uint32_t cur = idx;
+
+    free_clear(order, idx);
+    for (int k = order - 1; k >= need; k--) {
+        uint32_t right = (cur << 1) | 1u;
+        if (right < order_blocks[k])
+            free_set(k, right);
+        cur <<= 1;
+    }
+    return cur;
+}
+
+/* Search orders need..MAX_ORDER for a free block wholly inside
+ * [start_rel, end_rel). */
+static int find_and_take(int need, uint32_t start_rel, uint32_t end_rel,
+                         uint32_t *idx_out)
+{
+    if (end_rel > buddy_page_count)
+        end_rel = buddy_page_count;
+    if (start_rel >= end_rel)
+        return -1;
+
+    for (int o = need; o <= MAX_ORDER; o++) {
+        uint32_t size = 1u << o;
+        uint32_t first, last;
+
+        if (end_rel - start_rel < size)
+            continue;
+        first = (start_rel + size - 1u) >> o;
+        last = end_rel >> o;
+        if (last > order_blocks[o])
+            last = order_blocks[o];
+        for (uint32_t i = first; i < last; i++) {
+            if (!free_test(o, i))
+                continue;
+            *idx_out = take_and_split(o, i, need);
+            return 0;
         }
     }
+    return -1;
+}
 
-    return -1;  /* Not enough consecutive pages */
+/* Allocate a block of exactly `order` pages from one zone. */
+static int alloc_from_zone(int order, int zone, uint32_t *rel_out)
+{
+    uint32_t start, end, idx;
+
+    zone_bounds(zone, &start, &end);
+    if (find_and_take(order, start, end, &idx) < 0)
+        return -1;
+    *rel_out = idx << order;
+    return 0;
+}
+
+static uintptr_t alloc_pages_order(int order, int dma_only)
+{
+    uint32_t rel;
+
+    if (!buddy_ready)
+        return 0;
+    if (dma_only) {
+        if (alloc_from_zone(order, 0, &rel) < 0)
+            return 0;
+    } else {
+        if (alloc_from_zone(order, 1, &rel) < 0 &&
+            alloc_from_zone(order, 0, &rel) < 0)
+            return 0;
+    }
+
+    page_meta[rel] = (uint8_t)(order + 1);
+    for (uint32_t i = 0; i < (1u << order); i++)
+        page_refs[rel + i] = 1;
+    account_alloc(rel, order);
+    return buddy_base_phys + ((uintptr_t)rel << PAGE_SHIFT);
+}
+
+/* Insert a block into its order free list and coalesce as far as possible. */
+static void add_free_block(int order, uint32_t idx)
+{
+    if (order > MAX_ORDER || idx >= order_blocks[order])
+        return;
+
+    free_set(order, idx);
+    while (order < MAX_ORDER) {
+        uint32_t buddy = idx ^ 1u;
+        uint32_t rel = idx << order;
+        uint32_t buddy_rel = buddy << order;
+
+        if (buddy >= order_blocks[order] || !free_test(order, buddy))
+            break;
+        if (zone_of_rel(rel) != zone_of_rel(buddy_rel))
+            break;
+
+        free_clear(order, idx);
+        free_clear(order, buddy);
+        idx >>= 1;
+        order++;
+        free_set(order, idx);
+    }
+}
+
+static void free_block_at(uint32_t rel, int order)
+{
+    uint8_t meta = page_meta[rel];
+
+    if (order == 0 && (meta & BUDDY_ORDER_MASK) == 0) {
+        printk("[BUDDY] free of non-block-start page rel %u\n", rel);
+        return;
+    }
+    if (order == 0 && page_refs[rel] > 1) {
+        page_refs[rel]--;
+        return;
+    }
+    if (order == 0 && page_refs[rel] == 0) {
+        printk("[BUDDY] free of page with zero refcount rel %u\n", rel);
+        return;
+    }
+
+    page_meta[rel] = 0;
+    for (uint32_t i = 0; i < (1u << order); i++)
+        page_refs[rel + i] = 0;
+
+    account_free(rel, order);
+    add_free_block(order, rel >> order);
 }
 
 /* =========================================================================
- * Public API - Initialization
+ * Initialization / reservations
  * ========================================================================= */
 
-void buddy_init(uintptr_t base_phys, uint32_t total_kb)
+void buddy_init(uintptr_t base_phys, uint64_t managed_end,
+                uintptr_t lowmem_end)
 {
-    allocator.base_phys = base_phys;
+    unsigned long flags = irq_save();
+
+    if (base_phys & (PAGE_SIZE - 1))
+        base_phys = (base_phys + PAGE_SIZE - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
+    if (managed_end & (PAGE_SIZE - 1))
+        managed_end &= ~(uint64_t)(PAGE_SIZE - 1);
+
+    buddy_base_phys = base_phys;
+    buddy_end_phys = managed_end;
+    if (managed_end <= base_phys) {
+        buddy_page_count = 0;
+        buddy_end_phys = base_phys;
+    } else {
+        uint64_t pages = (managed_end - base_phys) >> PAGE_SHIFT;
+        if (pages > BUDDY_MAX_PAGES) {
+            pages = BUDDY_MAX_PAGES;
+            buddy_end_phys = (uint64_t)base_phys +
+                             ((uint64_t)pages << PAGE_SHIFT);
+            printk("[BUDDY] range capped at %u pages (%u MiB span)\n",
+                   BUDDY_MAX_PAGES,
+                   (uint32_t)((buddy_end_phys - base_phys) >> 20));
+        }
+        buddy_page_count = (uint32_t)pages;
+    }
+
+    if (lowmem_end < base_phys)
+        lowmem_end = base_phys;
+    if ((uint64_t)lowmem_end > buddy_end_phys)
+        lowmem_end = (uintptr_t)buddy_end_phys;
+    buddy_lowmem_end = lowmem_end;
+
+    buddy_dma_pages_count = 0;
+    buddy_low_pages_count = 0;
+    if (lowmem_end > base_phys) {
+        uint64_t low_pages = ((uint64_t)lowmem_end - base_phys) >> PAGE_SHIFT;
+        uint64_t dma_end = ISA_DMA_LIMIT;
+
+        buddy_low_pages_count = (uint32_t)low_pages;
+        /* ISA DMA reaches only physical addresses below 16 MiB.  When the
+         * kernel starts above 16 MiB there is no DMA zone at all. */
+        if (dma_end > lowmem_end)
+            dma_end = lowmem_end;
+        if (dma_end < base_phys)
+            dma_end = base_phys;
+        if (dma_end > base_phys)
+            buddy_dma_pages_count = (uint32_t)
+                ((dma_end - base_phys) >> PAGE_SHIFT);
+    }
+    if (buddy_low_pages_count > buddy_page_count)
+        buddy_low_pages_count = buddy_page_count;
+    if (buddy_dma_pages_count > buddy_low_pages_count)
+        buddy_dma_pages_count = buddy_low_pages_count;
+
+    memset(page_meta, 0, sizeof(page_meta));
     memset(page_refs, 0, sizeof(page_refs));
-    
-    /* Calculate total pages (convert KB to pages) */
-    uint32_t total_bytes = total_kb * 1024;
-    allocator.total_pages = total_bytes >> PAGE_SHIFT;
-    
-    /* Cap at maximum trackable pages */
-    if (allocator.total_pages > MAX_PAGES) {
-        printk("[ALLOCATOR] Requested %u pages, capping to %u\n",
-               allocator.total_pages, MAX_PAGES);
-        allocator.total_pages = MAX_PAGES;
-    }
-    
-    /* Initialize all pages as free (bitmap = 0) */
-    for (uint32_t i = 0; i < (MAX_PAGES / 32); i++) {
-        allocator.bitmap[i] = 0;
-    }
-    
-    allocator.free_pages = allocator.total_pages;
-    
-    printk("[ALLOCATOR] Initialized: %u pages (%u MB) from phys 0x%08lx\n",
-           allocator.total_pages, 
-           (allocator.total_pages * PAGE_SIZE) / (1024 * 1024),
-           base_phys);
+    memset(free_bit_storage, 0, sizeof(free_bit_storage));
+
+    buddy_free_page_count = 0;
+    buddy_reserved_page_count = 0;
+    buddy_free_dma_count = 0;
+    buddy_free_low_count = 0;
+    buddy_free_high_count = 0;
+    buddy_ready = 0;
+
+    irq_restore(flags);
+
+    printk("[BUDDY] init base=0x%08lx endpoint=0x%08x%08x lowmem_end=0x%08lx pages=%u\n",
+           (unsigned long)base_phys,
+           (uint32_t)(buddy_end_phys >> 32),
+           (uint32_t)(buddy_end_phys & 0xFFFFFFFFu),
+           (unsigned long)lowmem_end, buddy_page_count);
 }
 
-void buddy_reserve_range(uintptr_t start_phys, uintptr_t end_phys)
+void buddy_reserve_range(uint64_t start_phys, uint64_t end_phys)
 {
-    uintptr_t a = (start_phys + PAGE_SIZE - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
-    uintptr_t managed_end = allocator.base_phys +
-                            (uintptr_t)allocator.total_pages * PAGE_SIZE;
+    unsigned long flags;
+    uint64_t start, end;
 
-    if (a < allocator.base_phys)
-        a = allocator.base_phys;
-    if (end_phys > managed_end)
-        end_phys = managed_end;
+    if (!buddy_page_count)
+        return;
+    if (start_phys < buddy_base_phys)
+        start_phys = buddy_base_phys;
+    if (end_phys > buddy_end_phys)
+        end_phys = buddy_end_phys;
+    if (end_phys <= start_phys)
+        return;
 
-    while (a < end_phys) {
-        uint32_t idx = (uint32_t)((a - allocator.base_phys) >> PAGE_SHIFT);
-        if (!bitmap_test(idx)) {
-            bitmap_set(idx);
-            allocator.free_pages--;
-            page_refs[idx] = 0;     /* reserved: never freed through page_free */
+    flags = irq_save();
+    if (buddy_ready) {
+        printk("[BUDDY] reserve after finalize ignored\n");
+        irq_restore(flags);
+        return;
+    }
+
+    start = (start_phys + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    end = end_phys & ~(uint64_t)(PAGE_SIZE - 1);
+    for (uint64_t a = start; a < end; a += PAGE_SIZE) {
+        uint32_t rel = (uint32_t)((a - buddy_base_phys) >> PAGE_SHIFT);
+        if (rel < buddy_page_count)
+            page_meta[rel] |= BUDDY_RESERVED;
+    }
+    irq_restore(flags);
+}
+
+void buddy_finalize(void)
+{
+    uint32_t total_bits = 0;
+    uint32_t offset = 0;
+
+    unsigned long flags = irq_save();
+    if (buddy_ready || !buddy_page_count) {
+        irq_restore(flags);
+        return;
+    }
+
+    memset(free_bit_storage, 0, sizeof(free_bit_storage));
+    for (int o = 0; o <= MAX_ORDER; o++) {
+        order_blocks[o] = buddy_page_count >> o;
+        order_bit_bytes[o] = (order_blocks[o] + 7u) >> 3;
+        total_bits += order_blocks[o];
+    }
+    if ((uint64_t)total_bits > (uint64_t)BUDDY_FREE_BITS_BYTES * 8u) {
+        printk("[BUDDY] fatal: bitmap metadata too small (%u bits)\n",
+               total_bits);
+        irq_restore(flags);
+        return;
+    }
+    for (int o = 0; o <= MAX_ORDER; o++) {
+        free_bits[o] = free_bit_storage + offset;
+        offset += order_bit_bytes[o];
+    }
+
+    buddy_free_page_count = 0;
+    buddy_free_dma_count = 0;
+    buddy_free_low_count = 0;
+    buddy_free_high_count = 0;
+    for (uint32_t rel = 0; rel < buddy_page_count; rel++) {
+        int zone;
+        if (page_meta[rel] & BUDDY_RESERVED)
+            continue;
+        free_set(0, rel);
+        buddy_free_page_count++;
+        zone = zone_of_rel(rel);
+        if (zone == 0)
+            buddy_free_dma_count++;
+        else if (zone == 1)
+            buddy_free_low_count++;
+        else
+            buddy_free_high_count++;
+    }
+    buddy_reserved_page_count = buddy_page_count - buddy_free_page_count;
+
+    for (int o = 0; o < MAX_ORDER; o++) {
+        uint32_t pairs = order_blocks[o] >> 1;
+        for (uint32_t j = 0; j < pairs; j++) {
+            uint32_t i = j << 1;
+            if (!free_test(o, i) || !free_test(o, i + 1))
+                continue;
+            if (zone_of_rel(i << o) != zone_of_rel((i + 1) << o))
+                continue;
+            free_clear(o, i);
+            free_clear(o, i + 1);
+            free_set(o + 1, j);
         }
-        a += PAGE_SIZE;
     }
-}
 
-uint32_t page_ref_count(uintptr_t phys_addr)
-{
-    if (phys_addr < allocator.base_phys)
-        return 0;
-    uint32_t idx = (uint32_t)((phys_addr - allocator.base_phys) >> PAGE_SHIFT);
-    if (idx >= allocator.total_pages)
-        return 0;
-    return page_refs[idx];
-}
+    buddy_ready = 1;
+    irq_restore(flags);
 
-void page_ref_inc(uintptr_t phys_addr)
-{
-    uint32_t idx;
-    if (phys_addr < allocator.base_phys)
-        return;
-    idx = (uint32_t)((phys_addr - allocator.base_phys) >> PAGE_SHIFT);
-    if (idx >= allocator.total_pages)
-        return;
-    if (page_refs[idx] != 0 && page_refs[idx] != 0xFFFF)
-        page_refs[idx]++;
+    printk("[BUDDY] ready: %u pages, %u free "
+           "(dma %u/%u, low %u/%u, high %u/%u)\n",
+           buddy_page_count, buddy_free_page_count,
+           buddy_free_dma_count, buddy_dma_pages_count,
+           buddy_free_low_count, buddy_low_pages_count, buddy_free_high_count,
+           buddy_page_count - buddy_low_pages_count);
 }
 
 /* =========================================================================
- * Public API - Allocation with Flags
+ * Allocation
  * ========================================================================= */
 
 void *page_alloc_flags(size_t size, uint32_t flags)
 {
-    if (size == 0) {
+    unsigned long irq = irq_save();
+    uint64_t need_pages;
+    int order = 0;
+    uintptr_t phys;
+
+    if (size == 0 || !buddy_ready) {
+        irq_restore(irq);
         return NULL;
     }
-    
-    /* Calculate number of pages needed (round up) */
-    uint32_t pages_needed = (size + PAGE_SIZE - 1) >> PAGE_SHIFT;
-    
-    if (pages_needed > allocator.free_pages) {
-        return NULL;  /* Not enough free pages */
-    }
-    
-    /* DMA allocations must fit below the 16 MiB ISA DMA limit. */
-    uint32_t limit = allocator.total_pages;
-    if (flags & MEM_DMA) {
-        uintptr_t base = allocator.base_phys;
-        uint32_t dma_pages = 0;
-        if (base < ISA_DMA_LIMIT)
-            dma_pages = (uint32_t)((ISA_DMA_LIMIT - base) >> PAGE_SHIFT);
-        if (dma_pages < limit)
-            limit = dma_pages;
-        if (pages_needed > limit)
-            return NULL;
+    need_pages = ((uint64_t)size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+    while ((1u << order) < need_pages)
+        order++;
+    if (order > MAX_ORDER || need_pages > (1u << MAX_ORDER)) {
+        irq_restore(irq);
+        return NULL;
     }
 
-    /* Find consecutive free pages */
-    int start_idx = find_free_pages(pages_needed, limit);
-    if (start_idx < 0) {
-        return NULL;  /* No consecutive block large enough */
+    phys = alloc_pages_order(order, (flags & MEM_DMA) != 0);
+    irq_restore(irq);
+    if (!phys)
+        return NULL;
+    if (flags & MEM_PHY)
+        return (void *)phys;
+    return PHYS_TO_VIRT(phys);
+}
+
+uint64_t page_alloc_user_page(void)
+{
+    unsigned long irq = irq_save();
+    uint32_t rel;
+    uint64_t phys = 0;
+
+    if (!buddy_ready) {
+        irq_restore(irq);
+        return 0;
     }
-    
-    /* Mark pages as allocated */
-    for (uint32_t i = 0; i < pages_needed; i++) {
-        bitmap_set(start_idx + i);
-        page_refs[start_idx + i] = 1;
+    if (alloc_from_zone(0, 2, &rel) < 0 &&
+        alloc_from_zone(0, 1, &rel) < 0 &&
+        alloc_from_zone(0, 0, &rel) < 0) {
+        irq_restore(irq);
+        return 0;
     }
-    
-    allocator.free_pages -= pages_needed;
-    
-    /* Calculate physical address */
-    uintptr_t phys = allocator.base_phys + (start_idx << PAGE_SHIFT);
-    
-    /* Return based on flags */
-    if (flags & MEM_PHY) {
-        /* Return physical address (caller will map it later) */
-        return (void*)phys;
-    } else {
-        /* MEM_MAP: Return virtual address (must be in mapped region) */
-        /* Note: All pages in buddy allocator are pre-mapped by mm_init */
-        return phys_to_virt(phys);
+    page_meta[rel] = 1;
+    page_refs[rel] = 1;
+    account_alloc(rel, 0);
+    phys = (uint64_t)buddy_base_phys + ((uint64_t)rel << PAGE_SHIFT);
+    irq_restore(irq);
+    return phys;
+}
+
+uint64_t page_alloc_user_page_above(uint64_t min_phys)
+{
+    unsigned long irq = irq_save();
+    uint32_t start = 0;
+    uint32_t idx;
+    uint64_t phys;
+
+    if (!buddy_ready) {
+        irq_restore(irq);
+        return 0;
     }
+    if (min_phys > (uint64_t)buddy_base_phys) {
+        uint64_t pages = (min_phys - (uint64_t)buddy_base_phys +
+                          PAGE_SIZE - 1) >> PAGE_SHIFT;
+        if (pages >= buddy_page_count) {
+            irq_restore(irq);
+            return 0;
+        }
+        start = (uint32_t)pages;
+    }
+    if (start < buddy_low_pages_count)
+        start = buddy_low_pages_count;
+    if (find_and_take(0, start, buddy_page_count, &idx) < 0) {
+        irq_restore(irq);
+        return 0;
+    }
+
+    page_meta[idx] = 1;
+    page_refs[idx] = 1;
+    account_alloc(idx, 0);
+    phys = (uint64_t)buddy_base_phys + ((uint64_t)idx << PAGE_SHIFT);
+    irq_restore(irq);
+    return phys;
 }
 
 void *page_alloc_dma(size_t size)
@@ -243,83 +536,186 @@ void *page_alloc_dma(size_t size)
 }
 
 /* =========================================================================
- * Public API - Deallocation
+ * Deallocation
  * ========================================================================= */
+
+void page_free_phys(uint64_t phys_addr)
+{
+    unsigned long irq;
+    uint32_t rel;
+
+    if (phys_addr & (PAGE_SIZE - 1))
+        return;
+
+    irq = irq_save();
+    if (!buddy_ready || phys_addr < (uint64_t)buddy_base_phys ||
+        phys_addr >= buddy_end_phys) {
+        irq_restore(irq);
+        return;
+    }
+    rel = (uint32_t)((phys_addr - (uint64_t)buddy_base_phys) >> PAGE_SHIFT);
+    if (rel >= buddy_page_count) {
+        irq_restore(irq);
+        return;
+    }
+
+    uint8_t meta = page_meta[rel];
+    if (meta & BUDDY_RESERVED) {
+        printk("[BUDDY] free of reserved page rel %u\n", rel);
+        irq_restore(irq);
+        return;
+    }
+    if ((meta & BUDDY_ORDER_MASK) == 0) {
+        printk("[BUDDY] free of non-block-start page rel %u\n", rel);
+        irq_restore(irq);
+        return;
+    }
+    {
+        int order = (int)(meta & BUDDY_ORDER_MASK) - 1;
+        if (order < 0 || order > MAX_ORDER ||
+            (rel & ((1u << order) - 1u)) != 0 ||
+            order_blocks[order] <= (rel >> order)) {
+            printk("[BUDDY] corrupt block metadata at rel %u\n", rel);
+            irq_restore(irq);
+            return;
+        }
+        free_block_at(rel, order);
+    }
+    irq_restore(irq);
+}
 
 void page_free(void *addr)
 {
-    if (!addr) {
-        return;
-    }
-    
-    uintptr_t phys;
-    
-    /* Handle both virtual addresses (>= KERNEL_VMA) and physical addresses */
-    if ((uintptr_t)addr >= KERNEL_VMA) {
-        /* Virtual address - convert to physical */
-        phys = virt_to_phys(addr);
-    } else {
-        /* Physical address - use directly */
-        phys = (uintptr_t)addr;
-    }
-    
-    /* Validate address is within our range */
-    if (phys < allocator.base_phys) {
-        printk("[ALLOCATOR] ERROR: Free 0x%08lx below base 0x%08lx\n",
-               (unsigned long)phys, (unsigned long)allocator.base_phys);
-        return;
-    }
-    
-    uint32_t offset = phys - allocator.base_phys;
-    uint32_t page_idx = offset >> PAGE_SHIFT;
-    
-    if (page_idx >= allocator.total_pages) {
-        printk("[ALLOCATOR] ERROR: Free 0x%08lx beyond range (page %u >= %u)\n",
-               (unsigned long)phys, page_idx, allocator.total_pages);
-        return;
-    }
-    
-    /* Check if page was actually allocated */
-    if (!bitmap_test(page_idx)) {
-        printk("[ALLOCATOR] WARNING: Double free of page %u (phys 0x%08lx)\n",
-               page_idx, (unsigned long)phys);
-        return;
-    }
-    
-    /* Reference-counted release: shared (copy-on-write) frames survive
-     * until their last user drops them. */
-    if (page_refs[page_idx] == 0) {
-        printk("[ALLOCATOR] WARNING: Free of reserved page %u (phys 0x%08lx)\n",
-               page_idx, (unsigned long)phys);
-        return;
-    }
-    if (page_refs[page_idx] > 1) {
-        page_refs[page_idx]--;
-        return;
-    }
-    page_refs[page_idx] = 0;
+    uintptr_t a = (uintptr_t)addr;
+    uintptr_t direct_end = (uintptr_t)KERNEL_VMA +
+                           (uintptr_t)mem_direct_map_size;
 
-    /* Free the page - we can only free one page at a time since we don't
-     * track allocation sizes. This is fine for our use case. */
-    bitmap_clear(page_idx);
-    allocator.free_pages++;
+    if (!addr)
+        return;
+    if (a >= (uintptr_t)KERNEL_VMA && a < direct_end) {
+        page_free_phys(a - (uintptr_t)KERNEL_VMA);
+        return;
+    }
+    if (a < (uintptr_t)KERNEL_VMA) {
+        page_free_phys(a);
+        return;
+    }
+    printk("[BUDDY] page_free of highmem/unknown address 0x%08lx; "
+           "use page_free_phys\n", (unsigned long)a);
+}
+
+void page_ref_dec_or_free(uint64_t phys_addr)
+{
+    page_free_phys(phys_addr);
 }
 
 /* =========================================================================
- * Public API - Statistics
+ * Reference counts and predicates
+ * ========================================================================= */
+
+uint32_t page_ref_count(uint64_t phys_addr)
+{
+    uint32_t rel;
+
+    if (phys_addr < (uint64_t)buddy_base_phys ||
+        phys_addr >= buddy_end_phys)
+        return 0;
+    rel = (uint32_t)((phys_addr - (uint64_t)buddy_base_phys) >> PAGE_SHIFT);
+    if (rel >= buddy_page_count)
+        return 0;
+    return page_refs[rel];
+}
+
+void page_ref_inc(uint64_t phys_addr)
+{
+    unsigned long irq;
+    uint32_t rel;
+
+    if (phys_addr < (uint64_t)buddy_base_phys ||
+        phys_addr >= buddy_end_phys)
+        return;
+    rel = (uint32_t)((phys_addr - (uint64_t)buddy_base_phys) >> PAGE_SHIFT);
+    if (rel >= buddy_page_count)
+        return;
+    irq = irq_save();
+    if (page_refs[rel] != 0 && page_refs[rel] != 0xFFFF)
+        page_refs[rel]++;
+    irq_restore(irq);
+}
+
+int page_is_managed(uint64_t phys_addr)
+{
+    return phys_addr >= (uint64_t)buddy_base_phys &&
+           phys_addr < buddy_end_phys;
+}
+
+int page_is_highmem(uint64_t phys_addr)
+{
+    return page_is_managed(phys_addr) &&
+           phys_addr >= (uint64_t)buddy_lowmem_end;
+}
+
+uint32_t page_order_of(uint64_t phys_addr)
+{
+    uint32_t rel;
+    uint8_t meta;
+
+    if (!page_is_managed(phys_addr))
+        return 0xFFFFFFFFu;
+    rel = (uint32_t)((phys_addr - (uint64_t)buddy_base_phys) >> PAGE_SHIFT);
+    if (rel >= buddy_page_count)
+        return 0xFFFFFFFFu;
+    meta = page_meta[rel];
+    if ((meta & BUDDY_ORDER_MASK) == 0)
+        return 0xFFFFFFFFu;
+    return (uint32_t)(meta & BUDDY_ORDER_MASK) - 1;
+}
+
+/* =========================================================================
+ * Statistics
  * ========================================================================= */
 
 uint32_t buddy_total_pages(void)
 {
-    return allocator.total_pages;
+    return buddy_page_count - buddy_reserved_page_count;
 }
 
 uint32_t buddy_free_pages(void)
 {
-    return allocator.free_pages;
+    return buddy_free_page_count;
 }
 
 uint32_t buddy_used_pages(void)
 {
-    return allocator.total_pages - allocator.free_pages;
+    return buddy_total_pages() - buddy_free_page_count;
+}
+
+uint32_t buddy_dma_pages(void)
+{
+    return buddy_dma_pages_count;
+}
+
+uint32_t buddy_lowmem_pages(void)
+{
+    return buddy_low_pages_count;
+}
+
+uint32_t buddy_highmem_pages(void)
+{
+    return buddy_page_count - buddy_low_pages_count;
+}
+
+uint32_t buddy_free_dma_pages(void)
+{
+    return buddy_free_dma_count;
+}
+
+uint32_t buddy_free_lowmem_pages(void)
+{
+    return buddy_free_low_count;
+}
+
+uint32_t buddy_free_highmem_pages(void)
+{
+    return buddy_free_high_count;
 }

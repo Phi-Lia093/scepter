@@ -10,17 +10,16 @@
  * ========================================================================= */
 
 /* Global memory information (set by mm_init) */
-extern uint32_t mem_total_kb;          /* Total detected RAM in KB */
+extern uint64_t mem_total_kb;          /* Total usable RAM detected (64-bit KB) */
 extern uintptr_t mem_first_free_phys;   /* First free physical page after kernel */
-extern uintptr_t mem_direct_map_size;   /* Size of direct-mapped region (1/4 RAM) */
+extern uintptr_t mem_direct_map_size;   /* Bytes covered by the direct map */
+extern uint64_t mem_managed_end;        /* Exclusive end of managed physical RAM */
 
 /**
  * Initialize memory management subsystem
- * - Detects total RAM via CMOS
- * - Calculates direct-mapped region size (1/4 RAM, min 32MB, max 896MB)
- * - Initializes buddy allocator for direct-mapped region
- * - Initializes slab allocator
- * - Reserves upper 128 MB for future vmalloc/ioremap
+ * - Detects usable RAM and manages the full physical range below 4 GiB
+ * - Direct-maps lowmem up to 896 MiB; higher pages are highmem
+ * - Initializes the real buddy allocator, slab, vmalloc and DMA zones
  */
 void mm_init(void);
 

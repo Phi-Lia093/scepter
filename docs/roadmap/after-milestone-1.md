@@ -7,16 +7,20 @@ the roadmap after it.
 
 ### 5.1 Correctness foundation (highest priority)
 
-**Status: complete (2026-12-27) for the supported 486+ PC platform**, with
-the two deferrals noted below.  What landed:
+**Status: complete (2026-12-27; memory follow-up 2026-12-28) for the
+supported 486+ PC platform**, with the two deferrals noted below.  What landed:
 
-- **Memory.** The buddy allocator now manages all usable low RAM below the
-  896 MiB direct-map ceiling instead of one quarter of RAM.  The decision is
-  **no PAE/highmem for now**: RAM above the ceiling is not managed, and the
-  highmem/PAE threshold stays a separate future ABI decision.  A `MEM_DMA`
-  zone restricts allocations to physical memory below 16 MiB, and a 64 KiB
-  ISA bounce-buffer pool is carved from that zone at boot
-  ([mm/dma.c](../../mm/dma.c), [mm/buddy.c](../../mm/buddy.c)).
+- **Memory.** The buddy allocator was first extended from one quarter of RAM
+  to all usable low RAM below the 896 MiB direct-map ceiling.  The follow-up
+  memory work (2026-12-28) replaces it with a real split/coalesce buddy
+  allocator, selects PAE at boot on CPUID-capable CPUs, adds highmem with a
+  kmap window and 64-bit physical page addresses on PAE, and manages the full
+  E820 usable range up to a 3,000,000-page metadata span (about 11.4 GiB).
+  Non-PAE 486 systems remain limited to RAM below 4 GiB.  A `MEM_DMA` zone
+  restricts allocations to physical memory below 16 MiB, and a 64 KiB ISA
+  bounce-buffer pool is carved from that zone at boot
+  ([mm/dma.c](../../mm/dma.c), [mm/buddy.c](../../mm/buddy.c),
+  [mm/highmem.c](../../mm/highmem.c), [mm/memtest.c](../../mm/memtest.c)).
 - **Time.** [kernel/clock.c](../../kernel/clock.c) provides monotonic and
   realtime nanosecond clocks: HPET first (ACPI HPET table), a TSC calibrated
   against the PIT interrupt, PIT tick fallback last.  All wall-clock paths
@@ -47,8 +51,9 @@ Shared PCI INTx lines still have only one handler in the dispatch table.
 The historical plan for this phase was:
 
 - Make the buddy allocator use all usable low RAM below the direct-map ceiling;
-  decide whether PAE/highmem is required. Add a DMA zone and ISA bounce-buffer
-  pool before ISA DMA drivers.
+  decide whether PAE/highmem is required. The decision was later made in favour
+  of PAE/highmem (2026-12-28). Add a DMA zone and ISA bounce-buffer pool before
+  ISA DMA drivers.
 - Define a clock/timer abstraction: PIT fallback, calibrated TSC/LAPIC/HPET when
   present, monotonic/realtime clocks and correct sleep/nanosleep accounting.
 - Add the resource layer: PCI resource tracking, PIRQ/ACPI `_PRT`, ISA IRQ/DMA

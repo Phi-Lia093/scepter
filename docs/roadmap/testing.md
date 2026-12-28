@@ -7,7 +7,8 @@
 - **CPU:** 486SX/no-FPU (`486,-fpu`), 486, Pentium, Pentium III. QEMU's default
   32-bit CPU may be added as an extra. Do not add a 386 target.
 - **Machines:** `isapc`, i440fx/`pc`, optionally `q35` for later 32-bit systems.
-- **RAM:** 32 MiB, 64 MiB, 128 MiB, 512 MiB and 1 GiB as the memory work permits.
+- **RAM:** 32 MiB, 64 MiB, 128 MiB, 512 MiB and 1 GiB as the memory work permits,
+  plus 2/4/8 GiB PAE/highmem runs.
 - **Disk/boot:** IDE (default test/boot) and AHCI; bootfs volume + ext2 root;
   ATAPI CD-ROM and floppy drives A/B; USB storage is still later.
 - **Devices:** VGA text, QEMU VBE/real VBE path, RTL8139, PS/2 and serial.
@@ -37,6 +38,10 @@ re-run on every revision; treat them as matrix coverage to expand.
 9. POSIX tests: musl libc-test, Open POSIX Test Suite subset, LTP subset and
    real POSIX programs.
 10. Future memory/DMA/socket/thread tests as those phases land.
+11. Memory stress: `mmtest` (real buddy order 0-10, refcounts, DMA, highmem
+    kmap, above-4-GiB pages, randomized allocate/free) and `memstress` (large
+    user mappings, page faults and fork/COW) across PAE and non-PAE CPUs and
+    RAM sizes.
 
 ### 6.3 Milestone 1 acceptance
 
@@ -63,6 +68,16 @@ HPET on the default 486/486,-fpu/512 MiB/1 GiB runs, calibrated TSC on an
 the shell.  A dedicated test passed for syscall writes into a forked COW
 buffer and into a never-touched page, and the 32-bit identity syscall set
 (`getuid32`/`setuid32`/groups/chown/fsuid) passed its identity test.
+
+Memory/FPU checks on this revision (2026-12-28): `mmtest` passed on PAE at
+128 MiB, 1/2/4/8 GiB and on 486 at 128 MiB/1 GiB, including the above-4-GiB
+allocation/kmap phase on 4/8 GiB runs.  `memstress` (256 MiB mapping plus a
+64 MiB fork/COW region) passed on 486/1 GiB, PAE/1 GiB and PAE/2 GiB.  The
+final 486/128 MiB libc run passed all 54 functional, 54 regression and API
+tests except the known `strptime` failure; the final PAE/1 GiB functional run
+had the same single known failure.  `fputest` passed x87, MMX, SSE, SSE2 and
+MXCSR state across fork/yield/wait on 486, pentium3 and qemu32, and skipped
+correctly on `486,-fpu`.
 
 Storage checks on this revision: the bootfs boot path was verified with
 `bootctl --install` (generation bump) and a corrupted `kernel.img` produced

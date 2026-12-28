@@ -25,6 +25,7 @@
 #include "kernel/sched.h"
 #include "paging.h"
 #include "mm/buddy.h"
+#include "mm/highmem.h"
 #include "mm/slab.h"
 #include "mm/vma.h"
 #include "fs/fs.h"
@@ -54,39 +55,56 @@ static int load_flat(struct task_struct *task, int fd, uint32_t file_size,
 {
     uint32_t num_pages = (file_size + PAGE_SIZE - 1) / PAGE_SIZE;
     uint32_t bytes_loaded = 0;
+    void *scratch = page_alloc(PAGE_SIZE);
+    if (!scratch)
+        return -ENOMEM;
 
     for (uint32_t i = 0; i < num_pages; i++) {
-        void *page_virt = page_alloc(PAGE_SIZE);
-        if (!page_virt)
+        uint64_t phys = page_alloc_user_page();
+        if (!phys) {
+            page_free(scratch);
             return -ENOMEM;
+        }
 
         uint32_t bytes_to_read = PAGE_SIZE;
         if (bytes_loaded + bytes_to_read > file_size)
             bytes_to_read = file_size - bytes_loaded;
 
-        char *page_buf = (char *)page_virt;
+        memset(scratch, 0, PAGE_SIZE);
+        char *page_buf = (char *)scratch;
         uint32_t offset = 0;
         while (offset < bytes_to_read) {
             int n = fs_read(fd, page_buf + offset, bytes_to_read - offset);
             if (n <= 0) {
-                page_free(page_virt);
+                page_free_phys(phys);
+                page_free(scratch);
                 return -EIO;
             }
             offset += n;
         }
         bytes_loaded += offset;
 
-        /* Zero the tail of the last page. */
+        /* Zero the tail of the last page in the scratch buffer. */
         if (offset < PAGE_SIZE)
             memset(page_buf + offset, 0, PAGE_SIZE - offset);
 
+        void *map = kmap_page(phys);
+        if (!map) {
+            page_free_phys(phys);
+            page_free(scratch);
+            return -ENOMEM;
+        }
+        memcpy(map, scratch, PAGE_SIZE);
+        kunmap_page(map);
+
         uint32_t vaddr = USER_TEXT_START + (i * PAGE_SIZE);
-        uint32_t phys = VIRT_TO_PHYS((uintptr_t)page_virt);
         if (mmu_map_user(task, vaddr, phys, 0x7) < 0) {  /* P|R/W|U/S */
-            page_free(page_virt);
+            page_free_phys(phys);
+            page_free(scratch);
             return -ENOMEM;
         }
     }
+    page_free(scratch);
 
     img->entry      = USER_TEXT_START;
     img->main_entry = USER_TEXT_START;
@@ -190,21 +208,27 @@ static int elf_load_common(struct task_struct *task, int fd,
     uintptr_t min_vaddr = UINTPTR_MAX;
     uintptr_t max_end   = 0;
     vma_t *last_vma = NULL;
+    void *scratch = page_alloc(PAGE_SIZE);
+    if (!scratch) {
+        kfree(regions);
+        return -ENOMEM;
+    }
 
     for (uint32_t r = 0; r < nregions; r++) {
         uintptr_t lo = regions[r].lo;
         uintptr_t hi = regions[r].hi;
 
         for (uintptr_t cur = lo; cur < hi; cur += PAGE_SIZE) {
-            void *page_virt = page_alloc(PAGE_SIZE);
-            if (!page_virt) {
+            uint64_t phys = page_alloc_user_page();
+            if (!phys) {
+                page_free(scratch);
                 kfree(regions);
                 return -ENOMEM;
             }
 
             /* Zero the whole page: this fills the pre-segment gap, the
              * p_filesz..p_memsz holes (.bss) and any unused tail. */
-            memset(page_virt, 0, PAGE_SIZE);
+            memset(scratch, 0, PAGE_SIZE);
 
             /* Copy every segment's file-backed bytes that fall in this page. */
             for (uint32_t i = 0; i < nsegs; i++) {
@@ -219,7 +243,7 @@ static int elf_load_common(struct task_struct *task, int fd,
                 if (f_hi <= f_lo)
                     continue;
 
-                char *dst = (char *)page_virt + (f_lo - cur);
+                char *dst = (char *)scratch + (f_lo - cur);
                 uintptr_t cnt  = f_hi - f_lo;
                 uintptr_t foff = s->offset + (f_lo - s->vaddr);
                 uintptr_t done = 0;
@@ -227,7 +251,8 @@ static int elf_load_common(struct task_struct *task, int fd,
                     int n = fs_pread(fd, dst + done, cnt - done,
                                      (uint32_t)(foff + done));
                     if (n <= 0) {
-                        page_free(page_virt);
+                        page_free_phys(phys);
+                        page_free(scratch);
                         kfree(regions);
                         return -EIO;
                     }
@@ -249,9 +274,19 @@ static int elf_load_common(struct task_struct *task, int fd,
             if (page_flags & PF_W)
                 pte_flags |= 0x2;        /* Read/Write */
 
-            uintptr_t phys = VIRT_TO_PHYS((uintptr_t)page_virt);
+            void *map = kmap_page(phys);
+            if (!map) {
+                page_free_phys(phys);
+                page_free(scratch);
+                kfree(regions);
+                return -ENOMEM;
+            }
+            memcpy(map, scratch, PAGE_SIZE);
+            kunmap_page(map);
+
             if (mmu_map_user(task, cur, phys, pte_flags) < 0) {
-                page_free(page_virt);
+                page_free_phys(phys);
+                page_free(scratch);
                 kfree(regions);
                 return -ENOMEM;
             }
@@ -275,6 +310,7 @@ static int elf_load_common(struct task_struct *task, int fd,
                 vma_t *vma = vma_create(cur, cur + PAGE_SIZE, vm_flags,
                                         VMA_CODE);
                 if (!vma) {
+                    page_free(scratch);
                     kfree(regions);
                     return -ENOMEM;
                 }
@@ -289,6 +325,7 @@ static int elf_load_common(struct task_struct *task, int fd,
             max_end = hi;
     }
 
+    page_free(scratch);
     kfree(regions);
 
     if (max_end == 0)

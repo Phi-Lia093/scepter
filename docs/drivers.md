@@ -88,7 +88,7 @@ copy. Filesystem metadata and data therefore observe coherent cached reads.
 | Subsystem | Primary path | Fallback(s) | Final failure |
 | --- | --- | --- | --- |
 | CPU support | CPUID (`EFLAGS.ID` probe) and feature bits | 486 AC-flag probe if CPUID is absent | 386-class CPU is rejected and boot halts |
-| x87 state | FXSAVE/FXRSTOR when FXSR is available | FNSAVE/FRSTOR on 486-class FPU | No FPU: CR0.EM, x87 instructions fault |
+| x87/MMX/SSE state | FXSAVE/FXRSTOR when FXSR is available (also saves XMM/MXCSR) | FNSAVE/FRSTOR on 486-class FPU | No FPU: CR0.EM, x87 instructions fault |
 | Interrupt controller | ACPI MADT -> local APIC + I/O APIC | 8259 PIC | PIC mode |
 | Clocksource | ACPI HPET | PIT-calibrated TSC | PIT tick count |
 | Scheduler tick | 100 Hz PIT IRQ0 | - | - |
@@ -140,16 +140,32 @@ i386 `set_thread_area`/`get_thread_area` syscalls; there is no `arch_prctl`.
 
 ### 4.3 FPU/x87
 
-`kernel/fpu.c` keeps eager per-task FPU state. On FXSR-capable CPUs it uses
-FXSAVE/FXRSTOR; otherwise it uses FNSAVE/FRSTOR. On no-FPU machines CR0.EM
-stays set and no x87 state instruction is executed. The kernel itself is
-compiled without x87/MMX/SSE, so 486SX-class systems can run kernel code.
+`kernel/fpu.c` keeps eager per-task FPU state. On FXSR-capable CPUs it enables
+`CR4.OSFXSR` and, when SSE is present, `CR4.OSXMMEXCPT`, then uses
+FXSAVE/FXRSTOR. A single 512-byte FXSAVE image preserves the x87 registers,
+MMX state, XMM0-7 and MXCSR. New tasks receive an FNINIT-derived template with
+MXCSR reset to the architectural default `0x1F80`; the stale state left by
+firmware is never inherited. CPUs without FXSR use FNSAVE/FRSTOR (which also
+covers MMX through the x87 state). On no-FPU machines CR0.EM stays set and no
+x87 state instruction is executed. The kernel itself is compiled without
+x87/MMX/SSE, so 486SX-class systems can run kernel code.
+
+`fpu_init` logs the active set (x87/MMX, plus SSE and SSE2 when CPUID reports
+them). `fork` copies the live state, `exec` resets it to the template, and
+`schedule` saves/restores it eagerly on every task switch. The userland
+`fputest` stress passed x87, MMX, SSE and SSE2 register state plus MXCSR
+across `fork`, `sched_yield()` and a blocking `waitpid()` on QEMU `486`
+(x87), `pentium3` (SSE) and `qemu32` (SSE2); `486,-fpu` correctly skips the
+floating-point phases.
 
 ### 4.4 What is not supported
 
-No SMP/AP bring-up (only the bootstrap processor runs), no PAE/highmem, no
-LAPIC timer clocksource, and no user threads/shared address spaces. ACPI CPU
-entries are enumerated for information but are not used to schedule APs.
+No SMP/AP bring-up (only the bootstrap processor runs), no LAPIC timer
+clocksource, and no user threads/shared address spaces. ACPI CPU entries are
+enumerated for information but are not used to schedule APs. The allocator's
+static metadata covers a 3,000,000-page physical span (roughly 11.4 GiB);
+RAM above that span, and physical RAM above 4 GiB on a non-PAE CPU, is not
+managed.
 
 ## 5. Interrupts, timers and clocks
 
@@ -170,26 +186,60 @@ entries are enumerated for information but are not used to schedule APs.
 
 ## 6. Memory management
 
-`mm/mminit.c` derives managed memory from the boot memory map. It excludes the
-kernel image, E820 holes/reserved ranges, and the hidden initramfs range, then
-hands the free region to the buddy allocator and invalidates page tables past
-the direct-map end.
+`mm/mminit.c` derives managed memory from the E820 map. It reserves the
+complement of the usable regions (including unlisted PCI/MMIO holes), E820
+reserved ranges and the hidden initramfs range, then hands the remainder to
+the buddy allocator. `mem_detect_highest_end()` extends the managed range to
+the top of usable RAM, not just to the direct-map ceiling. The boot loader
+selects PAE at CPUID detection; a 486 without PAE keeps the two-level path.
+Boot page tables initially map 1 GiB at 0xC0000000 (2 MiB of page tables for
+PAE, 1 MiB for legacy); the temporary identity map is dropped after the far
+jump.
 
 - **Address split:** kernel virtual base 0xC0000000 (3 GiB), user space up to
   0xC0000000, user stack top at 0xC0000000; default user text at 0x08000000.
 - **Direct map:** up to 896 MiB of physical RAM (`KERNEL_DIRECT_MAP_LIMIT`).
-  RAM above this ceiling is not managed (no PAE/highmem). The vmalloc region
-  is reserved at 0xF8000000-0xFFBFFFFF and the fixmap region starts at
-  0xFFC00000.
-- **Zones:** `MEM_MAP` (pre-mapped direct-map pages), `MEM_PHY` (physical
-  addresses for DMA/PTE use), and `MEM_DMA` (below 16 MiB for ISA DMA).
-  `MAX_ORDER` is 10 (4 MiB maximum single buddy allocation).
+  The vmalloc region is reserved at 0xF8000000-0xFFBFFFFF and the fixmap
+  region starts at 0xFFC00000.
+- **PAE/highmem:** PAE is used when CPUID reports it (`paging_use_pae`); page
+  tables then use 64-bit entries and physical page addresses are 64-bit.
+  Non-PAE 486 systems keep 32-bit entries and are limited to physical RAM
+  below 4 GiB. Pages above the direct map are highmem. User pages and
+  page-fault/COW allocations prefer the highmem zone; page tables, DMA buffers
+  and kernel objects stay in lowmem.
+- **Kmap window:** `mm/highmem.c` provides a 16-slot fixmap window at
+  0xFFC00000. `kmap_page()` returns `PHYS_TO_VIRT()` for lowmem and otherwise
+  maps the page with interrupts disabled; mappings are LIFO and short-lived,
+  so blocking filesystem I/O is done through a lowmem scratch page before the
+  kmap copy. The window page table is preallocated during `mm_init()`.
+- **Real buddy allocator:** `mm/buddy.c` uses per-order free bitmaps,
+  split/coalesce with the buddy XOR relation, explicit DMA/lowmem/highmem
+  zones (no coalescing across zone boundaries), 16-bit per-page reference
+  counts and block-order metadata. `MAX_ORDER` is 10 (4 MiB maximum single
+  allocation). Allocations must be freed once as a block; the kernel stack,
+  task structure, user stacks, ELF loader, page fault handler and COW paths
+  were updated accordingly.
+- **Metadata span:** page metadata is statically sized for 3,000,000 pages
+  (about 11.4 GiB of physical span relative to the first free page). The
+  kernel image still ends below 16 MiB (roughly 12.9 MiB with the full
+  metadata), so the ISA DMA zone at the bottom of RAM remains available. A
+  non-PAE CPU caps the managed end at 4 GiB.
+- **Zones/flags:** `MEM_MAP` (pre-mapped direct-map lowmem), `MEM_PHY`
+  (physical lowmem for DMA/PTE use), `MEM_DMA` (physical below 16 MiB for ISA
+  DMA), and the highmem allocation path (`page_alloc_user_page()`).
 - **Allocators:** buddy page allocator, slab for small kernel objects,
   `vmalloc`/`ioremap` for MMIO and vmalloc mappings, and per-process VMAs.
   `mm/pagefault.c` handles lazy allocation, COW and write-protect faults.
 - **ISA DMA bounce pool:** 16 pages (64 KiB) are carved from the DMA zone at
   `mm_init()` time and shared by DMA drivers. Floppy uses a 512-byte bounce
   slot; IDE/AHCI allocate their own physically contiguous buffers.
+- **Verification:** the `mmtest` kernel command line runs order 0-10
+  split/coalesce checks, refcount, DMA, highmem kmap (including 8 nested
+  slots), above-4-GiB allocation/mapping, and 8,000 randomized allocate/free
+  operations with overlap and leak checks. `memstress` in the userland test
+  image maps/touches 256 MiB and forks a 64 MiB COW region. `mmtest` passed
+  on PAE at 128 MiB, 1/2/4/8 GiB and on 486 at 128 MiB/1 GiB; `memstress`
+  passed on 486/1 GiB and PAE at 1/2 GiB.
 - **Memory limits:** no swap, no eviction; `mlock` is consequently a no-op.
   Initramfs is reserved in memory but there is no unpacker yet.
 
@@ -354,10 +404,10 @@ sleep state or battery/thermal support.
 
 | Subsystem | Present | Material gaps |
 | --- | --- | --- |
-| CPU | 486+ detection (CPUID or AC probe), x87/FXSR state, TLS, GDT/TSS/IDT | No 386 support, SMP, PAE/highmem or user threads |
+| CPU | 486+ detection (CPUID or AC probe), x87/MMX/SSE/SSE2 state, TLS, GDT/TSS/IDT, runtime PAE/legacy paging selection | No 386 support, SMP or user threads |
 | Interrupts | PIC, local APIC, I/O APIC, ACPI MADT, MSI programming, PCI INTx/PIRQ, ISA IRQ/DMA ownership | No full AML `_PRT`, MSI-X or multi-CPU dispatch |
 | Timers | PIT 100 Hz, RTC, HPET, calibrated TSC, PIT clocksource, interval timers | LAPIC timer not used as clocksource; no POSIX timer devices |
-| Memory | E820->E801/88 boot chain, buddy, slab, vmalloc/ioremap, VMAs, COW/page fault, DMA zones/bounce | No PAE/highmem or swap |
+| Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), slab, vmalloc/ioremap, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce | No swap; metadata span capped at 3,000,000 pages (~11.4 GiB); non-PAE CPUs limited to RAM below 4 GiB |
 | Video | VGA text, stage-2 INT10 VBE, DISPI fallback, framebuffer console, `/dev/fb0` | No hardware-accelerated 2D/3D or multi-monitor |
 | Input | PS/2 keyboard/mouse, serial tty | No USB HID, touchpad or serial mouse |
 | Storage | IDE default (LBA48/LBA28, DMA/PIO), ATAPI CD (DMA, PIO fallback), AHCI unchanged, floppy A/B, MBR, write-through cache | No SCSI, USB storage, GPT or other floppy formats |
@@ -370,9 +420,11 @@ sleep state or battery/thermal support.
 ## 12. Explicit non-support and deferred work
 
 Not implemented: USB storage/HID, SCSI, GPT, El Torito or floppy/CD install
-boot, installer/rescue media, UEFI, SMP, PAE/highmem, `arch_prctl`, socket ABI,
-TCP/UDP/DHCP/DNS, NE2000/3c90x/e1000, USB NICs, audio beyond PC speaker, APM,
-and ACPI XSDT/DSDT evaluation. The ACPI S5 SLP_TYP value is assumed rather
+boot, installer/rescue media, UEFI, SMP, physical memory beyond the static
+3,000,000-page (about 11.4 GiB span) buddy metadata limit, physical RAM above
+4 GiB on non-PAE CPUs, `arch_prctl`, socket ABI, TCP/UDP/DHCP/DNS,
+NE2000/3c90x/e1000, USB NICs, audio beyond PC speaker, APM, and ACPI
+XSDT/DSDT evaluation. The ACPI S5 SLP_TYP value is assumed rather
 than parsed from `_S5`. ATA/AHCI DMA and ATAPI DMA are implemented; the ATA
 driver's PIO fallback remains available for controllers without bus-master
 IDE.
@@ -385,7 +437,7 @@ IDE.
 | CPU, GDT/TSS/IDT, TLS | `kernel/cpu.c`, `kernel/cpu_detect.c`, `kernel/tls.c`, `kernel/irq.c`, `kernel/pic.c`, `kernel/lapic.c`, `kernel/ioapic.c` |
 | FPU | `kernel/fpu.c` |
 | Timers/clocks | `kernel/timer.c`, `kernel/clock.c`, `driver/char/rtc.c` |
-| Memory | `kernel/mem.c`, `mm/mminit.c`, `mm/buddy.c`, `mm/slab.c`, `mm/pagefault.c`, `mm/vma.c`, `mm/vmalloc.c`, `mm/dma.c`, `kernel/paging.c` |
+| Memory | `kernel/mem.c`, `mm/mminit.c`, `mm/buddy.c`, `mm/highmem.c`, `mm/memtest.c`, `mm/slab.c`, `mm/pagefault.c`, `mm/vma.c`, `mm/vmalloc.c`, `mm/dma.c`, `kernel/paging.c`, `kernel/boot.s` |
 | Interrupt/resource/PCI/ACPI | `kernel/irq.c`, `kernel/resource.c`, `driver/pci/pci.c`, `driver/acpi/*.c` |
 | Block layer | `driver/block/block.c`, `driver/block/cache.c`, `driver/block/part_mbr.c` |
 | Storage controllers | `driver/block/ide.c`, `driver/block/ahci.c`, `driver/block/floppy.c` |

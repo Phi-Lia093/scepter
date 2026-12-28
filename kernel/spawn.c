@@ -19,7 +19,8 @@
  * Helper: Map user page
  * ============================================================================ */
 
-static int map_user_page(task_struct_t *task, uint32_t vaddr, uint32_t phys, uint32_t flags)
+static int map_user_page(task_struct_t *task, uint32_t vaddr, uint64_t phys,
+                         uint32_t flags)
 {
     /* Get page directory index (0-767 for user space) */
     uint32_t pdi = vaddr >> 22;
@@ -133,22 +134,35 @@ int spawn_init(const char *path)
     task->mm.brk_start  = img.brk_start;
     task->mm.brk_end    = img.brk_start;
     
-    /* Allocate user stack (2 pages: [0xBFFFE000, 0xC0000000)) */
-    void *stack_pages = page_alloc(2 * PAGE_SIZE);
-    if (!stack_pages) {
+    /* Allocate two independent lowmem stack pages and a contiguous
+     * temporary buffer used to build the initial user stack image. */
+    uint32_t stack_vaddr = USER_STACK_TOP - 2 * PAGE_SIZE;
+    void *stack_lo = page_alloc(PAGE_SIZE);
+    void *stack_hi = page_alloc(PAGE_SIZE);
+    void *stack_tmp = page_alloc(2 * PAGE_SIZE);
+    if (!stack_lo || !stack_hi || !stack_tmp) {
+        if (stack_lo) page_free(stack_lo);
+        if (stack_hi) page_free(stack_hi);
+        if (stack_tmp) page_free(stack_tmp);
         printk("[SPAWN] Failed to allocate stack pages\n");
         free_task(task);
         return -1;
     }
-    
-    /* Map stack at top of user space (just below kernel at 0xC0000000) */
-    uint32_t stack_vaddr = USER_STACK_TOP - 2 * PAGE_SIZE;
-    uint32_t stack_phys = VIRT_TO_PHYS((uintptr_t)stack_pages);
-    
-    if (map_user_page(task, stack_vaddr, stack_phys, 0x7) < 0 ||
-        map_user_page(task, stack_vaddr + PAGE_SIZE,
-                      stack_phys + PAGE_SIZE, 0x7) < 0) {
-        printk("[SPAWN] Failed to map stack pages\n");
+
+    if (map_user_page(task, stack_vaddr, VIRT_TO_PHYS((uintptr_t)stack_lo),
+                      0x7) < 0) {
+        page_free(stack_lo);
+        page_free(stack_hi);
+        page_free(stack_tmp);
+        free_task(task);
+        return -1;
+    }
+    if (map_user_page(task, stack_vaddr + PAGE_SIZE,
+                      VIRT_TO_PHYS((uintptr_t)stack_hi), 0x7) < 0) {
+        mmu_unmap_user_range(task, stack_vaddr, stack_vaddr + PAGE_SIZE);
+        page_free(stack_lo);
+        page_free(stack_hi);
+        page_free(stack_tmp);
         free_task(task);
         return -1;
     }
@@ -182,12 +196,17 @@ int spawn_init(const char *path)
     }
     
     uintptr_t user_esp = USER_STACK_TOP - 4;
-    if (setup_initial_stack(stack_pages, stack_vaddr, &argv, &envp,
+    memset(stack_tmp, 0, 2 * PAGE_SIZE);
+    if (setup_initial_stack(stack_tmp, stack_vaddr, &argv, &envp,
                             task, &img, &user_esp) < 0) {
+        page_free(stack_tmp);
         printk("[SPAWN] Failed to build initial stack\n");
         free_task(task);
         return -1;
     }
+    memcpy(stack_lo, stack_tmp, PAGE_SIZE);
+    memcpy(stack_hi, (char *)stack_tmp + PAGE_SIZE, PAGE_SIZE);
+    page_free(stack_tmp);
     
     /* Create VMAs for the loaded process.
      * The code VMAs (per segment / single flat region) were created by

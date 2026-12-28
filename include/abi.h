@@ -54,13 +54,20 @@ typedef struct registers {
  * ========================================================================= */
 
 typedef struct mmu_state {
-    /* Page directory (embedded, aligned to 4KB).  Its physical address is
-     * used as the task's CR3. */
+    /* Non-PAE page directory (embedded, aligned to 4KB).  Unused on a PAE
+     * CPU, but kept so the same task layout works in both paging modes. */
     uint32_t pgdir[1024] __attribute__((aligned(4096)));
 
-    /* Kernel-virtual pointers to the task's user page tables
-     * (indices 0-767 map to the 3 GB user space; 768-1023 are kernel). */
-    uint32_t *page_tables[768];
+    /* PAE page-directory pointer table (32-byte aligned for CR3). */
+    uint64_t pdpt[4] __attribute__((aligned(32)));
+
+    /* PAE per-task user page directories (0-2; entry 3 shares the kernel
+     * page directory). */
+    uint64_t *pae_pd[3];
+
+    /* Kernel-virtual pointers to the task's user page tables.  Non-PAE uses
+     * entries 0-767 (one per 4 MiB); PAE uses 0-1535 (one per 2 MiB). */
+    uint32_t *page_tables[1536];
 } mmu_state_t;
 
 /* =========================================================================

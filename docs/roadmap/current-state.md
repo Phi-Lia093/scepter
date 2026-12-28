@@ -61,10 +61,13 @@
   FXSR use `FNSAVE`/`FRSTOR`; FXSR/SSE CPUs use `FXSAVE`/`FXRSTOR` after
   enabling `CR4.OSFXSR` and, when SSE exists, `CR4.OSXMMEXCPT`. The CR4 feature
   itself is now gated to family 5 and later, not 486. `fork` inherits the live
-  x87/FXSR state, `exec` resets it, and `schedule` swaps it eagerly. A dynamic
-  musl test passed x87 state across `fork`/`sleep` on QEMU `486` and `pentium`,
-  and both x87 and SSE state on `pentium3`. QEMU `486,-fpu` still boots the
-  integer userland to the shell and never executes x87 state instructions.
+  x87/FXSR state, `exec` resets it, and `schedule` swaps it eagerly. New tasks
+  get an FNINIT template with MXCSR reset to `0x1F80`; the FXSAVE image covers
+  x87, MMX, XMM0-7 and MXCSR. A userland stress (`fputest`) has passed x87,
+  MMX, SSE and SSE2 register state plus MXCSR across `fork`, `sched_yield()`
+  and a blocking `waitpid()` on QEMU `486`, `pentium3` and `qemu32`;
+  `486,-fpu` still boots the integer userland to the shell and never executes
+  x87 state instructions.
 - Signal delivery now carries the Linux i386 `_fpstate_32` (624 bytes): the
   112-byte legacy FPU header plus the 512-byte FXSAVE image on FXSR CPUs, or
   the legacy header built from FNSAVE on older FPUs. `sigcontext.fpstate`
@@ -217,15 +220,24 @@
   kernel now also implements the 32-bit `getgroups32`/`setgroups32`,
   `lchown32`/`fchown32`/`chown32` and `setfsuid32`/`setfsgid32` calls that
   musl selects.  A dedicated identity test passed.
-- Correctness-foundation phase 5.1 is complete: the buddy allocator uses all
-  usable low RAM below the 896 MiB direct-map ceiling (no PAE/highmem; RAM
-  above the ceiling is not managed), with a `MEM_DMA` zone and a 64 KiB ISA
-  bounce-buffer pool; the clocksource is HPET, calibrated TSC, or PIT
-  fallback with unified realtime/monotonic clocks and deadline-based
-  nanosleep; PCI devices are registered with BAR claiming/conflict checks,
-  INTx/PIRQ routing, MSI programming and ISA IRQ/DMA ownership; and
-  `copy_to_user` faults in missing pages and breaks COW mappings.  Details
-  and deferrals are in [After Milestone 1](after-milestone-1.md#51-correctness-foundation-highest-priority).
+- Correctness-foundation phase 5.1 is complete, and the follow-up PAE/highmem
+  work is now also implemented: the real buddy allocator (split/coalesce,
+  DMA/lowmem/highmem zones, refcounts) manages the full E820 usable range,
+  with the boot loader selecting PAE (64-bit page-table entries) on CPUID
+  and legacy two-level paging on 486 CPUs. Pages above the 896 MiB direct map
+  are highmem; a 16-slot fixmap kmap window provides temporary access, and
+  physical page addresses are 64-bit on PAE. The static metadata covers a
+  3,000,000-page span (about 11.4 GiB), and the kernel still ends below the
+  16 MiB ISA DMA boundary; a `MEM_DMA` zone and 64 KiB ISA bounce-buffer pool
+  remain. `mmtest` exercises order 0-10 split/coalesce, refcounts, DMA,
+  highmem kmap, pages above 4 GiB and randomized allocation, and `memstress`
+  exercises large mappings and COW at 1/2 GiB; both pass on the final build.
+  The clocksource is HPET, calibrated TSC, or PIT fallback with unified
+  realtime/monotonic clocks and deadline-based nanosleep; PCI devices are
+  registered with BAR claiming/conflict checks, INTx/PIRQ routing, MSI
+  programming and ISA IRQ/DMA ownership; and `copy_to_user` faults in missing
+  pages and breaks COW mappings.  Details and deferrals are in
+  [After Milestone 1](after-milestone-1.md#51-correctness-foundation-highest-priority).
 - Storage phase 5.2 (storage/filesystem portion) is implemented.  The ATA
   driver uses LBA48 and bus-master DMA with PIO fallback and detects ATAPI
   CD-ROMs (block device 16, `/dev/cd0`); ATAPI reads use bus-master DMA with
@@ -280,8 +292,9 @@ following are non-blocking and remain as follow-up work:
   AML `_PRT` evaluation is not implemented (PIIX/ICH PIRQ routing is the
   fallback).  Shared PCI INTx lines still have one handler in the dispatch
   table.
-- PAE/highmem is deliberately not required: RAM above the 896 MiB direct-map
-  ceiling is not managed.
+- PAE/highmem is implemented, with a static buddy metadata span of 3,000,000
+  pages (about 11.4 GiB); physical RAM above that span is not managed. A
+  non-PAE 486 remains limited to physical RAM below 4 GiB.
 - Storage limits: ISO9660 is basic PVD only (no Joliet, Rock Ridge,
   multi-extent or interleaved files); the floppy driver is 3.5" 1.44 MB
   drives A/B only; FAT has no exFAT, no backup-FSInfo update, no long-name
@@ -307,8 +320,8 @@ following are non-blocking and remain as follow-up work:
 | Subsystem | Present | Material gap |
 | --- | --- | --- |
 | Boot | BIOS MBR, LBA INT 13h + CHS fallback, bootfs single kernel.img (no A/B fallback), BCB v2 CRC, bootctl manager, ELF32 stage 2, E820/E801/AH=88 fallback, v2/initramfs handoff, INT 10h VBE + DISPI fallback | No El Torito, floppy/USB boot, installer/rescue media, or UEFI |
-| CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/FXSR context | No SMP; 486+ only |
-| Memory | E820, 4 KiB paging, buddy/slab, COW, all low RAM to 896 MiB, DMA zone + 64 KiB bounce pool, 3 GiB/1 GiB split | No PAE/highmem; RAM above 896 MiB unmanaged |
+| CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/MMX/SSE/SSE2 context, runtime PAE/legacy paging | No SMP; 486+ only |
+| Memory | E820, 4 KiB paging, real buddy, PAE highmem/kmap, 64-bit physical pages on PAE, slab, COW, DMA zone + 64 KiB bounce pool, 3 GiB/1 GiB split | No swap; metadata span capped at 3,000,000 pages (~11.4 GiB); non-PAE RAM limited to below 4 GiB |
 | Timers | PIT tick at 100 Hz, RTC, HPET/TSC/PIT clocksource, APIC timer infrastructure | LAPIC timer not used as clocksource; no POSIX timers |
 | Interrupts | PIC and I/O APIC, PCI INTx via config/PIRQ, MSI programming, ISA IRQ/DMA ownership, BAR claiming/conflicts | No full AML `_PRT`, MSI-X or ISA PnP; shared INTx single handler |
 | Console/video | VGA text; stage-2 INT 10h VBE BIOS linear mode; DISPI VBE fallback | Real VBE card coverage beyond QEMU not validated |

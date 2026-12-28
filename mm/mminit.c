@@ -1,40 +1,121 @@
 /* ============================================================================
  * Memory Management Initialization
+ *
+ * The buddy allocator manages the complete usable physical range reported by
+ * E820 (up to the metadata span limit; PAE CPUs may use pages above 4 GiB).
+ * Physical pages up to the 896 MiB direct-map ceiling are lowmem; pages above
+ * it are highmem and must be accessed through kmap_page().
  * ============================================================================ */
 
 #include "mm/buddy.h"
 #include "mm/slab.h"
 #include "mm/mm.h"
 #include "mm/vmalloc.h"
+#include "mm/highmem.h"
 #include "mm/dma.h"
 #include "mem.h"
+#include "paging.h"
 #include "lib/printk.h"
+#include "lib/string.h"
 #include "bootinfo.h"
 
 /* External: Linker-provided symbol for end of kernel image */
 extern char kernel_end[];
 
 /* Global memory information */
-uint32_t mem_total_kb = 0;
+uint64_t mem_total_kb = 0;
 uintptr_t mem_first_free_phys = 0;
 uintptr_t mem_direct_map_size = 0;  /* Actual size of direct-mapped region */
+uint64_t mem_managed_end = 0;
 
-/* ============================================================================
- * Memory Management Initialization
- * ============================================================================ */
+static int mm_cmdline_has(const char *needle)
+{
+    const char *s;
+    size_t n = strlen(needle);
+
+    if (!g_boot_info || g_boot_info->magic != BOOT_INFO_MAGIC || n == 0)
+        return 0;
+    s = g_boot_info->cmdline;
+    while (*s) {
+        if (strncmp(s, needle, n) == 0 &&
+            (s[n] == '\0' || s[n] == ' ' || s[n] == '\t'))
+            return 1;
+        s++;
+    }
+    return 0;
+}
+
+static void mm_reserve_e820_holes(void)
+{
+    boot_e820_entry_t sorted[BOOT_INFO_MAX_E820];
+    uint32_t n = 0;
+    uint64_t cursor;
+
+    if (!g_boot_info || g_boot_info->magic != BOOT_INFO_MAGIC)
+        return;
+
+    for (uint32_t i = 0; i < g_boot_info->e820_count; i++) {
+        if (g_boot_info->e820[i].length == 0)
+            continue;
+        sorted[n++] = g_boot_info->e820[i];
+    }
+    /* Sort by base.  E820 is normally ordered, but do not rely on firmware. */
+    for (uint32_t i = 1; i < n; i++) {
+        boot_e820_entry_t key = sorted[i];
+        uint32_t j = i;
+        while (j > 0 && sorted[j - 1].base > key.base) {
+            sorted[j] = sorted[j - 1];
+            j--;
+        }
+        sorted[j] = key;
+    }
+
+    /* Reserve the complement of the usable E820 regions.  This also covers
+     * unlisted PCI/MMIO holes, which matter once PAE manages RAM above a
+     * hole more than 4 GiB (e.g. 3 GiB of low RAM plus RAM above 4 GiB). */
+    cursor = mem_first_free_phys;
+    for (uint32_t i = 0; i < n && cursor < mem_managed_end; i++) {
+        uint64_t start = sorted[i].base;
+        uint64_t end = sorted[i].base + sorted[i].length;
+
+        if (end < start || end <= cursor)
+            continue;
+        if (start > cursor) {
+            uint64_t gap_end = start < mem_managed_end ? start
+                                                        : mem_managed_end;
+            buddy_reserve_range(cursor, gap_end);
+        }
+        if (sorted[i].type != BOOT_E820_USABLE) {
+            uint64_t r_start = start > cursor ? start : cursor;
+            uint64_t r_end = end < mem_managed_end ? end : mem_managed_end;
+            if (r_end > r_start)
+                buddy_reserve_range(r_start, r_end);
+        }
+        if (end > cursor)
+            cursor = end;
+    }
+    if (cursor < mem_managed_end)
+        buddy_reserve_range(cursor, mem_managed_end);
+}
 
 void mm_init(void)
 {
-    printk("\n[MM] Initializing memory management...\n");
-    
-    /* Detect total usable memory: E820 from the boot loader (CMOS only as
-     * a fallback when no boot protocol data is available). */
-    mem_total_kb = mem_detect_kb();
-    uint32_t total_phys = mem_total_kb * 1024;
-    printk("[MM] Detected %u KB (%u MB)\n",
-           mem_total_kb, mem_total_kb / 1024);
+    uint64_t highmem_bytes;
+    uintptr_t direct_map_end_virt;
 
-    /* Calculate first free physical page after kernel */
+    printk("\n[MM] Initializing memory management...\n");
+    printk("[MM] Paging mode: %s\n",
+           paging_use_pae ? "PAE (64-bit entries)"
+                          : "legacy 2-level (32-bit entries)");
+
+    mem_total_kb = mem_detect_kb();
+    mem_managed_end = mem_detect_highest_end();
+    if (mem_managed_end == 0) {
+        printk("[MM] ERROR: no usable physical memory reported\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
+
+    /* Calculate first free physical page after the kernel image. */
     uintptr_t kernel_end_phys = (uintptr_t)kernel_end - KERNEL_VMA;
     mem_first_free_phys = (kernel_end_phys + 0xFFF) & ~0xFFFU;
 
@@ -42,148 +123,145 @@ void mm_init(void)
            (unsigned long)kernel_end_phys, (unsigned long)(uintptr_t)kernel_end);
     printk("[MM] First free page:  phys=0x%08lx\n",
            (unsigned long)mem_first_free_phys);
-    
-    /* CRITICAL: Verify we're not allocating from low memory (below 1MB) */
+
     if (mem_first_free_phys < 0x100000) {
-        printk("[MM] ERROR: Kernel ends below 1MB (0x%08lx)!\n", (unsigned long)mem_first_free_phys);
-        printk("[MM] This would cause buddy allocator to use low memory.\n");
-        printk("[MM] Low memory (0x0-0x100000) is reserved for BIOS/DMA.\n");
-        while(1);  /* Halt - cannot continue safely */
-    }
-    printk("[MM] ✓ Low memory check passed (kernel above 1MB)\n");
-
-    /* Use all usable low RAM below the direct-map ceiling.  This is the
-     * 32-bit kernel's direct map: everything up to KERNEL_DIRECT_MAP_LIMIT
-     * (896 MB) is managed by the page allocator.  RAM above that ceiling is
-     * not managed; highmem/PAE is deliberately not required for the 486+
-     * target matrix and can be revisited as a separate ABI decision. */
-    mem_direct_map_size = total_phys;
-    if (mem_direct_map_size > KERNEL_DIRECT_MAP_LIMIT) {
-        mem_direct_map_size = KERNEL_DIRECT_MAP_LIMIT;
-        printk("[MM] RAM above the 896 MB direct-map ceiling is not managed\n");
-    }
-
-    /* Also cap by detected RAM */
-    if (mem_direct_map_size > total_phys) {
-        mem_direct_map_size = total_phys;
-    }
-    /* The direct map is tracked in whole pages. */
-    mem_direct_map_size &= ~(uintptr_t)0xFFF;
-    if (mem_direct_map_size <= mem_first_free_phys) {
-        printk("[MM] ERROR: not enough RAM for the kernel direct map\n");
+        printk("[MM] ERROR: Kernel ends below 1MB!\n");
         for (;;) __asm__ volatile("cli; hlt");
     }
 
-    uint32_t buddy_mem_kb = (mem_direct_map_size - mem_first_free_phys) / 1024;
-    uintptr_t direct_map_end_virt = KERNEL_VMA + mem_direct_map_size;
+    /* Non-PAE page tables cannot address physical pages above 4 GiB. */
+    if (!paging_use_pae && mem_managed_end > 0x100000000ULL) {
+        mem_managed_end = 0x100000000ULL;
+        printk("[MM] Non-PAE CPU: physical RAM above 4 GiB is not usable\n");
+    }
 
-    printk("\n[MM] Memory Layout (Linux-style):\n");
-    printk("[MM]   Direct-mapped:  0x%08lx-0x%08lx (%u MB)\n",
-           (unsigned long)KERNEL_VMA, (unsigned long)(direct_map_end_virt - 1),
-           mem_direct_map_size / (1024 * 1024));
-    printk("[MM]   ├─ maps phys:   0x00000000-0x%08lx\n",
-           (unsigned long)(mem_direct_map_size - 1));
-    printk("[MM]   ├─ kernel code: 0x%08lx-0x%08lx\n",
-           (unsigned long)KERNEL_VMA, (unsigned long)((uintptr_t)kernel_end - 1));
-    printk("[MM]   └─ buddy pages: 0x%08lx-0x%08lx\n",
-           (unsigned long)(KERNEL_VMA + mem_first_free_phys), (unsigned long)(direct_map_end_virt - 1));
-    printk("[MM]   Reserved high:  0x%08lx-0x%08lx (vmalloc/ioremap)\n",
-           (unsigned long)KERNEL_VMALLOC_BASE, (unsigned long)KERNEL_VMALLOC_END);
-    printk("[MM]   Fixed mappings: 0x%08lx-0xFFFFFFFF (future)\n",
-           (unsigned long)KERNEL_FIXMAP_BASE);
-    
-    printk("\n[MM] Buddy allocator: %u KB (%u MB) from phys 0x%08lx\n",
-           buddy_mem_kb, buddy_mem_kb / 1024, (unsigned long)mem_first_free_phys);
-
-    /* Initialize buddy allocator with direct-mapped region only */
-    buddy_init(mem_first_free_phys, buddy_mem_kb);
-
-    /* E820 describes holes/reserved ranges inside the RAM we manage.
-     * Mark every non-usable range that falls into the managed span as
-     * permanently allocated so the page allocator never hands it out. */
-    if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC) {
-        uint32_t i;
-        for (i = 0; i < g_boot_info->e820_count; i++) {
-            boot_e820_entry_t *e = &g_boot_info->e820[i];
-            uint64_t end;
-            if (e->type == BOOT_E820_USABLE || e->length == 0)
-                continue;
-            end = e->base + e->length;
-            if (e->base >= 0x100000000ULL || end > 0x100000000ULL)
-                continue;
-            if (end <= mem_first_free_phys ||
-                e->base >= (uint64_t)mem_first_free_phys +
-                                 (uint64_t)buddy_mem_kb * 1024)
-                continue;
-            buddy_reserve_range((uintptr_t)e->base, (uintptr_t)end);
+    /* The allocator metadata is statically sized for a 3,000,000-page span
+     * relative to the first free page. */
+    {
+        uint64_t max_end = (uint64_t)mem_first_free_phys +
+                           ((uint64_t)BUDDY_MAX_PAGES << PAGE_SHIFT);
+        if (mem_managed_end > max_end) {
+            printk("[MM] Physical RAM above the %u-page metadata span is ignored\n",
+                   BUDDY_MAX_PAGES);
+            mem_managed_end = max_end;
         }
     }
 
-    /* The raw initramfs is handed off in place below the direct-map limit.
-     * Keep it out of the buddy allocator until a future unpacker consumes it. */
+    printk("[MM] Detected %u MB usable; managed end 0x%08x%08x\n",
+           (uint32_t)(mem_total_kb / 1024),
+           (uint32_t)(mem_managed_end >> 32),
+           (uint32_t)(mem_managed_end & 0xFFFFFFFFu));
+
+    if (mem_managed_end <= mem_first_free_phys) {
+        printk("[MM] ERROR: managed memory ends before the kernel image\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
+
+    /* The direct map is bounded by the 896 MiB direct-map window and by the
+     * actual managed physical end. */
+    if (mem_managed_end > KERNEL_DIRECT_MAP_LIMIT)
+        mem_direct_map_size = KERNEL_DIRECT_MAP_LIMIT;
+    else
+        mem_direct_map_size = (uintptr_t)mem_managed_end;
+    mem_direct_map_size &= ~(uintptr_t)0xFFF;
+
+    if (mem_direct_map_size <= mem_first_free_phys) {
+        printk("[MM] ERROR: not enough lowmem for the direct map\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
+
+    highmem_bytes = mem_managed_end - mem_direct_map_size;
+    direct_map_end_virt = KERNEL_VMA + mem_direct_map_size;
+
+    printk("\n[MM] Memory Layout (PAE/highmem-capable):\n");
+    printk("[MM]   Direct-mapped:  0x%08lx-0x%08lx (%u MB)\n",
+           (unsigned long)KERNEL_VMA, (unsigned long)(direct_map_end_virt - 1),
+           mem_direct_map_size / (1024 * 1024));
+    printk("[MM]   Lowmem phys:    0x00000000-0x%08lx\n",
+           (unsigned long)(mem_direct_map_size - 1));
+    if (highmem_bytes) {
+        printk("[MM]   Highmem phys:   0x%08lx-0x%08x%08x (%u MB)\n",
+               (unsigned long)mem_direct_map_size,
+               (uint32_t)((mem_managed_end - 1) >> 32),
+               (uint32_t)((mem_managed_end - 1) & 0xFFFFFFFFu),
+               (uint32_t)(highmem_bytes / (1024 * 1024)));
+    } else {
+        printk("[MM]   Highmem:         none\n");
+    }
+    printk("[MM]   Kernel code:     0x%08lx-0x%08lx\n",
+           (unsigned long)KERNEL_VMA, (unsigned long)((uintptr_t)kernel_end - 1));
+    printk("[MM]   Vmalloc region:  0x%08lx-0x%08lx\n",
+           (unsigned long)KERNEL_VMALLOC_BASE, (unsigned long)KERNEL_VMALLOC_END);
+    printk("[MM]   Fixmap kmap:     0x%08lx-0x%08lx\n",
+           (unsigned long)KERNEL_FIXMAP_BASE,
+           (unsigned long)(KERNEL_FIXMAP_BASE + 16 * PAGE_SIZE - 1));
+
+    buddy_init(mem_first_free_phys, mem_managed_end, mem_direct_map_size);
+
+    /* Reserve E820 holes and the handoff initramfs range. */
+    mm_reserve_e820_holes();
+
     if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC &&
         g_boot_info->version >= 2 && g_boot_info->initramfs_size) {
         uint64_t start = g_boot_info->initramfs_addr;
         uint64_t end = start + g_boot_info->initramfs_size;
-        if (start >= mem_first_free_phys &&
-            end <= (uint64_t)mem_first_free_phys +
-                       (uint64_t)buddy_mem_kb * 1024) {
-            buddy_reserve_range((uintptr_t)start, (uintptr_t)end);
+        if (start >= mem_first_free_phys && start < mem_managed_end) {
+            if (end > mem_managed_end)
+                end = mem_managed_end;
+            buddy_reserve_range(start, end);
             printk("[MM] initramfs reserved: phys 0x%08lx-0x%08lx (%u bytes)\n",
                    (unsigned long)start, (unsigned long)(end - 1),
                    g_boot_info->initramfs_size);
         }
     }
-    
-    /* CRITICAL: Invalidate page table entries beyond direct-map region
-     * boot.s mapped full 1GB (0x0-0x3FFFFFFF → 0xC0000000-0xFFFFFFFF)
-     * but we only want to use what we calculated above.
-     * This prevents accidental access to unmapped memory and prepares
-     * the upper region (0xF8000000+) for future vmalloc/ioremap */
-    
+
+    buddy_finalize();
+
+    printk("\n[MM] Buddy: %u usable pages, %u free "
+           "(per-zone spans below include reserved holes)\n",
+           buddy_total_pages(), buddy_free_pages());
+    printk("[MM]   DMA:    %u/%u pages (%u MB)\n",
+           buddy_free_dma_pages(), buddy_dma_pages(),
+           (buddy_dma_pages() * PAGE_SIZE) / (1024 * 1024));
+    printk("[MM]   Lowmem: %u/%u pages\n",
+           buddy_free_lowmem_pages(), buddy_lowmem_pages());
+    printk("[MM]   Highmem:%u/%u pages (%u MB)\n",
+           buddy_free_highmem_pages(), buddy_highmem_pages(),
+           (uint32_t)(((uint64_t)buddy_highmem_pages() * PAGE_SIZE) /
+                      (1024 * 1024)));
+
+    /* Keep only the direct map; vmalloc, ioremap and kmap page tables are
+     * installed on demand from here on. */
     printk("\n[MM] Updating page tables:\n");
     printk("[MM]   Keeping mapped:   0x%08lx-0x%08lx (%u MB)\n",
            (unsigned long)KERNEL_VMA, (unsigned long)(direct_map_end_virt - 1),
            mem_direct_map_size / (1024 * 1024));
-    
-    /* Unmap everything from end of direct-map to end of address space
-     * This includes both the gap and the vmalloc region */
+
     if (direct_map_end_virt < 0xFFFFFFFF) {
-        printk("[MM]   Invalidating:     0x%08lx-0xFFFFFFFF\n", (unsigned long)direct_map_end_virt);
-        
-        /* Unmap in chunks to avoid overflow issues */
         uintptr_t chunk_start = direct_map_end_virt;
         uintptr_t chunk_end;
-        
-        while (chunk_start < 0xFFFFF000) {  /* Stop before last page */
-            chunk_end = chunk_start + 0x10000000;  /* 256 MB chunks */
-            if (chunk_end > 0xFFFFF000 || chunk_end < chunk_start) {
-                chunk_end = 0xFFFFF000;  /* Last chunk before final page */
-            }
+
+        while (chunk_start < 0xFFFFF000) {
+            chunk_end = chunk_start + 0x10000000;
+            if (chunk_end > 0xFFFFF000 || chunk_end < chunk_start)
+                chunk_end = 0xFFFFF000;
             unmap_range(chunk_start, chunk_end);
             chunk_start = chunk_end;
         }
-        
-        /* Handle the last page specially (0xFFFFF000-0xFFFFFFFF) */
         unmap_page(0xFFFFF000);
-        printk("[MM]   Unmapped last page: 0xFFFFF000\n");
     }
-    
-    /* Verify page table state */
-    /* End address must not wrap: KERNEL_VMA + 1 GiB is 0 in 32 bits.  Count
-     * up to the last page below 4 GiB (the final page is unmapped above). */
+
     uint32_t mapped = count_mapped_pages(KERNEL_VMA, 0xFFFFF000U);
     printk("[MM]   Verified mapped:  %u pages (%u MB)\n",
            mapped, (mapped * PAGE_SIZE) / (1024 * 1024));
-    
-    /* Initialize slab allocator */
-    slab_init();
-    
-    /* Initialize vmalloc/ioremap subsystem */
-    vmalloc_init();
 
-    /* Reserve the ISA DMA bounce-buffer pool before any driver runs. */
+    slab_init();
+    vmalloc_init();
+    highmem_init();
     dma_pool_init();
-    
+
+    if (mm_cmdline_has("mmtest"))
+        buddy_selftest();
+
     printk("[MM] Memory management initialized\n\n");
 }

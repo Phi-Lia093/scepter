@@ -876,34 +876,56 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     task->mm.brk_start  = img.brk_start;
     task->mm.brk_end    = img.brk_start;
     
-    /* Allocate new user stack (2 pages: [0xBFFFE000, 0xC0000000)).
-     * The top page holds the argc/argv/envp block; the lower page gives
-     * the new program immediate stack room before demand-paging grows. */
-    void *stack_pages = page_alloc(2 * PAGE_SIZE);
-    if (!stack_pages) {
+    /* Allocate two independent lowmem stack pages (the top page holds the
+     * argc/argv/envp block; the lower page gives immediate stack room). */
+    uint32_t stack_vaddr = USER_STACK_TOP - 2 * PAGE_SIZE;
+    void *stack_lo = page_alloc(PAGE_SIZE);
+    void *stack_hi = page_alloc(PAGE_SIZE);
+    void *stack_tmp = page_alloc(2 * PAGE_SIZE);
+    if (!stack_lo || !stack_hi || !stack_tmp) {
+        if (stack_lo) page_free(stack_lo);
+        if (stack_hi) page_free(stack_hi);
+        if (stack_tmp) page_free(stack_tmp);
         printk("[EXEC] Failed to allocate stack pages\n");
         return -ENOMEM;
     }
-    
-    uint32_t stack_vaddr = USER_STACK_TOP - 2 * PAGE_SIZE;
-    uint32_t stack_phys = VIRT_TO_PHYS((uintptr_t)stack_pages);
-    
-    mmu_map_user(task, stack_vaddr, stack_phys, 0x7);
-    mmu_map_user(task, stack_vaddr + PAGE_SIZE, stack_phys + PAGE_SIZE, 0x7);
-    
+    memset(stack_tmp, 0, 2 * PAGE_SIZE);
+
+    /* Build the argc/argv/envp block into a temporary contiguous buffer. */
+    uintptr_t user_esp;
+    if (setup_initial_stack(stack_tmp, stack_vaddr, &argv, &envp,
+                            task, &img, &user_esp) < 0) {
+        page_free(stack_lo);
+        page_free(stack_hi);
+        page_free(stack_tmp);
+        printk("[EXEC] Initial stack too small for argv/envp\n");
+        return -E2BIG;
+    }
+
+    if (mmu_map_user(task, stack_vaddr, VIRT_TO_PHYS((uintptr_t)stack_lo),
+                     0x7) < 0) {
+        page_free(stack_lo);
+        page_free(stack_hi);
+        page_free(stack_tmp);
+        return -ENOMEM;
+    }
+    if (mmu_map_user(task, stack_vaddr + PAGE_SIZE,
+                     VIRT_TO_PHYS((uintptr_t)stack_hi), 0x7) < 0) {
+        mmu_unmap_user_range(task, stack_vaddr, stack_vaddr + PAGE_SIZE);
+        page_free(stack_lo);
+        page_free(stack_hi);
+        page_free(stack_tmp);
+        return -ENOMEM;
+    }
+    memcpy(stack_lo, stack_tmp, PAGE_SIZE);
+    memcpy(stack_hi, (char *)stack_tmp + PAGE_SIZE, PAGE_SIZE);
+    page_free(stack_tmp);
+
     /* Create stack VMA */
     vma_t *stack_vma = vma_create(task->mm.stack_start, task->mm.stack_end,
                                    VM_READ | VM_WRITE | VM_GROWSDOWN, VMA_STACK);
     if (stack_vma) {
         vma_insert(task, stack_vma);
-    }
-    
-    /* Build the argc/argv/envp block on the new stack and jump to userspace */
-    uintptr_t user_esp;
-    if (setup_initial_stack(stack_pages, stack_vaddr, &argv, &envp,
-                            task, &img, &user_esp) < 0) {
-        printk("[EXEC] Initial stack too small for argv/envp\n");
-        return -E2BIG;
     }
 
     /* Close every fd marked FD_CLOEXEC (POSIX exec semantics). */

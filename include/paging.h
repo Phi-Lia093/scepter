@@ -7,122 +7,106 @@
 struct task_struct;
 
 /* =========================================================================
- * Paging / address-space API – i386 interface.
+ * Paging / address-space API - i386 interface.
  *
- * Defines the kernel address-space layout, the phys<->virt translation
- * helpers, and the page-table manipulation primitives.  This is the
- * i386 two-level paging implementation (kernel/paging.c).
+ * Runtime-selectable paging: PAE (3-level, 64-bit entries) on CPUs that
+ * advertise PAE, and classic two-level 32-bit paging on 486-class CPUs.
+ * Kernel code chooses the path through paging_use_pae; the task mmu_state
+ * contains storage for both layouts.
  * ========================================================================= */
 
 /* Page size: 4 KB */
 #define PAGE_SIZE  4096
 
-/* Kernel address-space layout (Linux-style, higher-half) */
+/* Kernel address-space layout (higher-half, 3 GiB user / 1 GiB kernel). */
 #define KERNEL_VMA              0xC0000000U  /* Kernel virtual base */
-#define KERNEL_DIRECT_MAP_LIMIT 0x38000000U  /* 896 MB physical limit */
-#define KERNEL_VMALLOC_BASE     0xF8000000U  /* vmalloc region start (reserved) */
+#define KERNEL_DIRECT_MAP_LIMIT 0x38000000U  /* 896 MB direct-map ceiling */
+#define KERNEL_VMALLOC_BASE     0xF8000000U  /* vmalloc region start */
 #define KERNEL_VMALLOC_END      0xFFBFFFFFU  /* vmalloc region end (128 MB) */
-#define KERNEL_FIXMAP_BASE      0xFFC00000U  /* Fixed mappings (4 MB, future) */
+#define KERNEL_FIXMAP_BASE      0xFFC00000U  /* Fixed mappings / kmap pool */
 
-/* Helper macros for address conversion */
+/* Helper macros for the directly-mapped lowmem range. */
 #define PHYS_TO_VIRT(phys)  ((void*)((uint32_t)(phys) + KERNEL_VMA))
 #define VIRT_TO_PHYS(virt)  ((uint32_t)(virt) - KERNEL_VMA)
 
-/* Boot page directory / tables (defined in kernel/boot.s) */
+/* Set by the boot loader after CPUID PAE detection. */
+extern uint32_t paging_use_pae;
+
+/* Boot page tables (defined in kernel/boot.s).  boot_page_directory is the
+ * non-PAE page directory or the PAE kernel page directory. */
 extern uint32_t boot_page_directory[];
 extern uint32_t boot_page_tables[];
+extern uint64_t boot_pae_pdpt[4];
 
 /**
- * kernel_pgdir - Virtual address of the boot (kernel) page directory.
- */
-uint32_t *kernel_pgdir(void);
-
-/**
- * kernel_pgdir_phys - Physical address (CR3 value) of the boot page
- * directory.  Used as the kernel task's CR3 and to switch to kernel page
- * tables while tearing down a user address space.
+ * kernel_pgdir_phys - Physical address (CR3 value) of the boot/kernel page
+ * table in the active paging mode.
  */
 uint32_t kernel_pgdir_phys(void);
-
-/* =========================================================================
- * Page Table Entry Access
- * ========================================================================= */
-
-/**
- * Get the Page Table Entry (PTE) for a virtual address.
- * @return Pointer to PTE, or NULL if page table not present
- */
-uint32_t* get_pte(uintptr_t virt_addr);
 
 /* =========================================================================
  * Page Mapping Operations
  * ========================================================================= */
 
 /**
- * Map a physical page to a virtual page in a specific page directory.
- * @param pgdir Page directory to map in (NULL = current/boot)
+ * Map a physical page to a kernel virtual page (PAE or non-PAE).
+ * @param pgdir Reserved; pass NULL for kernel mappings.
  * @return 0 on success, -1 on error
  */
-int map_page(void *pgdir, uintptr_t virt_addr, uintptr_t phys_addr, uint32_t flags);
+int map_page(void *pgdir, uintptr_t virt_addr, uint64_t phys_addr,
+             uint32_t flags);
 
-/**
- * Invalidate (unmap) a single virtual page.
- */
+/** Invalidate (unmap) a single kernel virtual page. */
 void unmap_page(uintptr_t virt_addr);
 
-/**
- * Invalidate (unmap) a range of virtual pages.
- */
+/** Invalidate (unmap) a range of virtual pages. */
 void unmap_range(uintptr_t virt_start, uintptr_t virt_end);
 
-/**
- * Flush the entire TLB.
- */
+/** Flush the entire TLB. */
 void flush_tlb(void);
 
-/**
- * Count mapped pages in a virtual address range.
- */
+/** Count mapped pages in a virtual address range. */
 uint32_t count_mapped_pages(uintptr_t virt_start, uintptr_t virt_end);
-
-/* =========================================================================
- * Page Directory Management
- * ========================================================================= */
-
-/**
- * Create a new user page directory with kernel mappings (supervisor-only).
- * @return Physical address of new page directory, or NULL on error
- */
-void *create_user_pgdir(void);
 
 /* =========================================================================
  * Per-process address space (mmu_state) API
  *
  * Every task embeds an mmu_state_t (mm_struct_t.mmu).  The kernel
  * (sched/process/spawn/pagefault/vma/syscall) manipulates a task's user
- * mappings through these functions; the page-table format is i386
- * two-level paging.
+ * mappings through these functions.
  * ========================================================================= */
 
 /** Initialize the task's MMU state (zero user half, map kernel half). */
 void mmu_init(struct task_struct *task);
 
 /** Free all physical pages mapped in [start, end) of the task's user space. */
-void mmu_free_user_pages(struct task_struct *task, uintptr_t start, uintptr_t end);
+void mmu_free_user_pages(struct task_struct *task, uintptr_t start,
+                         uintptr_t end);
 
 /** Free all user page tables and clear the user half of the page directory. */
 void mmu_free_user_tables(struct task_struct *task);
 void mmu_free_pgd(struct task_struct *task);
 
 /**
- * Duplicate the parent's user address space into the child (eager copy:
- * every present user page is copied).  Used by fork().
+ * Duplicate the parent's user address space into the child.
  * @return 0 on success, -1 on out-of-memory
  */
 int mmu_copy_user(struct task_struct *parent, struct task_struct *child);
 
 /** Map one user page in the task's address space. */
-int mmu_map_user(struct task_struct *task, uintptr_t vaddr, uintptr_t phys, uint32_t flags);
+int mmu_map_user(struct task_struct *task, uintptr_t vaddr, uint64_t phys,
+                 uint32_t flags);
+
+/**
+ * Look up a user PTE.
+ * @return 1 if present (phys/flags set), 0 if not present, -1 on bad args.
+ */
+int mmu_user_lookup(struct task_struct *task, uintptr_t vaddr,
+                    uint64_t *phys_out, uint32_t *flags_out);
+
+/** Update an already-present user PTE (physical address and flags). */
+int mmu_user_update(struct task_struct *task, uintptr_t vaddr,
+                    uint64_t phys, uint32_t flags);
 
 /** Physical address (CR3 value) of the task's page directory. */
 uint32_t mmu_get_pgd_phys(struct task_struct *task);
@@ -131,9 +115,11 @@ uint32_t mmu_get_pgd_phys(struct task_struct *task);
 int mmu_user_present(struct task_struct *task, uintptr_t vaddr);
 
 /** Set/clear write permission on one already-present user page (mprotect). */
-void mmu_set_user_writable(struct task_struct *task, uintptr_t vaddr, int writable);
+void mmu_set_user_writable(struct task_struct *task, uintptr_t vaddr,
+                           int writable);
 
 /** Clear (unmap) user PTEs in [start, end) and invalidate the TLB. */
-void mmu_unmap_user_range(struct task_struct *task, uintptr_t start, uintptr_t end);
+void mmu_unmap_user_range(struct task_struct *task, uintptr_t start,
+                          uintptr_t end);
 
 #endif /* ARCH_PAGING_H */

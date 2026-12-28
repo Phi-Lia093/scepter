@@ -191,11 +191,6 @@ volatile uint32_t kernel_page_table;
  * i386 CPU / paging interface (see cpu.h / paging.h)
  * ========================================================================= */
 
-uint32_t *kernel_pgdir(void)
-{
-    return boot_page_directory;
-}
-
 uint32_t kernel_pgdir_phys(void)
 {
     return kernel_page_table;
