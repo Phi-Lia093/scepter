@@ -60,6 +60,10 @@ void pic_enable_irq(uint8_t irq)
         uint8_t mask = inb(PIC2_DATA);
         mask &= (uint8_t)~(1u << (irq - 8));
         outb(PIC2_DATA, mask);
+        /* Unmask the master's cascade line so slave IRQs are delivered. */
+        mask = inb(PIC1_DATA);
+        mask &= (uint8_t)~(1u << 2);
+        outb(PIC1_DATA, mask);
     }
 }
 

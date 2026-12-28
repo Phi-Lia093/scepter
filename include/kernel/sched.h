@@ -52,6 +52,7 @@ typedef struct mm_struct {
     list_head_t vma_list;      /* List of all VMAs */
     uintptr_t mmap_base;        /* Start of mmap region (0x40000000) */
     uintptr_t mmap_end;         /* End of mmap region (0xBF000000) */
+    uint32_t mlock_future;      /* MCL_FUTURE: new mappings are VM_LOCKED */
 } mm_struct_t;
 
 /* =========================================================================

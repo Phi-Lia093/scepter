@@ -14,6 +14,7 @@
 #include "linux/time.h"
 #include "mm/vma.h"
 #include "mm/buddy.h"
+#include "mm/pagefault.h"
 #include "paging.h"
 #include "mm/slab.h"
 #include "fs/fs.h"
@@ -537,8 +538,10 @@ static int sys_brk(uint32_t addr)
     
     /* Create heap VMA if it doesn't exist */
     if (!heap_vma) {
-        heap_vma = vma_create(task->mm.brk_start, addr, 
-                              VM_READ | VM_WRITE, VMA_HEAP);
+        heap_vma = vma_create(task->mm.brk_start, addr,
+                              VM_READ | VM_WRITE |
+                              (task->mm.mlock_future ? VM_LOCKED : 0),
+                              VMA_HEAP);
         if (!heap_vma) {
             return -ENOMEM;
         }
@@ -548,6 +551,8 @@ static int sys_brk(uint32_t addr)
         if (vma_expand(heap_vma, addr) < 0) {
             return -ENOMEM;
         }
+        if (task->mm.mlock_future)
+            heap_vma->vm_flags |= VM_LOCKED;
     }
     
     /* Update brk_end */
@@ -645,7 +650,8 @@ static int mm_protect_range(task_struct_t *task, uint32_t start, uint32_t end,
         }
 
         vma->vm_flags = (vma->vm_flags &
-                         (VM_SHARED | VM_GROWSDOWN | VM_IO)) | vm_flags;
+                         (VM_SHARED | VM_GROWSDOWN | VM_IO | VM_LOCKED)) |
+                        vm_flags;
         for (uint32_t a = vma->vm_start; a < vma->vm_end; a += 0x1000) {
             if (mmu_user_present(task, a))
                 mmu_set_user_writable(task, a,
@@ -707,6 +713,7 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
     if (prot & LINUX_PROT_EXEC)  vm_flags |= VM_EXEC;
     if (flags & LINUX_MAP_SHARED) vm_flags |= VM_SHARED;
     if (flags & LINUX_MAP_GROWSDOWN) vm_flags |= VM_GROWSDOWN;
+    if (flags & LINUX_MAP_LOCKED) vm_flags |= VM_LOCKED;
 
     vma_t *vma = vma_create(map_addr, map_addr + page_len, vm_flags,
                             VMA_MMAP);
@@ -738,7 +745,21 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
 
     vma_insert(task, vma);
 
-    /* Pages will be allocated on-demand via the page fault handler. */
+    if (task->mm.mlock_future)
+        vma->vm_flags |= VM_LOCKED;
+
+    if (flags & LINUX_MAP_LOCKED) {
+        for (uintptr_t a = map_addr; a < map_addr + page_len;
+             a += PAGE_SIZE) {
+            if (mm_fault_in_page((uint32_t)a) < 0) {
+                mm_unmap_range(task, map_addr, map_addr + page_len);
+                return -ENOMEM;
+            }
+        }
+        vma->vm_flags |= VM_LOCKED;
+    }
+
+    /* Other pages are allocated on-demand via the page fault handler. */
     return (int)map_addr;
 }
 
@@ -3161,26 +3182,138 @@ int sys_fchown(int fd, uint32_t uid, uint32_t gid)
  * Memory locking / barriers / cpu
  * ============================================================================ */
 
+static int mm_lock_vma(task_struct_t *task, vma_t *vma, int lock)
+{
+    if (lock) {
+        for (uintptr_t p = vma->vm_start; p < vma->vm_end; p += PAGE_SIZE) {
+            if (mm_fault_in_page((uint32_t)p) < 0)
+                return -ENOMEM;
+        }
+        vma->vm_flags |= VM_LOCKED;
+    } else {
+        vma->vm_flags &= ~VM_LOCKED;
+    }
+    return 0;
+}
+
+static int mm_lock_range(task_struct_t *task, uintptr_t start, uintptr_t end,
+                         int lock)
+{
+    uintptr_t a;
+
+    if (!task)
+        return -EINVAL;
+    if (start >= end)
+        return 0;
+
+    /* mlock() requires the whole range to be mapped. */
+    if (lock) {
+        a = start;
+        while (a < end) {
+            vma_t *v = vma_find(task, a);
+            if (!v || a < v->vm_start || a >= v->vm_end)
+                return -ENOMEM;
+            if (v->vm_end > end)
+                break;
+            a = v->vm_end;
+        }
+    }
+
+    a = start;
+    while (a < end) {
+        vma_t *v = vma_find(task, a);
+
+        if (!v) {
+            if (lock)
+                return -ENOMEM;
+            a += PAGE_SIZE;
+            continue;
+        }
+        if (a < v->vm_start) {
+            if (lock)
+                return -ENOMEM;
+            a = v->vm_start;
+            continue;
+        }
+        if (v->vm_start < a) {
+            if (vma_split_at(task, v, a) < 0)
+                return -ENOMEM;
+            v = vma_find(task, a);
+            if (!v)
+                return -ENOMEM;
+        }
+        if (v->vm_end > end) {
+            if (vma_split_at(task, v, end) < 0)
+                return -ENOMEM;
+        }
+        if (mm_lock_vma(task, v, lock) < 0)
+            return -ENOMEM;
+        a = v->vm_end;
+    }
+    return 0;
+}
+
+static int mm_lock_user_range(uint32_t addr, size_t len, int lock)
+{
+    uint64_t end64;
+    uintptr_t start, end;
+
+    if (len == 0)
+        return 0;
+    end64 = (uint64_t)addr + (uint64_t)len;
+    if (end64 < addr || end64 > USER_STACK_TOP)
+        return -ENOMEM;
+    start = (uintptr_t)addr & ~(uintptr_t)0xFFF;
+    end = (uintptr_t)((end64 + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1));
+    if (end > USER_STACK_TOP)
+        end = USER_STACK_TOP;
+    return mm_lock_range(current, start, end, lock);
+}
+
 int sys_mlock(uint32_t addr, size_t len)
 {
-    (void)addr; (void)len;
-    return 0;   /* no swap: pages are never evicted */
+    return mm_lock_user_range(addr, len, 1);
 }
 
 int sys_munlock(uint32_t addr, size_t len)
 {
-    (void)addr; (void)len;
-    return 0;
+    return mm_lock_user_range(addr, len, 0);
 }
 
 int sys_mlockall(int flags)
 {
-    (void)flags;
+    task_struct_t *task = current;
+
+    if (!task)
+        return -EINVAL;
+    if (flags & ~(LINUX_MCL_CURRENT | LINUX_MCL_FUTURE))
+        return -EINVAL;
+
+    if (flags & LINUX_MCL_CURRENT) {
+        list_head_t *pos;
+        list_for_each(pos, &task->mm.vma_list) {
+            vma_t *vma = list_entry(pos, vma_t, list);
+            if (mm_lock_vma(task, vma, 1) < 0)
+                return -ENOMEM;
+        }
+    }
+    if (flags & LINUX_MCL_FUTURE)
+        task->mm.mlock_future = 1;
     return 0;
 }
 
 int sys_munlockall(void)
 {
+    task_struct_t *task = current;
+    list_head_t *pos;
+
+    if (!task)
+        return -EINVAL;
+    list_for_each(pos, &task->mm.vma_list) {
+        vma_t *vma = list_entry(pos, vma_t, list);
+        vma->vm_flags &= ~VM_LOCKED;
+    }
+    task->mm.mlock_future = 0;
     return 0;
 }
 

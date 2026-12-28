@@ -4,6 +4,7 @@
 #include "driver/block/floppy.h"
 #include "driver/block/ahci.h"
 #include "driver/block/part_mbr.h"
+#include "mm/slab.h"
 #include "lib/string.h"
 #include "lib/printk.h"
 #include <stdint.h>
@@ -12,18 +13,17 @@
 /* =========================================================================
  * Block device registry
  *
- * Uses a static fixed-size array so registration is allocation-free.
+ * Dynamic list: there is no fixed 32-device table.  Registration happens
+ * after mm_init(), so kalloc() is available.
  * ========================================================================= */
 
-#define MAX_BLOCK_DEVICES 32
-
-typedef struct {
+typedef struct block_device {
     int         prim_id;
     block_ops_t ops;
-    int         in_use;
+    struct block_device *next;
 } block_device_t;
 
-static block_device_t block_devices[MAX_BLOCK_DEVICES];
+static block_device_t *block_devices;
 
 /* -------------------------------------------------------------------------
  * Internal lookup
@@ -31,9 +31,9 @@ static block_device_t block_devices[MAX_BLOCK_DEVICES];
 
 static block_device_t *find_block_device(int prim_id)
 {
-    for (int i = 0; i < MAX_BLOCK_DEVICES; i++) {
-        if (block_devices[i].in_use && block_devices[i].prim_id == prim_id)
-            return &block_devices[i];
+    for (block_device_t *d = block_devices; d; d = d->next) {
+        if (d->prim_id == prim_id)
+            return d;
     }
     return NULL;
 }
@@ -50,15 +50,15 @@ int register_block_device(int prim_id, block_ops_t *ops)
     if (find_block_device(prim_id))
         return -1;   /* already registered */
 
-    for (int i = 0; i < MAX_BLOCK_DEVICES; i++) {
-        if (!block_devices[i].in_use) {
-            block_devices[i].prim_id = prim_id;
-            block_devices[i].ops    = *ops;
-            block_devices[i].in_use = 1;
-            return 0;
-        }
-    }
-    return -1;   /* table full */
+    block_device_t *dev = (block_device_t *)kalloc(sizeof(*dev));
+    if (!dev)
+        return -1;
+    memset(dev, 0, sizeof(*dev));
+    dev->prim_id = prim_id;
+    dev->ops = *ops;
+    dev->next = block_devices;
+    block_devices = dev;
+    return 0;
 }
 
 int block_get_ids(int *ids, int max)
@@ -66,9 +66,8 @@ int block_get_ids(int *ids, int max)
     int n = 0;
     if (!ids)
         return 0;
-    for (int i = 0; i < MAX_BLOCK_DEVICES && n < max; i++)
-        if (block_devices[i].in_use)
-            ids[n++] = block_devices[i].prim_id;
+    for (block_device_t *d = block_devices; d && n < max; d = d->next)
+        ids[n++] = d->prim_id;
     return n;
 }
 

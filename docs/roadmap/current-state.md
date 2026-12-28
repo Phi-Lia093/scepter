@@ -226,17 +226,21 @@
   with the boot loader selecting PAE (64-bit page-table entries) on CPUID
   and legacy two-level paging on 486 CPUs. Pages above the 896 MiB direct map
   are highmem; a 16-slot fixmap kmap window provides temporary access, and
-  physical page addresses are 64-bit on PAE. The static metadata covers a
-  3,000,000-page span (about 11.4 GiB), and the kernel still ends below the
-  16 MiB ISA DMA boundary; a `MEM_DMA` zone and 64 KiB ISA bounce-buffer pool
-  remain. `mmtest` exercises order 0-10 split/coalesce, refcounts, DMA,
-  highmem kmap, pages above 4 GiB and randomized allocation, and `memstress`
-  exercises large mappings and COW at 1/2 GiB; both pass on the final build.
-  The clocksource is HPET, calibrated TSC, or PIT fallback with unified
-  realtime/monotonic clocks and deadline-based nanosleep; PCI devices are
-  registered with BAR claiming/conflict checks, INTx/PIRQ routing, MSI
-  programming and ISA IRQ/DMA ownership; and `copy_to_user` faults in missing
-  pages and breaks COW mappings.  Details and deferrals are in
+  physical page addresses are 64-bit on PAE up to the 64 GiB PAE limit. Buddy
+  metadata is allocated dynamically at boot from lowmem (not from the kernel
+  image), and the kernel ends near 3.6 MiB; a `MEM_DMA` zone and 64 KiB ISA
+  bounce-buffer pool remain. `mmtest` exercises order 0-10 split/coalesce,
+  refcounts, DMA, highmem kmap, pages above 4 GiB, the computed 64 GiB
+  metadata size and randomized allocation; `memstress` exercises large
+  mappings and COW at 1/2 GiB. The scheduler tick source is now selected in
+  priority order LAPIC timer > HPET timer 1 > PIT; the clocksource is HPET,
+  calibrated TSC, or PIT fallback with unified realtime/monotonic clocks and
+  deadline-based nanosleep. `mlock`/`munlock`/`mlockall` and `MAP_LOCKED`
+  now fault and track locked VMAs, and block/char registries are dynamic
+  lists rather than 32-entry tables. PCI devices are registered with BAR
+  claiming/conflict checks, INTx/PIRQ routing, MSI programming and ISA
+  IRQ/DMA ownership; and `copy_to_user` faults in missing pages and breaks COW
+  mappings.  Details and deferrals are in
   [After Milestone 1](after-milestone-1.md#51-correctness-foundation-highest-priority).
 - Storage phase 5.2 (storage/filesystem portion) is implemented.  The ATA
   driver uses LBA48 and bus-master DMA with PIO fallback and detects ATAPI
@@ -287,14 +291,13 @@ following are non-blocking and remain as follow-up work:
   validation and reacquisition.
 - Some less-common Linux syscalls and the socket/thread/session subsystems
   remain unimplemented.
-- The periodic scheduler tick is still the PIT IRQ; the LAPIC timer is not
-  used as a clocksource (it stays part of the APIC/SMP work), and full ACPI
-  AML `_PRT` evaluation is not implemented (PIIX/ICH PIRQ routing is the
-  fallback).  Shared PCI INTx lines still have one handler in the dispatch
-  table.
-- PAE/highmem is implemented, with a static buddy metadata span of 3,000,000
-  pages (about 11.4 GiB); physical RAM above that span is not managed. A
-  non-PAE 486 remains limited to physical RAM below 4 GiB.
+- The scheduler tick source is selected as LAPIC timer > HPET timer > PIT;
+  full ACPI AML `_PRT` evaluation is still not implemented (PIIX/ICH PIRQ
+  routing is the fallback), and shared PCI INTx lines still have one handler
+  in the dispatch table.
+- PAE/highmem is implemented up to the 64 GiB physical address limit with
+  dynamic buddy metadata. A non-PAE 486 remains limited to physical RAM below
+  4 GiB. RLIMIT_MEMLOCK is not charged for locked pages.
 - Storage limits: ISO9660 is basic PVD only (no Joliet, Rock Ridge,
   multi-extent or interleaved files); the floppy driver is 3.5" 1.44 MB
   drives A/B only; FAT has no exFAT, no backup-FSInfo update, no long-name
@@ -321,8 +324,8 @@ following are non-blocking and remain as follow-up work:
 | --- | --- | --- |
 | Boot | BIOS MBR, LBA INT 13h + CHS fallback, bootfs single kernel.img (no A/B fallback), BCB v2 CRC, bootctl manager, ELF32 stage 2, E820/E801/AH=88 fallback, v2/initramfs handoff, INT 10h VBE + DISPI fallback | No El Torito, floppy/USB boot, installer/rescue media, or UEFI |
 | CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/MMX/SSE/SSE2 context, runtime PAE/legacy paging | No SMP; 486+ only |
-| Memory | E820, 4 KiB paging, real buddy, PAE highmem/kmap, 64-bit physical pages on PAE, slab, COW, DMA zone + 64 KiB bounce pool, 3 GiB/1 GiB split | No swap; metadata span capped at 3,000,000 pages (~11.4 GiB); non-PAE RAM limited to below 4 GiB |
-| Timers | PIT tick at 100 Hz, RTC, HPET/TSC/PIT clocksource, APIC timer infrastructure | LAPIC timer not used as clocksource; no POSIX timers |
+| Memory | E820, 4 KiB paging, real buddy with dynamic metadata, PAE highmem/kmap, 64-bit physical pages, slab, COW, mlock/mlockall, DMA zone + 64 KiB bounce pool, 3 GiB/1 GiB split | No swap; PAE limited to 64 GiB physical addresses; non-PAE RAM limited to below 4 GiB; no RLIMIT_MEMLOCK charging |
+| Timers | LAPIC timer/HPET timer 1/PIT scheduler tick priority, PIT counter, RTC, HPET/TSC/PIT clocksource, interval timers | No POSIX timer devices; no SMP per-CPU tick distribution |
 | Interrupts | PIC and I/O APIC, PCI INTx via config/PIRQ, MSI programming, ISA IRQ/DMA ownership, BAR claiming/conflicts | No full AML `_PRT`, MSI-X or ISA PnP; shared INTx single handler |
 | Console/video | VGA text; stage-2 INT 10h VBE BIOS linear mode; DISPI VBE fallback | Real VBE card coverage beyond QEMU not validated |
 | Input | PS/2 keyboard and mouse, serial console | No USB HID, serial mouse or touchpad-specific support |

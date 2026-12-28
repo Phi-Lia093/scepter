@@ -48,6 +48,7 @@ extern char boot_stack_guard[];
 boot_info_t *g_boot_info = NULL;
 char boot_console[16] = "tty0";
 char boot_root_spec[128] = "";
+static int boot_devtest;
 
 /* Pick console=... and root=... out of the boot command line.  Only the
  * console device name is needed by the kernel; userspace gets it via
@@ -78,8 +79,30 @@ static void parse_cmdline(const char *cmd)
             while (v < start + len && n < (int)sizeof(boot_root_spec) - 1)
                 boot_root_spec[n++] = *v++;
             boot_root_spec[n] = '\0';
+        } else if (len == 7 && strncmp(start, "devtest", 7) == 0) {
+            boot_devtest = 1;
         }
     }
+}
+
+static void dev_registry_test(void)
+{
+    char_ops_t cops = { 0 };
+    block_ops_t bops = { 0 };
+    int ok = 1;
+
+    for (int i = 0; i < 64; i++) {
+        if (register_char_device(128 + i, &cops) != 0)
+            ok = 0;
+    }
+    for (int i = 0; i < 64; i++) {
+        if (register_block_device(128 + i, &bops) != 0)
+            ok = 0;
+    }
+    if (!block_device_present(191))
+        ok = 0;
+    printk("[DEVTEST] dynamic block/char registration (%d extra each): %s\n",
+           64, ok ? "PASS" : "FAIL");
 }
 
 static int ascii_ci_equal(const char *a, const char *b)
@@ -154,8 +177,8 @@ static int try_mount_root_candidate(int dev, int part, int match_spec)
 
 static int mount_root_filesystem(void)
 {
-    int ids[32];
-    int n = block_get_ids(ids, 32);
+    int ids[256];
+    int n = block_get_ids(ids, 256);
     int spec_ok = 0;
 
     if (boot_root_spec[0]) {
@@ -280,9 +303,6 @@ void kernel_main(boot_info_t *boot)
     }
     printk("[BOOT] console: %s\n", boot_console);
 
-    /* /dev/ttyS0: the serial console tty (COM1). */
-    serial_tty_init();
-
     /* Guard page below the initial (PID 0) kernel stack.  It is part of the
      * kernel image, so no allocator gets confused by the unmapped page. */
     unmap_page((uintptr_t)boot_stack_guard);
@@ -291,6 +311,10 @@ void kernel_main(boot_info_t *boot)
      * Memory management (detects RAM, initializes buddy & slab)
      * ------------------------------------------------------------------ */
     mm_init();
+
+    /* /dev/ttyS0: the serial console tty (COM1).  Registration uses kalloc,
+     * so it must run after mm_init(). */
+    serial_tty_init();
 
     /* ------------------------------------------------------------------
      * Kernel services
@@ -331,6 +355,9 @@ void kernel_main(boot_info_t *boot)
      * ACPI tables and the timer interrupt, both initialized above. */
     clock_init();
 
+    /* Scheduler tick source: LAPIC timer > HPET timer > PIT. */
+    timer_select_sched_source(100);
+
     /* ------------------------------------------------------------------
      * PCI Bus Enumeration
      * ------------------------------------------------------------------ */
@@ -346,6 +373,8 @@ void kernel_main(boot_info_t *boot)
      * Block drivers + partition scan
      * ------------------------------------------------------------------ */
     block_init();
+    if (boot_devtest)
+        dev_registry_test();
 
     /* ------------------------------------------------------------------
      * Virtual filesystem

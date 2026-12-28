@@ -2,9 +2,10 @@
  * Memory Management Initialization
  *
  * The buddy allocator manages the complete usable physical range reported by
- * E820 (up to the metadata span limit; PAE CPUs may use pages above 4 GiB).
- * Physical pages up to the 896 MiB direct-map ceiling are lowmem; pages above
- * it are highmem and must be accessed through kmap_page().
+ * E820 (up to the 64 GiB PAE physical-address limit; non-PAE CPUs stay below
+ * 4 GiB).  Buddy metadata is allocated dynamically from lowmem.  Physical
+ * pages up to the 896 MiB direct-map ceiling are lowmem; pages above it are
+ * highmem and must be accessed through kmap_page().
  * ============================================================================ */
 
 #include "mm/buddy.h"
@@ -45,21 +46,19 @@ static int mm_cmdline_has(const char *needle)
     return 0;
 }
 
-static void mm_reserve_e820_holes(void)
+static uint32_t mm_e820_sorted(boot_e820_entry_t *sorted)
 {
-    boot_e820_entry_t sorted[BOOT_INFO_MAX_E820];
     uint32_t n = 0;
-    uint64_t cursor;
 
     if (!g_boot_info || g_boot_info->magic != BOOT_INFO_MAGIC)
-        return;
+        return 0;
 
     for (uint32_t i = 0; i < g_boot_info->e820_count; i++) {
         if (g_boot_info->e820[i].length == 0)
             continue;
         sorted[n++] = g_boot_info->e820[i];
     }
-    /* Sort by base.  E820 is normally ordered, but do not rely on firmware. */
+    /* E820 is normally ordered, but do not rely on firmware. */
     for (uint32_t i = 1; i < n; i++) {
         boot_e820_entry_t key = sorted[i];
         uint32_t j = i;
@@ -69,6 +68,17 @@ static void mm_reserve_e820_holes(void)
         }
         sorted[j] = key;
     }
+    return n;
+}
+
+static void mm_reserve_e820_holes(void)
+{
+    boot_e820_entry_t sorted[BOOT_INFO_MAX_E820];
+    uint32_t n = mm_e820_sorted(sorted);
+    uint64_t cursor;
+
+    if (n == 0)
+        return;
 
     /* Reserve the complement of the usable E820 regions.  This also covers
      * unlisted PCI/MMIO holes, which matter once PAE manages RAM above a
@@ -98,10 +108,45 @@ static void mm_reserve_e820_holes(void)
         buddy_reserve_range(cursor, mem_managed_end);
 }
 
+/* Find `size` bytes of contiguous usable RAM in [min_phys, max_phys). */
+static int mm_find_usable_range(uint64_t min_phys, uint32_t size,
+                                uint64_t max_phys, uint64_t *out)
+{
+    boot_e820_entry_t sorted[BOOT_INFO_MAX_E820];
+    uint32_t n = mm_e820_sorted(sorted);
+
+    if (size == 0)
+        return -1;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t start, end, candidate;
+
+        if (sorted[i].type != BOOT_E820_USABLE)
+            continue;
+        start = sorted[i].base;
+        end = sorted[i].base + sorted[i].length;
+        if (end < start || end <= min_phys)
+            continue;
+        if (start < min_phys)
+            start = min_phys;
+        candidate = (start + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+        if (candidate >= end || (uint64_t)size > end - candidate)
+            continue;
+        if ((uint64_t)candidate + size > max_phys)
+            continue;
+        *out = candidate;
+        return 0;
+    }
+    return -1;
+}
+
 void mm_init(void)
 {
     uint64_t highmem_bytes;
     uintptr_t direct_map_end_virt;
+    uint64_t initramfs_start = 0, initramfs_end = 0;
+    int has_initramfs = 0;
+    uint32_t metadata_bytes;
+    uint64_t metadata_phys = 0;
 
     printk("\n[MM] Initializing memory management...\n");
     printk("[MM] Paging mode: %s\n",
@@ -135,13 +180,17 @@ void mm_init(void)
         printk("[MM] Non-PAE CPU: physical RAM above 4 GiB is not usable\n");
     }
 
-    /* The allocator metadata is statically sized for a 3,000,000-page span
-     * relative to the first free page. */
+    /* PAE max physical address is 64 GiB.  Keep the allocator span within
+     * the metadata's page-index capacity as well. */
+    if (mem_managed_end > 0x1000000000ULL) {
+        printk("[MM] Physical RAM above 64 GiB (PAE limit) is ignored\n");
+        mem_managed_end = 0x1000000000ULL;
+    }
     {
         uint64_t max_end = (uint64_t)mem_first_free_phys +
                            ((uint64_t)BUDDY_MAX_PAGES << PAGE_SHIFT);
         if (mem_managed_end > max_end) {
-            printk("[MM] Physical RAM above the %u-page metadata span is ignored\n",
+            printk("[MM] Physical RAM above the %u-page allocator span is ignored\n",
                    BUDDY_MAX_PAGES);
             mem_managed_end = max_end;
         }
@@ -196,21 +245,73 @@ void mm_init(void)
            (unsigned long)KERNEL_FIXMAP_BASE,
            (unsigned long)(KERNEL_FIXMAP_BASE + 16 * PAGE_SIZE - 1));
 
-    buddy_init(mem_first_free_phys, mem_managed_end, mem_direct_map_size);
-
-    /* Reserve E820 holes and the handoff initramfs range. */
-    mm_reserve_e820_holes();
-
+    /* The buddy metadata is allocated dynamically from lowmem.  Keep it above
+     * the 16 MiB ISA DMA boundary when possible, and never over the handoff
+     * initramfs image. */
     if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC &&
         g_boot_info->version >= 2 && g_boot_info->initramfs_size) {
-        uint64_t start = g_boot_info->initramfs_addr;
-        uint64_t end = start + g_boot_info->initramfs_size;
-        if (start >= mem_first_free_phys && start < mem_managed_end) {
+        initramfs_start = g_boot_info->initramfs_addr;
+        initramfs_end = initramfs_start + g_boot_info->initramfs_size;
+        if (initramfs_end < initramfs_start)
+            initramfs_end = initramfs_start;
+        has_initramfs = 1;
+    }
+
+    metadata_bytes = buddy_metadata_size(mem_first_free_phys,
+                                         mem_managed_end);
+    if (metadata_bytes == 0) {
+        printk("[MM] ERROR: allocator metadata size is zero\n");
+        for (;;) __asm__ volatile("cli; hlt");
+    }
+    metadata_bytes = (metadata_bytes + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+
+    {
+        uint64_t meta_min = mem_first_free_phys;
+        uint64_t meta_max = mem_direct_map_size;
+        uint64_t meta_end;
+
+        meta_end = has_initramfs ? initramfs_end : meta_min;
+        if (meta_end > meta_max)
+            meta_end = meta_max;
+        if (meta_min < 0x1000000ULL)
+            meta_min = 0x1000000ULL;
+        if (meta_end > meta_min)
+            meta_min = meta_end;
+        if (mm_find_usable_range(meta_min, metadata_bytes, meta_max,
+                                 &metadata_phys) < 0) {
+            /* Small machines may not have a suitable range above 16 MiB. */
+            uint64_t fallback = mem_first_free_phys;
+            if (has_initramfs && initramfs_end > fallback)
+                fallback = initramfs_end;
+            if (mm_find_usable_range(fallback, metadata_bytes, meta_max,
+                                     &metadata_phys) < 0) {
+                printk("[MM] ERROR: no lowmem range for %u bytes of buddy metadata\n",
+                       metadata_bytes);
+                for (;;) __asm__ volatile("cli; hlt");
+            }
+        }
+    }
+    printk("[MM]   Buddy metadata: 0x%08lx-0x%08lx (%u KB)\n",
+           (unsigned long)metadata_phys,
+           (unsigned long)(metadata_phys + metadata_bytes - 1),
+           metadata_bytes / 1024);
+
+    buddy_init(mem_first_free_phys, mem_managed_end, mem_direct_map_size,
+               (uintptr_t)metadata_phys);
+
+    /* Reserve E820 holes, the metadata area and the initramfs range. */
+    mm_reserve_e820_holes();
+    buddy_reserve_range(metadata_phys, metadata_phys + metadata_bytes);
+
+    if (has_initramfs) {
+        if (initramfs_start >= mem_first_free_phys &&
+            initramfs_start < mem_managed_end) {
+            uint64_t end = initramfs_end;
             if (end > mem_managed_end)
                 end = mem_managed_end;
-            buddy_reserve_range(start, end);
+            buddy_reserve_range(initramfs_start, end);
             printk("[MM] initramfs reserved: phys 0x%08lx-0x%08lx (%u bytes)\n",
-                   (unsigned long)start, (unsigned long)(end - 1),
+                   (unsigned long)initramfs_start, (unsigned long)(end - 1),
                    g_boot_info->initramfs_size);
         }
     }

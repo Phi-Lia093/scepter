@@ -21,6 +21,7 @@
 #define VM_SHARED    0x08  /* Shared mapping */
 #define VM_GROWSDOWN 0x10  /* Stack-like segment */
 #define VM_IO        0x20  /* Device memory (framebuffer/MMIO) mapping */
+#define VM_LOCKED    0x40  /* mlock()ed: pages must stay resident */
 
 /* VMA structure */
 typedef struct vma {

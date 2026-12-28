@@ -1,10 +1,10 @@
 /* ============================================================================
  * Clock / clocksource abstraction
  *
- * Priority: HPET (ACPI HPET table) -> calibrated TSC -> PIT tick count.
- * The monotonic clock is nanoseconds since boot; CLOCK_REALTIME adds the
- * RTC boot timestamp.  The periodic PIT interrupt remains the scheduler
- * tick and timer wait-queue source.
+ * Timekeeping priority: HPET (ACPI HPET table) -> calibrated TSC -> PIT tick
+ * count.  The monotonic clock is nanoseconds since boot; CLOCK_REALTIME adds
+ * the RTC boot timestamp.  Scheduler ticks are selected separately in
+ * kernel/timer.c with priority LAPIC timer > HPET timer > PIT.
  * ============================================================================ */
 
 #include "timer.h"
@@ -22,6 +22,13 @@
 #define HPET_REG_CFG      0x010
 #define HPET_REG_MAIN     0x0F0
 #define HPET_MMIO_SIZE    4096
+#define HPET_REG_T1_CFG   0x120
+#define HPET_REG_T1_CMP   0x128
+#define HPET_CFG_ENABLE   0x001
+#define HPET_CFG_LEGACY   0x002
+#define HPET_TN_ENABLE    0x004
+#define HPET_TN_32BIT     0x100
+#define HPET_TN_ROUTE_SHIFT 9
 
 /* ACPI Generic Address Structure and HPET table (ACPI spec). */
 typedef struct __attribute__((packed)) {
@@ -117,6 +124,58 @@ static int hpet_init(void)
     hpet_write64(HPET_REG_CFG, cfg | 1u);
     hpet_start_count = hpet_read64(HPET_REG_MAIN);
     return 0;
+}
+
+/* Use HPET timer 1 as the scheduler tick, routed to IRQ8/GSI8.  One-shot
+ * mode is used and the IRQ handler rearms the comparator; this avoids
+ * relying on periodic-comparator semantics and keeps the PIT counter running
+ * for timer_read_count()/flush delays. */
+static uint64_t hpet_sched_period;
+static int hpet_sched_active;
+
+int hpet_sched_timer_init(uint32_t hz)
+{
+    uint64_t cap, tcfg, newcfg, period;
+
+    if (!hpet_mmio || hz == 0)
+        return -1;
+    cap = hpet_read64(HPET_REG_CAP);
+    if (((cap >> 8) & 0x1f) + 1 < 2)
+        return -1;
+    period = 1000000000000000ULL /
+             ((uint64_t)hpet_period_fs * (uint64_t)hz);
+    if (period == 0)
+        return -1;
+    tcfg = hpet_read64(HPET_REG_T1_CFG);
+    newcfg = HPET_TN_ENABLE | ((uint64_t)8 << HPET_TN_ROUTE_SHIFT);
+    if (!(tcfg & 0x20)) {                  /* timer is 32-bit-only */
+        if (period > 0xFFFFFFFFULL)
+            return -1;
+        newcfg |= HPET_TN_32BIT;
+    }
+
+    hpet_sched_period = period;
+    hpet_sched_active = 0;
+    hpet_write64(HPET_REG_T1_CFG, 0);
+    hpet_write64(HPET_REG_T1_CMP, hpet_read64(HPET_REG_MAIN) + period);
+    hpet_write64(HPET_REG_T1_CFG, newcfg);
+    hpet_sched_active = 1;
+    return 0;
+}
+
+void hpet_sched_timer_rearm(void)
+{
+    if (!hpet_sched_active || !hpet_mmio)
+        return;
+    hpet_write64(HPET_REG_T1_CMP,
+                 hpet_read64(HPET_REG_MAIN) + hpet_sched_period);
+}
+
+void hpet_sched_timer_disable(void)
+{
+    if (hpet_mmio)
+        hpet_write64(HPET_REG_T1_CFG, 0);
+    hpet_sched_active = 0;
 }
 
 static uint64_t hpet_count_to_ns(uint64_t counts)

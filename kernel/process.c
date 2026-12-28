@@ -299,8 +299,8 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
         vma_t *pvma = list_entry(pos, vma_t, list);
         
         /* Create matching VMA in child */
-        vma_t *cvma = vma_create(pvma->vm_start, pvma->vm_end, 
-                                 pvma->vm_flags, pvma->vm_type);
+        vma_t *cvma = vma_create(pvma->vm_start, pvma->vm_end,
+                                 pvma->vm_flags & ~VM_LOCKED, pvma->vm_type);
         if (!cvma) {
             printk("[PROCESS] Fork failed: could not create child VMA\n");
             fork_cleanup_failed(child);
@@ -330,6 +330,7 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
     child->mm.stack_end = parent->mm.stack_end;
     child->mm.mmap_base = parent->mm.mmap_base;
     child->mm.mmap_end = parent->mm.mmap_end;
+    child->mm.mlock_future = 0;
     
     /* Set up child's kernel stack for first execution.
      * When fork returns, the child should get EAX=0 (return value for
@@ -827,6 +828,7 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
         
         vma_destroy(vma);
     }
+    task->mm.mlock_future = 0;
     
     /* Free all user page tables (also clears the user half of pgdir) */
     mmu_free_user_tables(task);

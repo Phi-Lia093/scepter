@@ -21,27 +21,32 @@
  * MAX_ORDER = 10 -> max allocation = 1024 pages = 4 MB. */
 #define MAX_ORDER      10
 
-/* Largest physical span tracked by the allocator metadata.  The static
- * metadata is sized for a 3,000,000-page span (about 11.4 GiB), which covers
- * 8 GiB machines plus the i440fx PCI hole while keeping the kernel image and
- * its metadata below the 16 MiB ISA DMA limit.  Individual user pages and
- * temporary mappings use 64-bit PAE physical addresses. */
-#define BUDDY_MAX_PAGES  3000000u
+/* Largest physical span tracked by the allocator: the 36-bit PAE physical
+ * address space is 64 GiB = 16,777,216 pages.  Metadata is allocated
+ * dynamically at boot from lowmem, so it does not inflate the kernel image or
+ * consume the ISA DMA zone below 16 MiB. */
+#define BUDDY_MAX_PAGES  (1u << 24)
 
 /* =========================================================================
  * Initialization
  * ========================================================================= */
 
+/* Number of bytes required for the allocator metadata for [base, end).
+ * The caller must place this metadata in directly-mapped lowmem and reserve
+ * it in the buddy allocator before finalization. */
+uint32_t buddy_metadata_size(uintptr_t base_phys, uint64_t managed_end);
+
 /* Initialize the buddy allocator.
  * base_phys:      first managed physical page (page aligned)
- * managed_end:    exclusive end of managed physical memory (may be 4 GiB)
+ * managed_end:    exclusive end of managed physical memory (may reach 64 GiB)
  * lowmem_end:     exclusive end of the directly-mapped lowmem zone
+ * metadata_phys:  page-aligned lowmem physical address for dynamic metadata
  *
  * All managed pages start unavailable until buddy_finalize().
  * Call buddy_reserve_range() for every hole/reserved range, then call
  * buddy_finalize() before the first allocation. */
 void buddy_init(uintptr_t base_phys, uint64_t managed_end,
-                uintptr_t lowmem_end);
+                uintptr_t lowmem_end, uintptr_t metadata_phys);
 
 /* Mark [start_phys, end_phys) as permanently reserved.  Must be called
  * before buddy_finalize(). */

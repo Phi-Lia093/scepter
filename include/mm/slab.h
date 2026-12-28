@@ -21,6 +21,9 @@
  */
 void slab_init(void);
 
+/* True once kalloc()/slab caches are usable. */
+int  slab_allocator_ready(void);
+
 /**
  * Allocate memory of specified size.
  * Rounds up to nearest power of 2 and uses appropriate slab cache.

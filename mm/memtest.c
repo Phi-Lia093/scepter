@@ -388,9 +388,16 @@ static int test_random(uint32_t baseline)
 int buddy_selftest(void)
 {
     uint32_t baseline = buddy_free_pages();
+    uint32_t meta64 = buddy_metadata_size(0x01000000u, 0x1000000000ULL);
 
     printk("\n[MMTEST] buddy/highmem self-test starting (free=%u high=%u)\n",
            baseline, buddy_free_highmem_pages());
+    if (meta64 == 0 || meta64 > 64u * 1024u * 1024u) {
+        printk("[MMTEST] FAIL: 64 GiB metadata calculation is %u bytes\n",
+               meta64);
+        return -1;
+    }
+    printk("[MMTEST] 64 GiB physical-span metadata: %u KB\n", meta64 / 1024);
 
     if (!test_single_orders(baseline) ||
         !test_refcount(baseline) ||

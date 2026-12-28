@@ -23,7 +23,6 @@
 
 #define BUDDY_RESERVED 0x80u
 #define BUDDY_ORDER_MASK 0x0Fu
-#define BUDDY_FREE_BITS_BYTES ((BUDDY_MAX_PAGES * 2u + 7u) / 8u)
 
 static uintptr_t buddy_base_phys;
 static uint64_t  buddy_end_phys;
@@ -38,12 +37,16 @@ static uint32_t  buddy_free_low_count;
 static uint32_t  buddy_free_high_count;
 static int       buddy_ready;
 
-static uint8_t page_meta[BUDDY_MAX_PAGES];
-static uint16_t page_refs[BUDDY_MAX_PAGES];
+/* Allocated at boot from directly-mapped lowmem (see mminit.c). */
+static uint8_t *page_meta;
+static uint16_t *page_refs;
+static uint32_t page_meta_bytes;
+static uint32_t page_refs_bytes;
+static uint32_t free_storage_bytes;
 
 /* Per-order free bitmaps packed into one array.  For N pages the sum of
  * block counts over all orders is less than 2*N bits. */
-static uint8_t free_bit_storage[BUDDY_FREE_BITS_BYTES];
+static uint8_t *free_bit_storage;
 static uint8_t *free_bits[MAX_ORDER + 1];
 static uint32_t order_blocks[MAX_ORDER + 1];
 static uint32_t order_bit_bytes[MAX_ORDER + 1];
@@ -259,8 +262,49 @@ static void free_block_at(uint32_t rel, int order)
  * Initialization / reservations
  * ========================================================================= */
 
+static uint32_t buddy_pages_for_range(uintptr_t base, uint64_t end)
+{
+    if (base & (PAGE_SIZE - 1))
+        base = (base + PAGE_SIZE - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
+    if (end & (PAGE_SIZE - 1))
+        end &= ~(uint64_t)(PAGE_SIZE - 1);
+    if (end <= base)
+        return 0;
+    uint64_t pages = (end - base) >> PAGE_SHIFT;
+    if (pages > BUDDY_MAX_PAGES)
+        pages = BUDDY_MAX_PAGES;
+    return (uint32_t)pages;
+}
+
+static uint32_t buddy_bitmap_bytes(uint32_t pages)
+{
+    uint64_t bits = 0;
+    for (int o = 0; o <= MAX_ORDER; o++)
+        bits += pages >> o;
+    return (uint32_t)((bits + 7) >> 3);
+}
+
+static void buddy_layout(uint32_t pages, uint32_t *refs_off,
+                         uint32_t *refs_bytes, uint32_t *bitmap_off,
+                         uint32_t *bitmap_bytes)
+{
+    *refs_off = (pages + 3u) & ~3u;
+    *refs_bytes = pages * (uint32_t)sizeof(uint16_t);
+    *bitmap_off = (*refs_off + *refs_bytes + 7u) & ~7u;
+    *bitmap_bytes = buddy_bitmap_bytes(pages);
+}
+
+uint32_t buddy_metadata_size(uintptr_t base_phys, uint64_t managed_end)
+{
+    uint32_t pages = buddy_pages_for_range(base_phys, managed_end);
+    uint32_t refs_off, refs_bytes, bitmap_off, bitmap_bytes;
+
+    buddy_layout(pages, &refs_off, &refs_bytes, &bitmap_off, &bitmap_bytes);
+    return bitmap_off + bitmap_bytes;
+}
+
 void buddy_init(uintptr_t base_phys, uint64_t managed_end,
-                uintptr_t lowmem_end)
+                uintptr_t lowmem_end, uintptr_t metadata_phys)
 {
     unsigned long flags = irq_save();
 
@@ -315,9 +359,32 @@ void buddy_init(uintptr_t base_phys, uint64_t managed_end,
     if (buddy_dma_pages_count > buddy_low_pages_count)
         buddy_dma_pages_count = buddy_low_pages_count;
 
-    memset(page_meta, 0, sizeof(page_meta));
-    memset(page_refs, 0, sizeof(page_refs));
-    memset(free_bit_storage, 0, sizeof(free_bit_storage));
+    {
+        uint32_t refs_off, refs_bytes, bitmap_off, bitmap_bytes;
+        uint64_t total;
+
+        buddy_layout(buddy_page_count, &refs_off, &refs_bytes,
+                     &bitmap_off, &bitmap_bytes);
+        total = (uint64_t)bitmap_off + bitmap_bytes;
+        if (!metadata_phys || (metadata_phys & (PAGE_SIZE - 1)) ||
+            metadata_phys < base_phys ||
+            (uint64_t)metadata_phys + total > (uint64_t)buddy_lowmem_end) {
+            printk("[BUDDY] invalid metadata area phys=0x%08lx bytes=%u\n",
+                   (unsigned long)metadata_phys, (uint32_t)total);
+            buddy_page_count = 0;
+            irq_restore(flags);
+            return;
+        }
+        page_meta = (uint8_t *)PHYS_TO_VIRT(metadata_phys);
+        page_refs = (uint16_t *)((uint8_t *)page_meta + refs_off);
+        free_bit_storage = (uint8_t *)page_meta + bitmap_off;
+        page_meta_bytes = buddy_page_count;
+        page_refs_bytes = refs_bytes;
+        free_storage_bytes = bitmap_bytes;
+        memset(page_meta, 0, page_meta_bytes);
+        memset(page_refs, 0, page_refs_bytes);
+        memset(free_bit_storage, 0, free_storage_bytes);
+    }
 
     buddy_free_page_count = 0;
     buddy_reserved_page_count = 0;
@@ -377,13 +444,13 @@ void buddy_finalize(void)
         return;
     }
 
-    memset(free_bit_storage, 0, sizeof(free_bit_storage));
+    memset(free_bit_storage, 0, free_storage_bytes);
     for (int o = 0; o <= MAX_ORDER; o++) {
         order_blocks[o] = buddy_page_count >> o;
         order_bit_bytes[o] = (order_blocks[o] + 7u) >> 3;
         total_bits += order_blocks[o];
     }
-    if ((uint64_t)total_bits > (uint64_t)BUDDY_FREE_BITS_BYTES * 8u) {
+    if ((uint64_t)total_bits > (uint64_t)free_storage_bytes * 8u) {
         printk("[BUDDY] fatal: bitmap metadata too small (%u bits)\n",
                total_bits);
         irq_restore(flags);

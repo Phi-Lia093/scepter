@@ -35,4 +35,8 @@ void pagefault_init(void);
  */
 int mm_prepare_user_write(uint32_t addr);
 
+/* Fault in the page containing addr without changing its permissions.
+ * Used by mlock()/mlockall(MCL_CURRENT) to make pages resident. */
+int mm_fault_in_page(uint32_t addr);
+
 #endif /* PAGEFAULT_H */

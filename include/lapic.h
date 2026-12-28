@@ -49,6 +49,7 @@
 
 /* LVT Entry bits */
 #define LAPIC_LVT_MASKED    (1 << 16)   /* Interrupt masked */
+#define LAPIC_LVT_PERIODIC  (1 << 17)   /* Timer mode: periodic */
 #define LAPIC_LVT_LEVEL     (1 << 15)   /* Level triggered (vs edge) */
 #define LAPIC_LVT_ACTIVE_LOW (1 << 13)  /* Active low (vs high) */
 #define LAPIC_LVT_PENDING   (1 << 12)   /* Delivery status pending */

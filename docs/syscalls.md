@@ -69,9 +69,11 @@ syscall handlers now live in that file.
   the listed time64 variants exist. `setitimer`/`getitimer` support
   `ITIMER_REAL`, `ITIMER_VIRTUAL` and `ITIMER_PROF`.
 - **Memory:** `brk`, `mmap2` (page-granular offset), `munmap` and `mprotect`
-  operate on the VMA layer. `mlock`/`munlock`/`mlockall`/`munlockall` are
-  no-ops because there is no swap; `membarrier` supports only the query command;
-  `getcpu` reports CPU/node zero.
+  operate on the VMA layer. `mlock` faults and marks the range resident,
+  `munlock` clears the lock, `mlockall` supports `MCL_CURRENT`/`MCL_FUTURE`
+  and `MAP_LOCKED` populates/marks the mapping immediately; fork/exec do not
+  inherit locks. `membarrier` supports only the query command; `getcpu`
+  reports CPU/node zero.
 - **No-op/compatibility calls:** `fadvise64` always succeeds; `syncfs` calls
   `sync`; `fsync`/`fdatasync` validate the fd and succeed because writes are
   synchronous; `personality` stores and returns the previous value; `prctl`

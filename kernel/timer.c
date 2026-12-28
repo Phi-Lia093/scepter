@@ -1,6 +1,7 @@
 #include "timer.h"
 #include "irq.h"
 #include "io.h"
+#include "lapic.h"
 #include "driver/char/char.h"
 #include "kernel/sched.h"
 #include "fs/devfs.h"
@@ -51,9 +52,10 @@ uint16_t timer_read_count(void)
 }
 
 /* =========================================================================
- * IRQ0 handler – called from the irq0 stub in isr.s
- * The stub passes the interrupted CS as the single argument, so we can
- * tell user mode (0x1B) from kernel mode (0x08).
+ * Tick handler body.  PIT IRQ0 and the LAPIC timer (vector 0x20) arrive via
+ * the irq0 stub; the HPET timer 1 IRQ8 wrapper re-arms HPET and calls this
+ * function.  The stub passes the interrupted CS, so user (0x1B) and kernel
+ * (0x08) time can be distinguished.
  * ========================================================================= */
 
 #define USER_CS_SEL 0x1B
@@ -98,6 +100,79 @@ void timer_isr(uint32_t cs)
         schedule();
     }
 }
+
+/* =========================================================================
+ * Scheduler tick source selection: LAPIC timer > HPET timer > PIT
+ * ========================================================================= */
+
+static const char *sched_source_name = "PIT";
+
+const char *timer_source_name(void)
+{
+    return sched_source_name;
+}
+
+static int lapic_timer_start(uint8_t vector, uint32_t hz)
+{
+    uint32_t ccr, counts;
+    uint64_t initial;
+
+    if (hz == 0)
+        return -1;
+
+    /* Calibrate against a 10 ms monotonic busy-wait with divide-by-16. */
+    lapic_write(LAPIC_TIMER_DCR, 0x3);
+    lapic_write(LAPIC_LVT_TIMER, LAPIC_LVT_MASKED);
+    lapic_write(LAPIC_TIMER_ICR, 0xFFFFFFFFu);
+    clock_busy_wait_ns(10000000ULL);
+    ccr = lapic_read(LAPIC_TIMER_CCR);
+    counts = 0xFFFFFFFFu - ccr;
+    if (ccr == 0 || counts < 1000) {
+        lapic_write(LAPIC_TIMER_ICR, 0);
+        return -1;
+    }
+    initial = (uint64_t)counts * 100ULL / hz;
+    if (initial == 0 || initial > 0xFFFFFFFFULL) {
+        lapic_write(LAPIC_TIMER_ICR, 0);
+        return -1;
+    }
+
+    lapic_write(LAPIC_LVT_TIMER, (uint32_t)vector | LAPIC_LVT_PERIODIC);
+    lapic_write(LAPIC_TIMER_ICR, (uint32_t)initial);
+    return 0;
+}
+
+static void hpet_timer_irq(uint32_t cs)
+{
+    hpet_sched_timer_rearm();
+    timer_isr(cs);
+}
+
+void timer_select_sched_source(uint32_t hz)
+{
+    if (hz == 0)
+        hz = timer_hz;
+
+    if (interrupt_get_mode() == INT_MODE_APIC && lapic_is_enabled() &&
+        lapic_timer_start(0x20, hz) == 0) {
+        interrupt_disable_irq(0);       /* mask the PIT's I/O-APIC route */
+        sched_source_name = "LAPIC timer";
+        printk("[TICK] scheduler source: LAPIC timer @%u Hz\n", hz);
+        return;
+    }
+
+    if (hpet_sched_timer_init(hz) == 0) {
+        irq_register_named(8, hpet_timer_irq, "hpet");
+        interrupt_disable_irq(0);       /* keep the PIT counter, mask IRQ0 */
+        sched_source_name = "HPET";
+        printk("[TICK] scheduler source: HPET timer 1 (IRQ8) @%u Hz\n", hz);
+        return;
+    }
+
+    sched_source_name = "PIT";
+    printk("[TICK] scheduler source: PIT @%u Hz\n", hz);
+}
+
 /* =========================================================================
  * Driver callbacks
  * ========================================================================= */

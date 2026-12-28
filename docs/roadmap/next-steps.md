@@ -14,10 +14,9 @@
   fallbacks are in place.
 - **Highmem/PAE touches memory, DMA and user ABI.** The follow-up memory
   work now implements PAE/highmem at runtime (legacy paging remains the 486
-  fallback) and a real buddy allocator for the full E820 usable range.  The
-  static metadata span is 3,000,000 pages (about 11.4 GiB); handling larger
-  machines would require a separate metadata allocation strategy, not just
-  a new PTE format.
+  fallback) and a real buddy allocator for the full E820 usable range.
+  Metadata is now allocated dynamically, so PAE can use the full 64 GiB
+  physical address limit; non-PAE 486 systems remain limited to 4 GiB.
 - **Do not revive the removed raw `SYS_NET_*` API.** Sockets need a Linux
   socket/protocol layer and readiness integration.
 - **Threads and SMP are separate.** Threads are needed for broad POSIX software;
@@ -41,7 +40,7 @@ support is now implemented.  Known non-blocking follow-ups:
    Open POSIX Test Suite and LTP subsets.
 2. Add `O_NOCTTY` open assignment and non-leader `TIOCNOTTY` per-process detach
    (needs per-process controlling-tty ownership).
-3. Correctness-foundation deferrals: LAPIC timer as a clocksource (SMP phase),
+3. Correctness-foundation deferrals: per-CPU LAPIC timer scheduling for SMP,
    full AML `_PRT` evaluation beyond the PIIX/ICH PIRQ fallback, and shared
    PCI INTx-line handlers.
 4. Deferred 5.2 items: USB storage, El Torito/floppy/CD install media,

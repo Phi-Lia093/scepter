@@ -136,6 +136,22 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
     return 0;
 }
 
+int mm_fault_in_page(uint32_t addr)
+{
+    task_struct_t *task = current;
+    uint32_t vaddr = PAGE_ALIGN_DOWN(addr);
+    vma_t *vma;
+
+    if (!task || vaddr >= KERNEL_VMA)
+        return -1;
+    vma = vma_find(task, addr);
+    if (!vma)
+        return -1;
+    if (mmu_user_present(task, vaddr))
+        return 0;
+    return allocate_page(task, addr, vma);
+}
+
 /* ============================================================================
  * Page Fault Handler
  * ============================================================================ */

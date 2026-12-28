@@ -37,22 +37,26 @@ The boot path is:
    - VFS drivers: devfs, minix3, ext2, FAT, ISO9660, bootvol, procfs, tmpfs
    - mount the root filesystem, then spawn `/init`.
 
-The init order matters: the PIT tick and early PIC are available before the
-APIC/clock handoff; serial scanning happens before the full PCI registry is
+The init order matters: the PIT counter is available before the APIC/clock
+handoff, then `timer_select_sched_source()` chooses LAPIC timer, HPET timer 1
+or PIT for scheduling; serial scanning happens before the full PCI registry is
 initialized, but the PCI configuration mechanism itself is usable that early.
 
 ## 2. Driver model
 
 ### 2.1 Device registries
 
-- **Character devices** (`driver/char/char.c`): a fixed table of 32 entries
-  (`MAX_CHAR_DEVICES`). Each driver supplies `read`, `write`, `ioctl`, `poll`
-  and/or blocking hooks; devfs nodes are registered separately.
-- **Block devices** (`driver/block/block.c`): a fixed table of 32 entries
-  (`MAX_BLOCK_DEVICES`), keyed by `prim_id`; partition devices use `scnd_id`
-  as the partition number. `bread`/`bwrite` loop over 512-byte blocks and call
-  the driver's read/write callbacks.
-- **Devfs** (`fs/devfs.c`): a dynamic node table mounted at `/dev`. Drivers
+- **Character devices** (`driver/char/char.c`): a dynamically allocated linked
+  list keyed by `prim_id`, not a fixed 32-entry table. A small 16-entry
+  bootstrap pool covers early registrations before `slab_init()`; after that
+  nodes come from `kalloc()`. Each driver supplies `read`, `write`, `ioctl`,
+  `poll` and/or blocking hooks; devfs nodes are registered separately.
+- **Block devices** (`driver/block/block.c`): a dynamically allocated linked
+  list keyed by `prim_id`; partition devices use `scnd_id` as the partition
+  number. `bread`/`bwrite` loop over 512-byte blocks and call the driver's
+  read/write callbacks. Root-device enumeration uses the full 0-255 ID space
+  rather than a 32-entry slice.
+- **Devfs** (`fs/devfs.c`): a static 64-node table mounted at `/dev`. Drivers
   register nodes with `devfs_register_device(name, DT_CHRDEV|DT_BLKDEV,
   prim_id, scnd_id)`; block partitions are exposed as `/dev/hda1` ... and
   `/dev/sda1` ...
@@ -91,7 +95,7 @@ copy. Filesystem metadata and data therefore observe coherent cached reads.
 | x87/MMX/SSE state | FXSAVE/FXRSTOR when FXSR is available (also saves XMM/MXCSR) | FNSAVE/FRSTOR on 486-class FPU | No FPU: CR0.EM, x87 instructions fault |
 | Interrupt controller | ACPI MADT -> local APIC + I/O APIC | 8259 PIC | PIC mode |
 | Clocksource | ACPI HPET | PIT-calibrated TSC | PIT tick count |
-| Scheduler tick | 100 Hz PIT IRQ0 | - | - |
+| Scheduler tick | LAPIC timer (APIC mode) | HPET timer 1 (IRQ8), then PIT IRQ0 | PIT if neither alternative starts |
 | Memory map (stage 2) | BIOS E820 | E801, then INT 15h AH=88 | `boot failure: BIOS memory map unavailable` |
 | Memory map (kernel) | Boot protocol E820 entries | CMOS probe only when no boot protocol memory map is available | - |
 | Video (stage 2) | VBE INT 10h linear mode | VBE DISPI BIOS sequence | Keep text mode |
@@ -160,27 +164,36 @@ floating-point phases.
 
 ### 4.4 What is not supported
 
-No SMP/AP bring-up (only the bootstrap processor runs), no LAPIC timer
-clocksource, and no user threads/shared address spaces. ACPI CPU entries are
-enumerated for information but are not used to schedule APs. The allocator's
-static metadata covers a 3,000,000-page physical span (roughly 11.4 GiB);
-RAM above that span, and physical RAM above 4 GiB on a non-PAE CPU, is not
-managed.
+No SMP/AP bring-up (only the bootstrap processor runs) and no user
+threads/shared address spaces. ACPI CPU entries are enumerated for
+information but are not used to schedule APs. PAE manages physical addresses
+up to the 64 GiB PAE limit; non-PAE 486 systems are limited to RAM below 4 GiB.
+The buddy metadata is allocated dynamically from lowmem, so the kernel image
+no longer grows with the supported RAM span.
 
 ## 5. Interrupts, timers and clocks
 
-- **PIT** (`kernel/timer.c`): channel 0 is programmed at 100 Hz for the
-  scheduler tick and exposes a tick counter plus `/dev/pit0`. The PIT input
-  clock is 1,193,182 Hz.
+- **PIT** (`kernel/timer.c`): channel 0 is programmed at 100 Hz and registers
+  `/dev/pit0`. The PIT counter is kept running even when its IRQ is masked, so
+  `timer_read_count()` (AHCI/floppy/clock busy-waits) stays usable. The PIT
+  input clock is 1,193,182 Hz.
+- **Scheduler tick source** (`kernel/timer.c`): selected after the interrupt
+  controller and clocksource are ready in priority order LAPIC timer, HPET
+  timer, PIT. LAPIC timer calibration uses a 10 ms monotonic busy-wait and
+  programs periodic mode on vector 0x20; the PIT I/O-APIC route is then
+  masked. If the LAPIC timer cannot start, HPET timer 1 is programmed in
+  one-shot mode, routed to IRQ8/GSI8 and rearmed from its IRQ handler; the
+  PIT counter remains alive while its IRQ is masked. If neither starts, the
+  normal PIT IRQ0 tick remains. Logs report `[TICK] scheduler source: ...`.
 - **Clocksource** (`kernel/clock.c`): priority HPET (from the ACPI HPET table),
   then a TSC calibrated against the PIT with interrupts temporarily disabled,
   then PIT tick count. Clock reads are latch-safe for HPET and monotonic.
 - **RTC** (`driver/char/rtc.c`): CMOS time is captured at init and exposed
   through `/dev/rtc0`; `settimeofday()` adjusts a RAM offset rather than
   writing the CMOS chip.
-- **LAPIC timer**: the LAPIC is initialized for APIC mode and its LVT timer
-  is masked; the scheduler still uses the PIT IRQ. LAPIC timer support is
-  retained for the later SMP phase.
+- **HPET timer**: timer 1 is used only for the scheduler tick (one-shot,
+  IRQ8/GSI8); HPET timer 0/legacy replacement mode is not enabled, leaving
+  the PIT counter available.
 - **Interval timers/signals**: real-time and prof timers are implemented in
   process state and delivered through the signal path.
 
@@ -219,11 +232,12 @@ jump.
   allocation). Allocations must be freed once as a block; the kernel stack,
   task structure, user stacks, ELF loader, page fault handler and COW paths
   were updated accordingly.
-- **Metadata span:** page metadata is statically sized for 3,000,000 pages
-  (about 11.4 GiB of physical span relative to the first free page). The
-  kernel image still ends below 16 MiB (roughly 12.9 MiB with the full
-  metadata), so the ISA DMA zone at the bottom of RAM remains available. A
-  non-PAE CPU caps the managed end at 4 GiB.
+- **Metadata:** the buddy bitmaps, order bytes and 16-bit refcounts are
+  dynamically allocated at boot from usable lowmem (preferably above the
+  16 MiB ISA DMA boundary, and never over the initramfs). Metadata is sized to
+  the actual page count; the kernel image itself stays small (about 3.6 MiB on
+  the tested build) and the DMA zone remains available. PAE supports the
+  64 GiB physical address limit; non-PAE CPUs cap at 4 GiB.
 - **Zones/flags:** `MEM_MAP` (pre-mapped direct-map lowmem), `MEM_PHY`
   (physical lowmem for DMA/PTE use), `MEM_DMA` (physical below 16 MiB for ISA
   DMA), and the highmem allocation path (`page_alloc_user_page()`).
@@ -235,13 +249,25 @@ jump.
   slot; IDE/AHCI allocate their own physically contiguous buffers.
 - **Verification:** the `mmtest` kernel command line runs order 0-10
   split/coalesce checks, refcount, DMA, highmem kmap (including 8 nested
-  slots), above-4-GiB allocation/mapping, and 8,000 randomized allocate/free
-  operations with overlap and leak checks. `memstress` in the userland test
-  image maps/touches 256 MiB and forks a 64 MiB COW region. `mmtest` passed
-  on PAE at 128 MiB, 1/2/4/8 GiB and on 486 at 128 MiB/1 GiB; `memstress`
-  passed on 486/1 GiB and PAE at 1/2 GiB.
-- **Memory limits:** no swap, no eviction; `mlock` is consequently a no-op.
-  Initramfs is reserved in memory but there is no unpacker yet.
+  slots), above-4-GiB allocation/mapping, the computed 64 GiB metadata size,
+  and 8,000 randomized allocate/free operations with overlap and leak checks.
+  `memstress` in the userland test image maps/touches 256 MiB and forks a
+  64 MiB COW region. `mmtest` passed on PAE at 128 MiB, 1/2/4/8 GiB and on
+  486 at 128 MiB/1 GiB; the 8 GiB run allocated 7.5 MiB of metadata
+  dynamically and the 64 GiB span calculation reported about 52 MiB.
+  `memstress` passed on 486/1 GiB and PAE at 1/2 GiB. A focused userland test
+  (`mlocktest`) verified `mlock`/`munlock`, unmapped-range `ENOMEM`,
+  `MAP_LOCKED`, and `mlockall(MCL_CURRENT|MCL_FUTURE)`. The `devtest`
+  command line registers 64 extra block and 64 extra char devices and checks
+  root mount still succeeds; it passed.
+- **Memory locking:** `mlock`/`munlock` split VMAs at the requested boundaries,
+  mark `VM_LOCKED`, and `mlock` faults every page in the range. `mlockall`
+  supports `MCL_CURRENT` and `MCL_FUTURE`; future mappings and `MAP_LOCKED`
+  carry `VM_LOCKED`, and `MAP_LOCKED` populates its pages immediately. Fork
+  clears locks/`MCL_FUTURE` in the child and `exec` clears them in the
+  process. There is no swap/eviction and no RLIMIT_MEMLOCK charging.
+- **Memory limits:** no swap, no eviction. Initramfs is reserved in memory but
+  there is no unpacker yet.
 
 ## 7. Storage stack
 
@@ -360,7 +386,8 @@ self-update; the hidden initramfs is not exposed as a file.
   the ring buffer.
 - **TTY** (`driver/char/tty.c`): `/dev/tty0` (char 2), ANSI terminal on the
   active display backend; `serial_tty.c` provides `/dev/ttyS0` (char 17) with a
-  line discipline and termios, polling input through the PIT tick.
+  line discipline and termios, polling input through the selected scheduler
+  tick (LAPIC timer/HPET/PIT).
 - **Serial** (`driver/char/serial.c`): up to four UARTs, PCI UARTs first,
   then legacy COM1-COM4; polled I/O at 115200 8N1 (no UART IRQ), MMIO UARTs
   are skipped. `/dev/serial0`..`/dev/serial3` are char devices 10-13;
@@ -406,8 +433,8 @@ sleep state or battery/thermal support.
 | --- | --- | --- |
 | CPU | 486+ detection (CPUID or AC probe), x87/MMX/SSE/SSE2 state, TLS, GDT/TSS/IDT, runtime PAE/legacy paging selection | No 386 support, SMP or user threads |
 | Interrupts | PIC, local APIC, I/O APIC, ACPI MADT, MSI programming, PCI INTx/PIRQ, ISA IRQ/DMA ownership | No full AML `_PRT`, MSI-X or multi-CPU dispatch |
-| Timers | PIT 100 Hz, RTC, HPET, calibrated TSC, PIT clocksource, interval timers | LAPIC timer not used as clocksource; no POSIX timer devices |
-| Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), slab, vmalloc/ioremap, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce | No swap; metadata span capped at 3,000,000 pages (~11.4 GiB); non-PAE CPUs limited to RAM below 4 GiB |
+| Timers | LAPIC timer / HPET timer 1 / PIT scheduler tick priority, PIT counter, RTC, HPET/TSC/PIT clocksource, interval timers | No POSIX timer devices; no SMP per-CPU tick distribution |
+| Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, mlock/mlockall | No swap; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB |
 | Video | VGA text, stage-2 INT10 VBE, DISPI fallback, framebuffer console, `/dev/fb0` | No hardware-accelerated 2D/3D or multi-monitor |
 | Input | PS/2 keyboard/mouse, serial tty | No USB HID, touchpad or serial mouse |
 | Storage | IDE default (LBA48/LBA28, DMA/PIO), ATAPI CD (DMA, PIO fallback), AHCI unchanged, floppy A/B, MBR, write-through cache | No SCSI, USB storage, GPT or other floppy formats |
@@ -420,11 +447,11 @@ sleep state or battery/thermal support.
 ## 12. Explicit non-support and deferred work
 
 Not implemented: USB storage/HID, SCSI, GPT, El Torito or floppy/CD install
-boot, installer/rescue media, UEFI, SMP, physical memory beyond the static
-3,000,000-page (about 11.4 GiB span) buddy metadata limit, physical RAM above
-4 GiB on non-PAE CPUs, `arch_prctl`, socket ABI, TCP/UDP/DHCP/DNS,
-NE2000/3c90x/e1000, USB NICs, audio beyond PC speaker, APM, and ACPI
-XSDT/DSDT evaluation. The ACPI S5 SLP_TYP value is assumed rather
+boot, installer/rescue media, UEFI, SMP, physical addresses beyond the 64 GiB
+PAE limit, physical RAM above 4 GiB on non-PAE CPUs, RLIMIT_MEMLOCK charging,
+`arch_prctl`, socket ABI, TCP/UDP/DHCP/DNS, NE2000/3c90x/e1000, USB NICs,
+audio beyond PC speaker, APM, and ACPI XSDT/DSDT evaluation. The ACPI S5
+SLP_TYP value is assumed rather
 than parsed from `_S5`. ATA/AHCI DMA and ATAPI DMA are implemented; the ATA
 driver's PIO fallback remains available for controllers without bus-master
 IDE.

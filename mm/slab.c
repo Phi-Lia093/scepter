@@ -45,6 +45,12 @@ typedef struct {
 
 static slab_cache_t slab_caches[MAX_SLAB_CACHES];
 static int num_caches = 0;
+static int slab_ready = 0;
+
+int slab_allocator_ready(void)
+{
+    return slab_ready;
+}
 
 /* =========================================================================
  * Helper Functions
@@ -128,6 +134,7 @@ void slab_init(void)
     static const uint16_t sizes[] = {8, 16, 32, 64, 128, 256, 512, 1024, 2048};
     for (int i = 0; i < 9; i++)
         add_slab(sizes[i]);
+    slab_ready = 1;
 }
 
 /* =========================================================================

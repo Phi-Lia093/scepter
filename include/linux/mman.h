@@ -19,4 +19,9 @@
 #define LINUX_MAP_STACK         0x00020000
 #define LINUX_MAP_FIXED_NOREPLACE 0x00100000
 
+/* mlockall() flags. */
+#define LINUX_MCL_CURRENT  1
+#define LINUX_MCL_FUTURE   2
+#define LINUX_MCL_ONFAULT  4
+
 #endif /* _LINUX_MMAN_H */

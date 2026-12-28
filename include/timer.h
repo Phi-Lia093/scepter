@@ -5,11 +5,11 @@
 #include "kernel/sched.h"
 
 /* =========================================================================
- * System timer – i386 API.
+ * System timer - i386 API.
  *
- * The i386 PIT provides the periodic scheduling clock (IRQ0),
- * a global tick counter, and the wait queue woken on every tick
- * (used by nanosleep(), select()/poll() timeouts, ...).
+ * The scheduler tick source is selected after interrupt/clock init with the
+ * priority LAPIC timer > HPET timer > PIT.  The PIT counter is kept running
+ * for timer_read_count() busy-waits even when its IRQ is replaced.
  * ========================================================================= */
 
 /**
@@ -27,6 +27,16 @@ uint32_t timer_get_ticks(void);
  * timer_get_hz - Periodic timer interrupt frequency (e.g. 100).
  */
 uint32_t timer_get_hz(void);
+
+/* Choose the scheduler tick source after interrupt/clock initialization:
+ * LAPIC timer, then HPET timer, then the already-running PIT. */
+void timer_select_sched_source(uint32_t hz);
+const char *timer_source_name(void);
+
+/* HPET scheduler-timer hooks (one-shot timer 1 on IRQ8/GSI8). */
+int hpet_sched_timer_init(uint32_t hz);
+void hpet_sched_timer_rearm(void);
+void hpet_sched_timer_disable(void);
 
 /* =========================================================================
  * Clocksource abstraction

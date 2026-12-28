@@ -15,8 +15,9 @@ supported 486+ PC platform**, with the two deferrals noted below.  What landed:
   memory work (2026-12-28) replaces it with a real split/coalesce buddy
   allocator, selects PAE at boot on CPUID-capable CPUs, adds highmem with a
   kmap window and 64-bit physical page addresses on PAE, and manages the full
-  E820 usable range up to a 3,000,000-page metadata span (about 11.4 GiB).
-  Non-PAE 486 systems remain limited to RAM below 4 GiB.  A `MEM_DMA` zone
+  E820 usable range up to the 64 GiB PAE limit using dynamically allocated
+  metadata.  Non-PAE 486 systems remain limited to RAM below 4 GiB.  A
+  `MEM_DMA` zone
   restricts allocations to physical memory below 16 MiB, and a 64 KiB ISA
   bounce-buffer pool is carved from that zone at boot
   ([mm/dma.c](../../mm/dma.c), [mm/buddy.c](../../mm/buddy.c),
@@ -27,8 +28,9 @@ supported 486+ PC platform**, with the two deferrals noted below.  What landed:
   (`clock_gettime`/`clock_gettime64`, `time`, `gettimeofday`, file timestamp
   "now" and `settimeofday`) share the same realtime source.  `nanosleep` and
   `clock_nanosleep` use absolute monotonic deadlines, support `TIMER_ABSTIME`
-  and report remaining time on `EINTR` without 32-bit tick wrap.  The PIT
-  interrupt remains the scheduler tick/wait-queue source.
+  and report remaining time on `EINTR` without 32-bit tick wrap.  The
+  scheduler tick (and thus wait-queue wakeups) is now selected as LAPIC
+  timer > HPET timer > PIT.
 - **Resources.** PCI devices are registered with BAR sizing, per-device
   claim/release and cross-device BAR conflict checks; INTx uses the
   BIOS-programmed line or a PIIX/ICH PIRQ-link fallback; MSI capability
@@ -42,11 +44,11 @@ supported 486+ PC platform**, with the two deferrals noted below.  What landed:
   the child performs syscall writes (gettimeofday) into a shared COW page and
   into a never-touched page; the parent's data remains unchanged.
 
-**Deferred details:** the periodic tick is still the PIT IRQ rather than the
-LAPIC timer (the LAPIC is initialized for APIC mode; using it as a per-CPU
-clocksource belongs with the SMP work), and full AML `_PRT` evaluation is not
-implemented — the PIIX/ICH PIRQ router fallback covers the supported platform.
-Shared PCI INTx lines still have only one handler in the dispatch table.
+**Deferred details:** the scheduler tick source now follows LAPIC timer >
+HPET timer > PIT; using the LAPIC timer as a per-CPU tick in SMP remains
+future work. Full AML `_PRT` evaluation is not implemented — the PIIX/ICH
+PIRQ router fallback covers the supported platform. Shared PCI INTx lines
+still have only one handler in the dispatch table.
 
 The historical plan for this phase was:
 

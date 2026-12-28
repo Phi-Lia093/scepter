@@ -73,6 +73,6 @@ Torito/installer/rescue media and floppy/CD boot remain deferred.
 2. Triage the libc-test math failures (x87 excess precision in the test
    vendor build) and the `strptime` musl 1.2.6/test-suite version mismatch.
 3. Add the Open POSIX Test Suite and LTP subsets to the test matrix.
-4. Follow up 5.1 deferrals: LAPIC timer clocksource (SMP), AML `_PRT`, shared
-   PCI INTx handlers.
+4. Follow up 5.1 deferrals: per-CPU LAPIC timer scheduling for SMP, AML
+   `_PRT`, shared PCI INTx handlers.
 5. Keep the 386 rejection guard and the QEMU-only 486+ testing matrix.

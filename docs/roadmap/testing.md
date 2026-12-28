@@ -42,6 +42,8 @@ re-run on every revision; treat them as matrix coverage to expand.
     kmap, above-4-GiB pages, randomized allocate/free) and `memstress` (large
     user mappings, page faults and fork/COW) across PAE and non-PAE CPUs and
     RAM sizes.
+12. Scheduler tick source fallback (LAPIC timer/HPET/PIT), mlock/mlockall
+    semantics, and dynamic block/char registration above 32 devices.
 
 ### 6.3 Milestone 1 acceptance
 
@@ -78,6 +80,15 @@ tests except the known `strptime` failure; the final PAE/1 GiB functional run
 had the same single known failure.  `fputest` passed x87, MMX, SSE, SSE2 and
 MXCSR state across fork/yield/wait on 486, pentium3 and qemu32, and skipped
 correctly on `486,-fpu`.
+
+Scheduler/memory-locking/device checks (2026-12-28): the focused `mlocktest`
+userland run (with `sleep 2` and `/proc/uptime`) passed on 486, pentium3 and
+`isapc`; the selected scheduler source was HPET timer 1 on 486, LAPIC timer on
+pentium3, and PIT on `isapc`, and uptime advanced from 0 to 2 seconds in each
+run.  The `devtest` command line registered 64 extra block and 64 extra char
+devices, passed the registry check, and still mounted the root filesystem.
+The 8 GiB run allocated the buddy metadata dynamically (7.5 MiB at 16 MiB
+physical) and the `mmtest` 64 GiB metadata calculation reported about 52 MiB.
 
 Storage checks on this revision: the bootfs boot path was verified with
 `bootctl --install` (generation bump) and a corrupted `kernel.img` produced

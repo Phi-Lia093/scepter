@@ -4,6 +4,8 @@
 #include "timer.h"
 #include "driver/char/kbd.h"
 #include "kernel/sched.h"
+#include "mm/slab.h"
+#include "lib/string.h"
 #include "errno.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -11,21 +13,26 @@
 /* =========================================================================
  * Character device registry
  *
- * Uses a static fixed-size array so registration is allocation-free and
- * safe to call before buddy/slab are initialised.
+ * Dynamic list: there is no fixed 32-device table.  The early serial-tty
+ * registration runs after mm_init(), so kalloc() is available.
  * ========================================================================= */
 
-#define MAX_CHAR_DEVICES 32
-
-typedef struct {
+typedef struct char_device {
     int               prim_id;
     char_ops_t        ops;
     wait_queue_head_t read_wq;   /* waiters blocked in char_read_block() */
     int               block_read; /* 1 = char_read_block() may sleep       */
-    int               in_use;
+    struct char_device *next;
 } char_device_t;
 
-static char_device_t char_devices[MAX_CHAR_DEVICES];
+static char_device_t *char_devices;
+
+/* Early registrations (vga0, serial0-3) happen before slab_init().  Use a
+ * small bootstrap pool for those; once the slab is ready the list grows
+ * dynamically without the old 32-device cap. */
+#define EARLY_CHAR_DEVICES 16
+static char_device_t early_char_devices[EARLY_CHAR_DEVICES];
+static uint32_t early_char_used;
 
 /* -------------------------------------------------------------------------
  * Internal lookup
@@ -33,9 +40,9 @@ static char_device_t char_devices[MAX_CHAR_DEVICES];
 
 static char_device_t *find_char_device(int prim_id)
 {
-    for (int i = 0; i < MAX_CHAR_DEVICES; i++) {
-        if (char_devices[i].in_use && char_devices[i].prim_id == prim_id)
-            return &char_devices[i];
+    for (char_device_t *d = char_devices; d; d = d->next) {
+        if (d->prim_id == prim_id)
+            return d;
     }
     return NULL;
 }
@@ -52,17 +59,28 @@ int register_char_device(int prim_id, char_ops_t *ops)
     if (find_char_device(prim_id))
         return -1;   /* already registered */
 
-    for (int i = 0; i < MAX_CHAR_DEVICES; i++) {
-        if (!char_devices[i].in_use) {
-            char_devices[i].prim_id = prim_id;
-            char_devices[i].ops    = *ops;
-            init_waitqueue_head(&char_devices[i].read_wq);
-            char_devices[i].block_read = 0;
-            char_devices[i].in_use = 1;
-            return 0;
+    char_device_t *dev = NULL;
+    if (slab_allocator_ready())
+        dev = (char_device_t *)kalloc(sizeof(*dev));
+    if (!dev) {
+        for (int i = 0; i < EARLY_CHAR_DEVICES; i++) {
+            if (!(early_char_used & (1u << i))) {
+                early_char_used |= (1u << i);
+                dev = &early_char_devices[i];
+                break;
+            }
         }
     }
-    return -1;   /* table full */
+    if (!dev)
+        return -1;
+    memset(dev, 0, sizeof(*dev));
+    dev->prim_id = prim_id;
+    dev->ops = *ops;
+    init_waitqueue_head(&dev->read_wq);
+    dev->block_read = 0;
+    dev->next = char_devices;
+    char_devices = dev;
+    return 0;
 }
 
 /* =========================================================================
@@ -155,11 +173,9 @@ int char_mmap(int prim_id, int scnd_id, uint32_t length, uint32_t *phys)
  * Aggregator – initialise all character devices in dependency order
  *
  * Each xxx_init() call handles its own driver registration and devfs node
- * creation internally.  This function is safe to call before the buddy and
- * slab allocators are ready because:
- *   - register_char_device() uses a static array (no kalloc)
- *   - devfs_register_device() uses a static array (no kalloc)
- *   - vga/tty/pit/kbd hardware init requires only I/O port access
+ * creation internally.  Early registrations use the small bootstrap pool in
+ * register_char_device(); after mm_init() the list grows dynamically.  Devfs
+ * registration uses its own static node array.
  * ========================================================================= */
 
 void char_init(void)
