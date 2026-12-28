@@ -96,6 +96,10 @@ media/installer work is deferred as requested.**
   8-hex-digit volume serial formatted `XXXX-XXXX`.  The userland `mount`
   command can probe the type automatically (`mount /dev/hda1 /mnt`), and the
   mount syscall accepts an empty/`auto` filesystem type for the same probe.
+  MBR parsing follows extended EBR chains (types `0x05`/`0x0F`/`0x85`) and
+  stores primary and logical partitions dynamically per disk; `scnd_id`
+  selects primary 1-4 or logical 5-255 and one partition block device per disk
+  exposes all of them.
 - The boot volume is a small filesystem (`bootfs`, type 0xDA) with exactly two
   files, `bcb` and `kernel.img` (8 MiB fixed-size kernel image).  It is
   mountable as `bootvol`; existing files can be overwritten in place for

@@ -1,24 +1,33 @@
 #include "driver/block/part_mbr.h"
 #include "driver/driver.h"
 #include "fs/fs.h"
+#include "fs/devfs.h"
+#include "mm/slab.h"
 #include "lib/printk.h"
 #include "lib/string.h"
 #include <stddef.h>
 #include <stdint.h>
 
 /* =========================================================================
- * Global Partition Table
- * 
- * Store partition info for all registered disks (max MBR_MAX_DISKS × 4)
+ * MBR / EBR Partition Support
+ *
+ * One partition block device is registered per disk (prim_id =
+ * base_prim + 4 + disk_idx).  Its scnd_id selects the partition:
+ * primary 1-4 and logical partitions numbered from 5 up the EBR chain.
+ * Partition metadata is a dynamically allocated linked list per disk.
  * ========================================================================= */
 
-static partition_info_t partitions[MBR_MAX_DISKS][MBR_PARTITION_COUNT];
+#define MBR_MAX_LOGICAL 128
+
+typedef struct mbr_part_node {
+    partition_info_t info;
+    struct mbr_part_node *next;
+} mbr_part_node_t;
+
+static mbr_part_node_t *partitions[MBR_MAX_DISKS];
 
 /* =========================================================================
  * Registered Disk Table
- *
- * Block drivers (IDE, AHCI) call mbr_register_disk() to make their raw
- * disks visible to the MBR scanner.  mbr_init() walks this table.
  * ========================================================================= */
 
 typedef struct {
@@ -53,72 +62,183 @@ void mbr_register_disk(const char *name, int base_prim, int disk_idx,
 }
 
 /* =========================================================================
- * Helper Functions
+ * Partition list helpers
  * ========================================================================= */
 
-/**
- * Parse MBR from a disk and populate partition table
- * Returns number of valid partitions found
+static mbr_part_node_t *mbr_find_part(int disk_index, int partition_num)
+{
+    if (disk_index < 0 || disk_index >= MBR_MAX_DISKS ||
+        partition_num < 1 || partition_num > 255)
+        return NULL;
+    for (mbr_part_node_t *p = partitions[disk_index]; p; p = p->next) {
+        if (p->info.partition_num == partition_num)
+            return p;
+    }
+    return NULL;
+}
+
+static int mbr_add_partition(int disk_index, const partition_info_t *info)
+{
+    mbr_part_node_t *node;
+
+    if (disk_index < 0 || disk_index >= MBR_MAX_DISKS || !info)
+        return -1;
+    node = (mbr_part_node_t *)kalloc(sizeof(*node));
+    if (!node)
+        return -1;
+    memset(node, 0, sizeof(*node));
+    node->info = *info;
+
+    /* Append so scnd_id order matches discovery order. */
+    if (!partitions[disk_index]) {
+        partitions[disk_index] = node;
+    } else {
+        mbr_part_node_t *tail = partitions[disk_index];
+        while (tail->next)
+            tail = tail->next;
+        tail->next = node;
+    }
+    return 0;
+}
+
+static void mbr_free_disk_partitions(int disk_index)
+{
+    mbr_part_node_t *p = partitions[disk_index];
+
+    partitions[disk_index] = NULL;
+    while (p) {
+        mbr_part_node_t *next = p->next;
+        kfree(p);
+        p = next;
+    }
+}
+
+static bool mbr_is_extended_type(uint8_t type)
+{
+    return type == PART_TYPE_EXTENDED ||
+           type == PART_TYPE_EXTENDED_LBA ||
+           type == PART_TYPE_LINUX_EXTENDED;
+}
+
+/*
+ * Walk the EBR chain rooted at ext_base.  Standard MBR conventions:
+ *   - entry[0] describes a logical partition relative to the current EBR
+ *   - entry[1] points to the next EBR relative to the extended base
  */
+static int mbr_scan_extended(mbr_disk_t *d, int disk_index,
+                             uint32_t ext_base, int *next_logical)
+{
+    uint32_t ebr_lba = ext_base;
+    int found = 0;
+
+    for (int depth = 0; depth < MBR_MAX_LOGICAL; depth++) {
+        uint8_t ebr_buffer[512];
+        mbr_t *ebr = (mbr_t *)ebr_buffer;
+        mbr_partition_entry_t *entry, *next;
+        partition_info_t info;
+
+        if (*next_logical > 255)
+            break;
+        if (d->read(d->disk_idx, ebr_lba, 1, ebr_buffer) != 0)
+            break;
+        if (ebr->signature != MBR_SIGNATURE)
+            break;
+
+        entry = &ebr->partitions[0];
+        if (entry->type != PART_TYPE_EMPTY && entry->lba_count > 0) {
+            uint32_t start = ebr_lba + entry->lba_start;
+            if (start >= ebr_lba) {      /* ignore overflow */
+                memset(&info, 0, sizeof(info));
+                info.valid = true;
+                info.disk_id = (uint8_t)disk_index;
+                info.partition_num = (uint8_t)(*next_logical);
+                info.type = entry->type;
+                info.bootable = (entry->status == 0x80);
+                info.lba_start = start;
+                info.lba_count = entry->lba_count;
+                if (mbr_add_partition(disk_index, &info) == 0) {
+                    (*next_logical)++;
+                    found++;
+                }
+            }
+        }
+
+        next = &ebr->partitions[1];
+        if (next->lba_start == 0 || next->lba_count == 0)
+            break;
+        {
+            uint32_t next_lba = ext_base + next->lba_start;
+            if (next_lba < ext_base || next_lba == ebr_lba)
+                break;
+            ebr_lba = next_lba;
+        }
+    }
+    return found;
+}
+
+/* =========================================================================
+ * MBR parsing
+ * ========================================================================= */
+
 static int mbr_parse_disk(int disk_index)
 {
     uint8_t mbr_buffer[512];
     mbr_t *mbr = (mbr_t *)mbr_buffer;
     mbr_disk_t *d = &mbr_disks[disk_index];
     int partition_count = 0;
-    
-    /* Read MBR (sector 0) through the disk's registered read function */
+    int next_logical = 5;
+
     if (d->read(d->disk_idx, 0, 1, mbr_buffer) != 0) {
         printk("[MBR] Failed to read MBR from %s\n", d->name);
         return 0;
     }
-    
-    /* Verify MBR signature */
     if (mbr->signature != MBR_SIGNATURE) {
-        printk("[MBR] Invalid MBR signature on %s (0x%04x)\n", 
+        printk("[MBR] Invalid MBR signature on %s (0x%04x)\n",
                d->name, mbr->signature);
         return 0;
     }
-    
-    /* Parse partition entries */
+
     for (int i = 0; i < MBR_PARTITION_COUNT; i++) {
         mbr_partition_entry_t *entry = &mbr->partitions[i];
-        partition_info_t *part = &partitions[disk_index][i];
-        
-        /* Check if partition exists (non-zero type) */
-        if (entry->type != PART_TYPE_EMPTY && entry->lba_count > 0) {
-            part->valid = true;
-            part->disk_id = disk_index;
-            part->partition_num = i + 1;  /* 1-based partition numbering */
-            part->type = entry->type;
-            part->bootable = (entry->status == 0x80);
-            part->lba_start = entry->lba_start;
-            part->lba_count = entry->lba_count;
+        partition_info_t info;
+
+        if (entry->type == PART_TYPE_EMPTY || entry->lba_count == 0)
+            continue;
+
+        memset(&info, 0, sizeof(info));
+        info.valid = true;
+        info.disk_id = (uint8_t)disk_index;
+        info.partition_num = (uint8_t)(i + 1);
+        info.type = entry->type;
+        info.bootable = (entry->status == 0x80);
+        info.lba_start = entry->lba_start;
+        info.lba_count = entry->lba_count;
+        if (mbr_add_partition(disk_index, &info) == 0)
             partition_count++;
-        } else {
-            part->valid = false;
-        }
+
+        if (mbr_is_extended_type(entry->type))
+            partition_count += mbr_scan_extended(d, disk_index,
+                                                 entry->lba_start,
+                                                 &next_logical);
     }
-    
     return partition_count;
 }
 
-/**
- * Get partition type name for printing
- */
 static const char *mbr_get_type_name(uint8_t type)
 {
     switch (type) {
-        case PART_TYPE_EMPTY:       return "Empty";
-        case PART_TYPE_FAT16_LBA:   return "FAT16-LBA";
-        case PART_TYPE_FAT32_LBA:   return "FAT32-LBA";
-        case PART_TYPE_BOOTFS:      return "Scepter boot";
-        case PART_TYPE_NTFS:        return "NTFS";
-        case PART_TYPE_MINIX:       return "Minix";
-        case PART_TYPE_LINUX:       return "Linux";
-        case PART_TYPE_LINUX_SWAP:  return "Linux Swap";
-        case PART_TYPE_EXTENDED:    return "Extended";
-        default:                    return "Unknown";
+        case PART_TYPE_EMPTY:           return "Empty";
+        case PART_TYPE_FAT16_LBA:       return "FAT16-LBA";
+        case PART_TYPE_FAT32_LBA:       return "FAT32-LBA";
+        case PART_TYPE_BOOTFS:          return "Scepter boot";
+        case PART_TYPE_NTFS:            return "NTFS";
+        case PART_TYPE_MINIX:           return "Minix";
+        case PART_TYPE_LINUX:           return "Linux";
+        case PART_TYPE_LINUX_SWAP:      return "Linux Swap";
+        case PART_TYPE_EXTENDED:        return "Extended";
+        case PART_TYPE_EXTENDED_LBA:    return "Extended-LBA";
+        case PART_TYPE_LINUX_EXTENDED:  return "Linux Extended";
+        default:                        return "Unknown";
     }
 }
 
@@ -126,8 +246,6 @@ static const char *mbr_get_type_name(uint8_t type)
  * Block Device Callbacks for Partitions
  * ========================================================================= */
 
-/* Find the MBR disk table index whose partition block device has this
- * prim_id (partition prim_id = base_prim + 4 + disk_idx). */
 static int mbr_find_partition_disk(int prim_id)
 {
     for (int i = 0; i < mbr_disk_count; i++) {
@@ -137,139 +255,120 @@ static int mbr_find_partition_disk(int prim_id)
     return -1;
 }
 
-/**
- * Partition block device read callback
- * prim_id: partition block device (hdaX=4..7, sdaX=12..15)
- * scnd_id: partition number (1-4)
- * offset: sector offset within partition (0-based)
- * count: number of blocks
- */
-static int part_block_read(int prim_id, int scnd_id, void *buf, uint32_t offset, size_t count)
+static int part_block_read(int prim_id, int scnd_id, void *buf,
+                           uint32_t offset, size_t count)
 {
     int d_idx = mbr_find_partition_disk(prim_id);
+    mbr_part_node_t *node;
+
     if (d_idx < 0)
         return -1;
+    node = mbr_find_part(d_idx, scnd_id);
+    if (!node || !node->info.valid)
+        return -1;
+    if (offset >= node->info.lba_count ||
+        count > (size_t)(node->info.lba_count - offset))
+        return -1;
 
-    mbr_disk_t *d = &mbr_disks[d_idx];
-
-    /* Validate partition number (1-4) */
-    if (scnd_id < 1 || scnd_id > MBR_PARTITION_COUNT) {
-        return -1;
-    }
-    
-    /* Get partition info */
-    partition_info_t *part = &partitions[d_idx][scnd_id - 1];
-    
-    /* Check if partition exists */
-    if (!part->valid) {
-        return -1;
-    }
-    
-    /* Check bounds */
-    if (offset >= part->lba_count || offset + count > part->lba_count) {
-        return -1;
-    }
-    
-    /* Calculate absolute LBA and read from the underlying raw disk */
-    uint32_t absolute_lba = part->lba_start + offset;
-    return bread(d->base_prim + d->disk_idx, 0, buf, absolute_lba, count);
+    return bread(mbr_disks[d_idx].base_prim + mbr_disks[d_idx].disk_idx, 0,
+                 buf, node->info.lba_start + offset, count);
 }
 
-/**
- * Partition block device write callback
- */
-static int part_block_write(int prim_id, int scnd_id, const void *buf, uint32_t offset, size_t count)
+static int part_block_write(int prim_id, int scnd_id, const void *buf,
+                            uint32_t offset, size_t count)
 {
     int d_idx = mbr_find_partition_disk(prim_id);
+    mbr_part_node_t *node;
+
     if (d_idx < 0)
         return -1;
+    node = mbr_find_part(d_idx, scnd_id);
+    if (!node || !node->info.valid)
+        return -1;
+    if (offset >= node->info.lba_count ||
+        count > (size_t)(node->info.lba_count - offset))
+        return -1;
 
-    mbr_disk_t *d = &mbr_disks[d_idx];
-
-    /* Validate partition number (1-4) */
-    if (scnd_id < 1 || scnd_id > MBR_PARTITION_COUNT) {
-        return -1;
-    }
-    
-    /* Get partition info */
-    partition_info_t *part = &partitions[d_idx][scnd_id - 1];
-    
-    /* Check if partition exists */
-    if (!part->valid) {
-        return -1;
-    }
-    
-    /* Check bounds */
-    if (offset >= part->lba_count || offset + count > part->lba_count) {
-        return -1;
-    }
-    
-    /* Calculate absolute LBA and write to the underlying raw disk */
-    uint32_t absolute_lba = part->lba_start + offset;
-    return bwrite(d->base_prim + d->disk_idx, 0, buf, absolute_lba, count);
+    return bwrite(mbr_disks[d_idx].base_prim + mbr_disks[d_idx].disk_idx, 0,
+                  buf, node->info.lba_start + offset, count);
 }
 
 /* =========================================================================
  * Public API
  * ========================================================================= */
 
+static void mbr_make_node_name(const char *disk, int part_num,
+                               char *out, size_t out_size)
+{
+    size_t n = 0;
+    char digits[4];
+    int d = 0;
+
+    while (disk[n] && n + 4 < out_size) {
+        out[n] = disk[n];
+        n++;
+    }
+    if (part_num <= 0)
+        part_num = 1;
+    while (part_num > 0 && d < 3) {
+        digits[d++] = (char)('0' + (part_num % 10));
+        part_num /= 10;
+    }
+    while (d > 0 && n + 1 < out_size)
+        out[n++] = digits[--d];
+    out[n] = '\0';
+}
+
+int mbr_partition_numbers_for_prim(int prim_id, int *nums, int max)
+{
+    int d_idx = mbr_find_partition_disk(prim_id);
+    int n = 0;
+
+    if (d_idx < 0 || !nums || max <= 0)
+        return 0;
+    for (mbr_part_node_t *p = partitions[d_idx]; p && n < max; p = p->next) {
+        if (p->info.valid)
+            nums[n++] = p->info.partition_num;
+    }
+    return n;
+}
+
 void mbr_init(void)
 {
     printk("[MBR] Scanning partition tables...\n");
-    
+
     block_ops_t part_ops = {
         .read = part_block_read,
         .write = part_block_write,
         .ioctl = NULL
     };
-    
     int total_partitions = 0;
-    
-    /* Initialize partition table */
-    for (int disk = 0; disk < MBR_MAX_DISKS; disk++) {
-        for (int part = 0; part < MBR_PARTITION_COUNT; part++) {
-            partitions[disk][part].valid = false;
-        }
-    }
-    
-    /* Scan every registered disk (IDE + AHCI) for partitions */
+
+    for (int disk = 0; disk < MBR_MAX_DISKS; disk++)
+        mbr_free_disk_partitions(disk);
+
     for (int d_idx = 0; d_idx < mbr_disk_count; d_idx++) {
         mbr_disk_t *d = &mbr_disks[d_idx];
-        
-        /* Parse MBR */
         int part_count = mbr_parse_disk(d_idx);
-        
+
         if (part_count > 0) {
-            /* Register partition block device for this disk.
-             * Partition prim_id = base_prim + 4 + disk_idx, so the
-             * underlying raw disk is prim_id - 4 (part_block_read/write
-             * rely on this mapping). */
             int prim_id = d->base_prim + 4 + d->disk_idx;
-            
+
             if (register_block_device(prim_id, &part_ops) == 0) {
-                printk("[MBR] Registered %sX (partitions) as block device %d\n",
+                printk("[MBR] Registered %sX (all partitions) as block device %d\n",
                        d->name, prim_id);
             }
 
-            /* Expose each valid partition as /dev/<disk>X (e.g. /dev/sda1,
-             * /dev/hdb2) so mount(2) can resolve it by name. */
-            for (int i = 0; i < MBR_PARTITION_COUNT; i++) {
-                if (partitions[d_idx][i].valid) {
-                    extern int devfs_register_device(const char *, uint8_t, int, int);
-                    char node[8];
-                    int n = 0;
-                    const char *dn = d->name;
-                    while (dn[n] && n < 4) {
-                        node[n] = dn[n];
-                        n++;
-                    }
-                    node[n++] = (char)('0' + partitions[d_idx][i].partition_num);
-                    node[n] = '\0';
-                    devfs_register_device(node, DT_BLKDEV, prim_id,
-                                          partitions[d_idx][i].partition_num);
-                }
+            for (mbr_part_node_t *p = partitions[d_idx]; p; p = p->next) {
+                if (!p->info.valid)
+                    continue;
+                char node[16];
+                mbr_make_node_name(d->name, p->info.partition_num,
+                                   node, sizeof(node));
+                devfs_register_device(node, DT_BLKDEV, prim_id,
+                                      p->info.partition_num);
             }
-            
+
             printk("[MBR] Found %d partition%s on %s\n",
                    part_count, part_count > 1 ? "s" : "", d->name);
             total_partitions += part_count;
@@ -277,156 +376,92 @@ void mbr_init(void)
             printk("[MBR] No valid partitions on %s\n", d->name);
         }
     }
-    
-    printk("[MBR] Total: %d partition%s\n", 
+
+    printk("[MBR] Total: %d partition%s\n",
            total_partitions, total_partitions != 1 ? "s" : "");
 }
 
 void mbr_print_partitions(void)
 {
     printk("\n=== Partition Table ===\n");
-    
+
     for (int d_idx = 0; d_idx < mbr_disk_count; d_idx++) {
         mbr_disk_t *d = &mbr_disks[d_idx];
-        
-        bool has_partitions = false;
-        for (int i = 0; i < MBR_PARTITION_COUNT; i++) {
-            if (partitions[d_idx][i].valid) {
-                has_partitions = true;
-                break;
-            }
-        }
-        
-        if (!has_partitions) {
+        mbr_part_node_t *p = partitions[d_idx];
+
+        if (!p)
             continue;
-        }
-        
         printk("\n%s:\n", d->name);
-        
-        for (int i = 0; i < MBR_PARTITION_COUNT; i++) {
-            partition_info_t *part = &partitions[d_idx][i];
-            
-            if (part->valid) {
-                uint32_t size_mb = (part->lba_count / 2048);  /* sectors * 512 / (1024*1024) */
-                
-                printk("  %s%d: %s%s, Start: %u, Size: %u MB (%u sectors)\n",
-                       d->name,
-                       part->partition_num,
-                       part->bootable ? "[BOOT] " : "",
-                       mbr_get_type_name(part->type),
-                       part->lba_start,
-                       size_mb,
-                       part->lba_count);
-            }
+        for (; p; p = p->next) {
+            partition_info_t *part = &p->info;
+            if (!part->valid)
+                continue;
+            uint32_t size_mb = part->lba_count / 2048;
+            printk("  %s%d: %s%s, Start: %u, Size: %u MB (%u sectors)\n",
+                   d->name, part->partition_num,
+                   part->bootable ? "[BOOT] " : "",
+                   mbr_get_type_name(part->type),
+                   part->lba_start, size_mb, part->lba_count);
         }
     }
-    
     printk("\n");
 }
 
 const partition_info_t *mbr_get_partition_info(int disk_id, int partition_num)
 {
-    /* Validate parameters (disk_id indexes the MBR disk table) */
-    if (disk_id < 0 || disk_id >= mbr_disk_count) {
+    mbr_part_node_t *p = mbr_find_part(disk_id, partition_num);
+    if (!p || !p->info.valid)
         return NULL;
-    }
-    
-    if (partition_num < 1 || partition_num > MBR_PARTITION_COUNT) {
-        return NULL;
-    }
-    
-    partition_info_t *part = &partitions[disk_id][partition_num - 1];
-    
-    if (!part->valid) {
-        return NULL;
-    }
-    
-    return part;
+    return &p->info;
 }
 
-int mbr_read_partition(uint8_t disk_id, uint8_t partition_num, 
+int mbr_read_partition(uint8_t disk_id, uint8_t partition_num,
                        uint32_t sector_offset, uint8_t count, void *buffer)
 {
-    /* Validate disk_id (index into the MBR disk table) */
-    if (disk_id >= mbr_disk_count) {
+    mbr_part_node_t *node = mbr_find_part(disk_id, partition_num);
+    partition_info_t *part;
+
+    if (!node || !node->info.valid)
         return -1;
-    }
-    
-    /* Validate partition number (1-4) */
-    if (partition_num < 1 || partition_num > MBR_PARTITION_COUNT) {
-        return -1;
-    }
-    
-    /* Get partition info */
-    partition_info_t *part = &partitions[disk_id][partition_num - 1];
-    
-    /* Check if partition exists */
-    if (!part->valid) {
-        return -1;
-    }
-    
-    /* CRITICAL: Check sector bounds to prevent reading beyond partition */
+    part = &node->info;
     if (sector_offset >= part->lba_count) {
         printk("[MBR] ERROR: sector_offset %u >= partition size %u\n",
                sector_offset, part->lba_count);
         return -1;
     }
-    
-    if (sector_offset + count > part->lba_count) {
+    if (count > part->lba_count - sector_offset) {
         printk("[MBR] ERROR: read would exceed partition bounds "
                "(offset=%u, count=%u, partition_size=%u)\n",
                sector_offset, count, part->lba_count);
         return -1;
     }
-    
-    /* CRITICAL FIX: Calculate absolute LBA by adding partition start to offset
-     * This was the bug - the old code forgot to add sector_offset! */
-    uint32_t absolute_lba = part->lba_start + sector_offset;
-    
-    /* Read from the underlying disk through its registered read function */
     return mbr_disks[disk_id].read(mbr_disks[disk_id].disk_idx,
-                                   absolute_lba, count, buffer);
+                                   part->lba_start + sector_offset,
+                                   count, buffer);
 }
 
 int mbr_write_partition(uint8_t disk_id, uint8_t partition_num,
-                        uint32_t sector_offset, uint8_t count, const void *buffer)
+                        uint32_t sector_offset, uint8_t count,
+                        const void *buffer)
 {
-    /* Validate disk_id (index into the MBR disk table) */
-    if (disk_id >= mbr_disk_count) {
+    mbr_part_node_t *node = mbr_find_part(disk_id, partition_num);
+    partition_info_t *part;
+
+    if (!node || !node->info.valid)
         return -1;
-    }
-    
-    /* Validate partition number (1-4) */
-    if (partition_num < 1 || partition_num > MBR_PARTITION_COUNT) {
-        return -1;
-    }
-    
-    /* Get partition info */
-    partition_info_t *part = &partitions[disk_id][partition_num - 1];
-    
-    /* Check if partition exists */
-    if (!part->valid) {
-        return -1;
-    }
-    
-    /* CRITICAL: Check sector bounds to prevent writing beyond partition */
+    part = &node->info;
     if (sector_offset >= part->lba_count) {
         printk("[MBR] ERROR: sector_offset %u >= partition size %u\n",
                sector_offset, part->lba_count);
         return -1;
     }
-    
-    if (sector_offset + count > part->lba_count) {
+    if (count > part->lba_count - sector_offset) {
         printk("[MBR] ERROR: write would exceed partition bounds "
                "(offset=%u, count=%u, partition_size=%u)\n",
                sector_offset, count, part->lba_count);
         return -1;
     }
-    
-    /* CRITICAL FIX: Calculate absolute LBA by adding partition start to offset */
-    uint32_t absolute_lba = part->lba_start + sector_offset;
-    
-    /* Write to the underlying disk through its registered write function */
     return mbr_disks[disk_id].write(mbr_disks[disk_id].disk_idx,
-                                    absolute_lba, count, buffer);
+                                    part->lba_start + sector_offset,
+                                    count, buffer);
 }

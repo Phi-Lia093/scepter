@@ -279,9 +279,9 @@ Block IDs are:
 | ID | Device | Notes |
 | ---: | --- | --- |
 | 0-3 | `/dev/hda`..`/dev/hdd` | IDE/ATA raw disks |
-| 4-7 | `/dev/hda1`..`/dev/hdd4` | One IDE partition block device per disk; `scnd_id` selects partition 1-4 |
+| 4-7 | `/dev/hda1`..`/dev/hddN` | One IDE partition block device per disk; `scnd_id` selects primary 1-4 and logical 5-255 |
 | 8-11 | `/dev/sda`..`/dev/sdd` | AHCI raw disks; not the default test/boot disk |
-| 12-15 | `/dev/sda1`..`/dev/sdd4` | One AHCI partition block device per disk; `scnd_id` selects partition 1-4 |
+| 12-15 | `/dev/sda1`..`/dev/sddN` | One AHCI partition block device per disk; `scnd_id` selects primary 1-4 and logical 5-255 |
 | 16 | `/dev/cd0` | ATAPI CD-ROM; 2048-byte logical sectors |
 | 17 | `/dev/fd0` | 1.44 MB floppy drive A |
 | 18 | `/dev/fd1` | 1.44 MB floppy drive B |
@@ -326,24 +326,32 @@ supported.
 
 ### 7.5 Partitions and MBR
 
-`driver/block/part_mbr.c` parses MBR partition tables, registers partition
-block devices and exposes each valid primary partition as a devfs node. Only
-primary partitions 1-4 are handled; GPT, extended/logical chains and other
-partition schemes are absent.
+`driver/block/part_mbr.c` parses primary MBR entries and follows EBR chains
+for extended partitions (`0x05`, `0x0F`, `0x85`). Partition metadata is a
+dynamic linked list per disk; primary partitions keep numbers 1-4 and logical
+partitions are numbered from 5 upward. One partition block device is
+registered per disk and `scnd_id` selects any primary or logical partition on
+that disk. Devfs exposes `/dev/hda1`..`/dev/hdaN` with multi-digit support
+(e.g. `hdb10`). The extended container itself is exposed as its primary
+number, while its logical partitions are exposed as 5, 6, ...; GPT, other
+partition schemes and EBR chains outside the 128-link safety limit are not
+supported. A QEMU test disk with a primary partition, an extended container
+and logical partitions 5-7 was detected as `hdb1/hdb2/hdb5/hdb6/hdb7`;
+`mount /dev/hdb5 /mnt` read and wrote the ext2 filesystem successfully.
 
 ### 7.6 Root filesystem discovery
 
 `kernel/kernel.c` parses `root=` and `console=` from the boot command line.
 Root selection is:
 
-1. `root=UUID=...` or `root=LABEL=...`: probe partition devices first
-   (partitions 1-4), then non-partition devices with `scnd_id=0`, then raw
-   IDE/AHCI disks in a second pass. This avoids treating a partitioned disk as
-   a whole filesystem.
-2. `root=/dev/...`: resolve the device name through devfs and try that
-   device/partition.
-3. Any failure falls back to the BCB `root_partition` (default 2) on the first
-   registered partition device that probes successfully.
+1. `root=UUID=...` or `root=LABEL=...`: probe every primary/logical
+   partition device first, then non-partition devices with `scnd_id=0`, then
+   raw IDE/AHCI disks in a second pass. This avoids treating a partitioned
+   disk as a whole filesystem.
+2. `root=/dev/...`: resolve the device name (including multi-digit logical
+   names such as `/dev/hda5`) through devfs and try that device/partition.
+3. Any failure falls back to the BCB `root_partition` (default 2, range
+   1-255) on the first registered partition device that probes successfully.
 
 Probe callbacks run in filesystem registration order: minix3, ext2, FAT,
 ISO9660, bootvol. A successful probe returns a label/UUID where the driver
@@ -437,7 +445,7 @@ sleep state or battery/thermal support.
 | Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, mlock/mlockall | No swap; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB |
 | Video | VGA text, stage-2 INT10 VBE, DISPI fallback, framebuffer console, `/dev/fb0` | No hardware-accelerated 2D/3D or multi-monitor |
 | Input | PS/2 keyboard/mouse, serial tty | No USB HID, touchpad or serial mouse |
-| Storage | IDE default (LBA48/LBA28, DMA/PIO), ATAPI CD (DMA, PIO fallback), AHCI unchanged, floppy A/B, MBR, write-through cache | No SCSI, USB storage, GPT or other floppy formats |
+| Storage | IDE default (LBA48/LBA28, DMA/PIO), ATAPI CD (DMA, PIO fallback), AHCI unchanged, floppy A/B, MBR primary + extended/logical (scnd_id selectable), write-through cache | No SCSI, USB storage, GPT or other floppy formats |
 | Filesystems | ext2, minix3, FAT12/16/32, ISO9660, bootfs, devfs, procfs, tmpfs | No exFAT, ext3 journal, Joliet/Rock Ridge, backup FSInfo, ISO multi-extent |
 | Network | loopback, RTL8139, ARP/ICMP | No socket ABI, TCP/UDP, DHCP, DNS, other NICs |
 | Sound | PC speaker | No SB16/AdLib/AC'97/PCM audio |

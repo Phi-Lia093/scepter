@@ -139,8 +139,11 @@ static int root_devname_target(const char *spec, int *dev, int *part)
     if (strncmp(spec, "/dev/", 5) != 0)
         return 0;
     n = spec + 5;
-    if (strlen(n) == 4 && n[3] >= '1' && n[3] <= '4') {
+    {
         int base = -1;
+        const char *p;
+        int part_num = 0;
+
         if (strncmp(n, "hda", 3) == 0) base = 4;
         else if (strncmp(n, "hdb", 3) == 0) base = 5;
         else if (strncmp(n, "hdc", 3) == 0) base = 6;
@@ -150,8 +153,19 @@ static int root_devname_target(const char *spec, int *dev, int *part)
         else if (strncmp(n, "sdc", 3) == 0) base = 14;
         else if (strncmp(n, "sdd", 3) == 0) base = 15;
         if (base >= 0) {
+            p = n + 3;
+            if (*p < '1' || *p > '9')
+                return 0;
+            while (*p >= '0' && *p <= '9') {
+                part_num = part_num * 10 + (*p - '0');
+                if (part_num > 255)
+                    return 0;
+                p++;
+            }
+            if (*p != '\0' || part_num < 1)
+                return 0;
             *dev = base;
-            *part = n[3] - '0';
+            *part = part_num;
             return 1;
         }
     }
@@ -188,8 +202,10 @@ static int mount_root_filesystem(void)
             for (int i = 0; i < n; i++) {
                 int id = ids[i];
                 if (root_is_partition_dev(id)) {
-                    for (int p = 1; p <= 4; p++)
-                        if (try_mount_root_candidate(id, p, 1))
+                    int parts[256];
+                    int pn = mbr_partition_numbers_for_prim(id, parts, 256);
+                    for (int j = 0; j < pn; j++)
+                        if (try_mount_root_candidate(id, parts[j], 1))
                             return 1;
                 } else if (id >= 16) {
                     if (try_mount_root_candidate(id, 0, 1))
@@ -225,7 +241,7 @@ static int mount_root_filesystem(void)
     /* Fallback: the BCB root_partition on any registered partition device. */
     int root_part = 2;
     if (g_boot_info && g_boot_info->root_partition >= 1 &&
-        g_boot_info->root_partition <= 4)
+        g_boot_info->root_partition <= 255)
         root_part = (int)g_boot_info->root_partition;
     for (int i = 0; i < n; i++) {
         if (root_is_partition_dev(ids[i]) &&

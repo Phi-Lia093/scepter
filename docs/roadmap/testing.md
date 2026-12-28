@@ -107,5 +107,6 @@ FAT32 FSInfo free-count/next-free updates.  `ftruncate` through musl's
 discovery was verified with `root=LABEL=ScepterRoot` and a canonical ext2
 UUID, plus FAT label/serial and ISO label matching.  The userland
 `mount /dev/hda1 /mnt` auto-probe was verified for bootfs, FAT and ISO9660.
-The IDE path exercised LBA48 and bus-master DMA reads/writes (no PIO fallback
-was logged).
+An extended-MBR test disk exposed primary `hdb1` and logical `hdb5`-`hdb7`;
+`mount /dev/hdb5 /mnt` read and wrote its ext2 filesystem.  The IDE path
+exercised LBA48 and bus-master DMA reads/writes (no PIO fallback was logged).

@@ -253,11 +253,15 @@
   basic ISO9660/PVD.  Root discovery accepts `root=UUID=...` /
   `root=LABEL=...` (ext2, FAT, ISO9660) and `root=/dev/...`, with the BCB
   `root_partition` fallback; userland `mount` and the mount syscall auto-probe
-  the filesystem type.  Verified in QEMU: FAT12 floppy (fd0, plus fd1 with a
-  second image), FAT16 and FAT32 disks, ISO9660 CD through ATAPI DMA, ext2
-  root, root=LABEL on ext2/FAT/ISO, root=UUID on ext2/FAT, FAT write tests on
-  all three FAT variants, `mount /dev/hda1 /mnt`, and a userland test of
-  bootvol restrictions and in-place bcb/kernel writes.  IDE remains the
+  the filesystem type.  MBR parsing now follows extended EBR chains and keeps
+  all primary/logical partitions in per-disk dynamic lists; `scnd_id` selects
+  primary 1-4 or logical 5-255, and root discovery probes every partition.
+  Verified in QEMU: FAT12 floppy (fd0, plus fd1 with a second image), FAT16
+  and FAT32 disks, ISO9660 CD through ATAPI DMA, ext2 root, root=LABEL on
+  ext2/FAT/ISO, root=UUID on ext2/FAT, FAT write tests on all three FAT
+  variants, `mount /dev/hda1 /mnt`, an extended-MBR test disk with logical
+  partitions 5-7 mounted and written through `/dev/hdb5`, and a userland test
+  of bootvol restrictions and in-place bcb/kernel writes.  IDE remains the
   default disk; AHCI is unchanged.
 - The boot volume is now a `bootfs` filesystem (`include/bootfs.h`) with
   exactly two files, `bcb` and a single fixed-size `kernel.img`.  The
@@ -329,7 +333,7 @@ following are non-blocking and remain as follow-up work:
 | Interrupts | PIC and I/O APIC, PCI INTx via config/PIRQ, MSI programming, ISA IRQ/DMA ownership, BAR claiming/conflicts | No full AML `_PRT`, MSI-X or ISA PnP; shared INTx single handler |
 | Console/video | VGA text; stage-2 INT 10h VBE BIOS linear mode; DISPI VBE fallback | Real VBE card coverage beyond QEMU not validated |
 | Input | PS/2 keyboard and mouse, serial console | No USB HID, serial mouse or touchpad-specific support |
-| Storage | IDE/ATA PIO LBA28+LBA48 and bus-master DMA, ATAPI CD over DMA (PIO fallback), 1.44 MB floppy drives A/B, MBR; AHCI unchanged (not default) | No SCSI, USB storage, GPT or other floppy formats |
+| Storage | IDE/ATA PIO LBA28+LBA48 and bus-master DMA, ATAPI CD over DMA (PIO fallback), 1.44 MB floppy drives A/B, MBR primary + extended/logical; AHCI unchanged (not default) | No SCSI, USB storage, GPT or other floppy formats |
 | Filesystems | ext2, minix3, read/write FAT12/16/32 (LFN, FSInfo, timestamps, read-only attribute), ISO9660 (basic, read-only), tmpfs, devfs, procfs, bootfs mount (`bootvol`), root UUID/LABEL, mount auto-probe | No exFAT/backup FSInfo, ext3 journal, Joliet/Rock Ridge or ISO multi-extent |
 | Networking | RTL8139; raw frames; ARP/ICMP echo | No NE2000/3c90x/e1000, TCP/UDP/DHCP/DNS or socket API |
 | Audio | PC speaker | No SB16/AdLib/AC'97/OSS-style PCM |

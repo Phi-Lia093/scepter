@@ -30,6 +30,8 @@
 #define PART_TYPE_LINUX         0x83
 #define PART_TYPE_LINUX_SWAP    0x82
 #define PART_TYPE_EXTENDED      0x05
+#define PART_TYPE_EXTENDED_LBA  0x0F
+#define PART_TYPE_LINUX_EXTENDED 0x85
 
 /* =========================================================================
  * Disk registration
@@ -38,6 +40,8 @@
  * so the MBR scanner can parse partitions on any of them.  Partition block
  * devices are numbered base_prim + 4 + disk_idx (e.g. IDE partitions 4-7,
  * AHCI partitions 12-15); the underlying raw disk is base_prim + disk_idx.
+ * One partition block device per disk exposes all primary and logical
+ * partitions through scnd_id (primary 1-4, logical 5-255).
  * ========================================================================= */
 
 /* Sector-level I/O callbacks implemented by the disk driver. */
@@ -88,7 +92,7 @@ typedef struct {
 typedef struct {
     bool     valid;             /* True if partition exists */
     uint8_t  disk_id;           /* Underlying disk ID (0-3) */
-    uint8_t  partition_num;     /* Partition number (1-4) */
+    uint8_t  partition_num;     /* Primary 1-4; logical 5-255 */
     uint8_t  type;              /* Partition type */
     bool     bootable;          /* True if bootable */
     uint32_t lba_start;         /* Start LBA sector */
@@ -106,6 +110,17 @@ typedef struct {
 void mbr_init(void);
 
 /**
+ * Return the partition numbers (primary and logical) present on the disk
+ * whose partition block device has prim_id.  Used by root selection so it
+ * can probe every partition instead of only 1-4.
+ * @param prim_id Partition block device ID (e.g. 4 for hdaX)
+ * @param nums Output array of partition numbers
+ * @param max Maximum entries to write
+ * @return Number of partition numbers written (0 if not a partition device)
+ */
+int mbr_partition_numbers_for_prim(int prim_id, int *nums, int max);
+
+/**
  * Print all detected partitions to console
  */
 void mbr_print_partitions(void);
@@ -113,7 +128,7 @@ void mbr_print_partitions(void);
 /**
  * Get partition information
  * @param disk_id Disk ID (0-3 for hda-hdd)
- * @param partition_num Partition number (1-4)
+ * @param partition_num Partition number (primary 1-4, logical 5-255)
  * @return Partition info or NULL if invalid
  */
 const partition_info_t *mbr_get_partition_info(int disk_id, int partition_num);
@@ -121,7 +136,7 @@ const partition_info_t *mbr_get_partition_info(int disk_id, int partition_num);
 /**
  * Read sector(s) from a partition
  * @param disk_id Disk ID (0-3 for hda-hdd)
- * @param partition_num Partition number (1-4)
+ * @param partition_num Partition number (primary 1-4, logical 5-255)
  * @param sector_offset Sector offset within partition (0-based)
  * @param count Number of sectors to read
  * @param buffer Buffer to read into (must be count * 512 bytes)
@@ -133,7 +148,7 @@ int mbr_read_partition(uint8_t disk_id, uint8_t partition_num,
 /**
  * Write sector(s) to a partition
  * @param disk_id Disk ID (0-3 for hda-hdd)
- * @param partition_num Partition number (1-4)
+ * @param partition_num Partition number (primary 1-4, logical 5-255)
  * @param sector_offset Sector offset within partition (0-based)
  * @param count Number of sectors to write
  * @param buffer Buffer to write from (must be count * 512 bytes)
