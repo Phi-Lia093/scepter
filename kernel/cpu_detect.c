@@ -9,6 +9,7 @@
  * ============================================================================ */
 
 #include "cpu.h"
+#include "paging.h"
 #include "lib/printk.h"
 #include "lib/string.h"
 
@@ -106,6 +107,12 @@ static bool fpu_probe_hardware(void)
     return cpu_fpu_probe_asm();
 }
 
+void cpu_note_cr4_security(bool smep, bool smap)
+{
+    g_cpu_info.smep_enabled = smep;
+    g_cpu_info.smap_enabled = smap;
+}
+
 void cpu_force_fpu_emulation(void)
 {
     uint32_t cr0;
@@ -121,6 +128,35 @@ void cpu_force_fpu_emulation(void)
 bool cpu_test_probe_fixup(void)
 {
     return cpu_test_probe_fixup_asm();
+}
+
+bool cpu_test_wp_write_fault(void)
+{
+    uintptr_t page = paging_find_writable_kernel_page();
+    bool faulted;
+    uint32_t saved;
+
+    if (!page)
+        return false;
+    saved = *(volatile uint32_t *)page;
+    if (paging_set_kernel_page_writable(page, 0) < 0)
+        return false;
+    faulted = cpu_test_wp_write_fault_asm_page(page);
+    paging_set_kernel_page_writable(page, 1);
+    *(volatile uint32_t *)page = saved;
+    return faulted;
+}
+
+extern char kernel_end[];
+
+bool cpu_test_smap_user_access(uint32_t user_addr)
+{
+    return cpu_test_smap_user_access_asm(user_addr);
+}
+
+bool cpu_test_smep_user_exec(uint32_t user_code)
+{
+    return cpu_test_smep_user_exec_asm(user_code);
 }
 
 bool cpu_detect(void)
@@ -185,6 +221,8 @@ bool cpu_detect(void)
                 g_cpu_info.leaf7_ebx = ebx;
                 if (ebx & (1u << 5))
                     g_cpu_info.features |= CPU_FEAT_AVX2;
+                /* leaf7 EBX bit 7 = SMEP, bit 20 = SMAP; recorded in
+                 * leaf7_ebx and consumed by paging_enable_features(). */
             }
             if (max_leaf >= 0xD) {
                 cpuid(0xD, &eax, &ebx, &ecx, &edx);
@@ -288,6 +326,9 @@ bool cpu_detect(void)
     /* Cache policy: keep caches enabled; clear CD/NW if firmware left them
      * set.  CR0.NE/ET are observed (and left otherwise unchanged). */
     cr0 &= ~(CR0_CD | CR0_NW);
+    /* Write protect: supervisor writes to read-only pages must fault, so
+     * direct writes through read-only kernel aliases are caught. */
+    cr0 |= CR0_WP;
     write_cr0(cr0);
 
     if (g_cpu_info.family >= 6)

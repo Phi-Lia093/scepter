@@ -3,6 +3,8 @@
  * ============================================================================ */
 
 #include "kernel/syscall.h"
+#include "cpu.h"
+#include "uaccess.h"
 #include "kernel/sched.h"
 #include "kernel/process.h"
 #include "kernel/tls.h"
@@ -3968,6 +3970,23 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_CHOWN32:
             return sys_chown((const char *)arg1, arg2, arg3);
+
+        case SYS_SMAPPROBE: {
+            uint32_t probe = (uint32_t)arg1;
+            bool blocked = cpu_test_smap_user_access(probe);
+            bool allowed = false;
+            if (blocked) {
+                user_access_begin();
+                allowed = (*(volatile uint32_t *)probe == 0x5A5A5A5Au);
+                user_access_end();
+            }
+            return (blocked ? 1 : 0) | (allowed ? 2 : 0);
+        }
+
+        case SYS_SMEPPROBE: {
+            bool blocked = cpu_test_smep_user_exec((uint32_t)arg1);
+            return blocked ? 1 : 0;
+        }
 
         default:
             printk("[SYSCALL] Unknown syscall number: %d\n", num);

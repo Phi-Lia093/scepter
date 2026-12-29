@@ -87,8 +87,11 @@ int copy_from_user(void *kernel_dst, const void *user_src, size_t n)
         return -1;
     }
 
-    /* Copy data */
+    /* Copy data.  AC permits the supervisory read from a user page when
+     * SMAP is enabled; CLAC restores the default deny state. */
+    user_access_begin();
     memcpy(kernel_dst, user_src, n);
+    user_access_end();
     return 0;
 }
 
@@ -116,6 +119,8 @@ int copy_to_user(void *user_dst, const void *kernel_src, size_t n)
             return -1;
     }
 
+    user_access_begin();
     memcpy(user_dst, kernel_src, n);
+    user_access_end();
     return 0;
 }

@@ -56,6 +56,10 @@ typedef enum {
 #define CPU_FEAT_LM      (1u << 30)  /* long mode */
 #define CPU_FEAT_SYSCALL (1u << 31)  /* SYSCALL/SYSRET */
 
+/* Leaf 7 EBX bits used by the kernel (stored in g_cpu_info.leaf7_ebx). */
+#define CPU_FEAT_SMEP    (1u << 7)
+#define CPU_FEAT_SMAP    (1u << 20)
+
 typedef struct {
     cpu_tier_t tier;
     uint32_t family;
@@ -77,6 +81,9 @@ typedef struct {
     bool     fpu_cpuid;
     bool     fpu_probed;
     bool     fpu_probe_ok;
+    /* CR4.SMEP/SMAP were actually enabled (not merely advertised). */
+    bool     smep_enabled;
+    bool     smap_enabled;
     char     vendor[13];
 } cpu_info_t;
 
@@ -99,12 +106,23 @@ bool cpu_detect(void);
  * through the software emulator (set with fpu=emu). */
 void cpu_force_fpu_emulation(void);
 
+/* Called by paging setup after CR4.SMAP/SMEP are actually programmed. */
+void cpu_note_cr4_security(bool smep, bool smap);
+
 /* Boot-test helper: trigger an intentional #UD through the probe fixup. */
 bool cpu_test_probe_fixup(void);
 
 /* Assembly probes with exception-fixup resume labels. */
 bool cpu_fpu_probe_asm(void);
 bool cpu_test_probe_fixup_asm(void);
+
+/* Write-protect/SMAP boot tests.  Returns true when the fault was caught. */
+bool cpu_test_wp_write_fault(void);
+bool cpu_test_smap_user_access(uint32_t user_addr);
+bool cpu_test_smep_user_exec(uint32_t user_code);
+bool cpu_test_wp_write_fault_asm_page(uintptr_t page);
+bool cpu_test_smap_user_access_asm(uint32_t user_page);
+bool cpu_test_smep_user_exec_asm(uint32_t user_code);
 
 static inline bool cpu_has_feature(uint32_t feature)
 {

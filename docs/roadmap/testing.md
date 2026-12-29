@@ -103,6 +103,13 @@ path; `dftest` reached the dedicated-stack #DF handler.  An 8 GiB `max`-CPU
 the 64 GiB metadata calculation.  The build also runs the no-x87/SIMD
 disassembly check.
 
+CR0.WP/SMEP/SMAP checks (2026-12-29): `wptest` confirmed a supervisor write to
+a read-only kernel alias faults with CR0.WP set (486 and `max`); `smapuser`
+reported `rc=3` (AC=0 user read blocked, AC=1 window allowed); `smepuser`
+reported `rc=1` (CPL0 execution of a user page denied while SMEP is active).
+The normal `486`/`pentium3`/`max` CPU test runs still pass with the new CR4
+bits enabled.
+
 Storage checks on this revision: the bootfs boot path was verified with
 `bootctl --install` (generation bump) and a corrupted `kernel.img` produced
 `BOOT ERROR: boot failure: kernel.img checksum mismatch`.  A storage run with

@@ -52,6 +52,7 @@ static int boot_devtest;
 static int boot_force_fpu_emu;
 static int boot_cputest;
 static int boot_dftest;
+static int boot_wptest;
 
 /* Pick console=... and root=... out of the boot command line.  Only the
  * console device name is needed by the kernel; userspace gets it via
@@ -90,6 +91,8 @@ static void parse_cmdline(const char *cmd)
             boot_cputest = 1;
         } else if (len == 6 && strncmp(start, "dftest", 6) == 0) {
             boot_dftest = 1;
+        } else if (len == 6 && strncmp(start, "wptest", 6) == 0) {
+            boot_wptest = 1;
         }
     }
 }
@@ -310,6 +313,7 @@ void kernel_main(boot_info_t *boot)
         __asm__ volatile("int $2");
         printk("[CPUTEST] NMI handler returned\n");
     }
+    /* WP/SMAP tests run after mm_init() programs CR0.WP/CR4.SMAP. */
     if (boot_dftest) {
         printk("[DFTEST] triggering #DF task gate on dedicated stack\n");
         __asm__ volatile("int $8");
@@ -359,6 +363,13 @@ void kernel_main(boot_info_t *boot)
      * Memory management (detects RAM, initializes buddy & slab)
      * ------------------------------------------------------------------ */
     mm_init();
+
+    if (boot_wptest) {
+        bool ok = cpu_test_wp_write_fault();
+        printk("[WPTEST] write-through-readonly-kernel-alias: %s\n",
+               ok ? "PASS" : "FAIL");
+    }
+    /* SMAP is checked with a userland-issued probe (see syscall SYS_SMAPPROBE). */
 
     /* /dev/ttyS0: the serial console tty (COM1).  Registration uses kalloc,
      * so it must run after mm_init(). */

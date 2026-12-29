@@ -209,10 +209,10 @@ void panic_isr(regs_t *r)
 {
     int from_userspace = (r->cs & 0x3) == 3;
 
-    /* The x87 presence probe is the only kernel-mode fault that resumes at
-     * a fixup address instead of panicking. */
+    /* The x87 presence probe and the WP/SMAP self-tests use the fixup
+     * window: a kernel-mode #UD/#NM/#PF resumes at the fixup address. */
     if (!from_userspace && cpu_probe_fixup_active &&
-        (r->int_no == 6 || r->int_no == 7)) {
+        (r->int_no == 6 || r->int_no == 7 || r->int_no == 14)) {
         cpu_probe_fixup_active = 0;
         r->eip = cpu_probe_fixup_eip;
         return;

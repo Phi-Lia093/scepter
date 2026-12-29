@@ -132,9 +132,11 @@ slots.
 
 ## 4. Control registers, paging and cache policy
 
-- CR0.PG and CR4.PAE are set during boot. CR0.WP is not set. CR0.CD/NW are
-  cleared. CR0.NE/ET are observed but not changed. CR0.MP is set when an x87
-  is present.
+- CR0.PG, CR4.PAE and **CR0.WP** are set during boot. CR0.WP makes supervisor
+  writes to read-only pages fault, so kernel code can no longer patch a RO
+  kernel alias by accident (the `wptest` boot probe verified the fault on 486
+  and `max`). CR0.CD/NW are cleared. CR0.NE/ET are observed but not changed.
+  CR0.MP is set when an x87 is present.
 - CR4.PSE and CR4.PGE are enabled when detected on Pentium-and-later CPUs.
   The direct map from 16 MiB up to the direct-map limit uses 2 MiB PAE pages
   or 4 MiB non-PAE pages; the first 16 MiB and the tail remain 4 KiB. Kernel
@@ -151,7 +153,19 @@ slots.
   kernel has no mandatory explicit cache-flush call site; the helpers are for
   documented future DMA/mode-switch use. MTRR write-combining (for example for
   framebuffers) is not programmed.
-- SMEP/SMAP and other newer control-register features are not enabled.
+- **CR4.SMEP / CR4.SMAP** are enabled when CPUID leaf 7 EBX advertises them
+  (bits 7 and 20) and CR4 exists. With SMEP, CPL0 execution of a user page
+  faults; with SMAP, CPL0 data access to a user page faults unless EFLAGS.AC=1.
+  Kernel copy helpers (`copy_to_user`/`copy_from_user`) and the software x87
+  emulator bracket direct user-memory access with `stac`/`clac`; these
+  instructions are emitted only when CR4.SMAP was actually enabled, so older
+  CPUs (486/Pentium without SMAP) still boot. User mappings are U/S=1, so the
+  protection only restricts supervisor accesses; user-mode access is unchanged.
+  `smepuser`/`smapuser` userland probes and the `wptest` boot probe verified
+  SMEP execution denial, SMAP AC=0 denial / AC=1 allow, and CR0.WP write
+  protection on `max` and 486 respectively.
+- Other newer control-register features (MTRR write-combining, SMAP-unrelated
+  hardening) are not enabled.
 
 ## 5. Interrupt controller and timer policy
 
@@ -204,12 +218,18 @@ Focused verification on this revision:
   global kernel mappings were active.
 - `cputest`: probe exception fixup PASS and NMI-handler path returned.
 - `dftest`: #DF task gate reached the dedicated-stack handler.
+- `wptest`: CR0.WP supervisor write to a read-only kernel alias faulted (486
+  and `max`). `smapuser`: AC=0 supervisor read of a user page blocked and the
+  AC=1 window allowed the read (`rc=3`). `smepuser`: CPL0 execution of a user
+  page denied while SMEP was active (`rc=1`).
 - 8 GiB `mmtest` on `max`: PSE/PGE/NX, the forced huge-page split check,
   highmem, and the 64 GiB metadata calculation all passed.
 
 Remaining limits: no SMP/AP bring-up, no user threads, no AVX/XSAVE support,
-no MTRR programming, no SMEP/SMAP, `#AC` is detection-only, `#MC` is a
-log-and-panic path rather than recovery, and `CR0.WP` is not enabled. The
-software x87 emulator is intentionally the limited Linux 0.11 instruction set.
+no MTRR programming, `#AC` is detection-only, and `#MC` is a log-and-panic path
+rather than recovery.  CR0.WP and SMEP/SMAP are enabled where the CPU supports
+them; on CPUs without SMEP/SMAP the kernel falls back to the old behavior.
+The software x87 emulator is intentionally the limited Linux 0.11 instruction
+set.
 QEMU's `-fpu` switch clears the CPUID FPU bit but TCG still executes real x87,
 so the actual no-x87 path was forced with `fpu=emu` for testing.

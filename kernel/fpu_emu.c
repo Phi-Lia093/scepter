@@ -19,6 +19,7 @@
  * ============================================================================ */
 
 #include "kernel/fpu_emu.h"
+#include "uaccess.h"
 #include "kernel/sched.h"
 #include "kernel/signal.h"
 #include "mm/vma.h"
@@ -1467,7 +1468,12 @@ int fpu_emulate_user(registers_t *regs)
     info.___ss = (uint16_t)regs->ss;
 
     emu_info = &info;
+    /* The emulator reads/writes user operands directly with the process CR3
+     * active; AC must be set while SMAP is enabled, and must be cleared
+     * before returning to the fault handler. */
+    user_access_begin();
     do_emu(&info);
+    user_access_end();
     sig = info.abort_signal;
     emu_info = NULL;
     if (sig)

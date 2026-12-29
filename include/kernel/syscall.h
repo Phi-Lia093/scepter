@@ -230,6 +230,12 @@
 
 /* ---- i386 TLS (Linux i386 ABI 243..244) ---- */
 #define SYS_SET_THREAD_AREA 243
+
+/* Test-only SMAP probe (smaptest builds): supervisor read of a user pointer
+ * with AC=0, then with AC=1.  Returns bit0 = AC=0 read faulted, bit1 = AC=1
+ * read succeeded. */
+#define SYS_SMAPPROBE 450
+#define SYS_SMEPPROBE 451
 #define SYS_GET_THREAD_AREA 244
 
 /* ---- exit_group / set_tid_address (252..258) ---- */

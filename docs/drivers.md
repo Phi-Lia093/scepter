@@ -387,7 +387,7 @@ sleep state or battery/thermal support.
 
 | Subsystem | Present | Material gaps |
 | --- | --- | --- |
-| CPU | 486+ detection (CPUID or AC probe), full basic/extended feature reporting, x87/MMX/SSE/SSE2 state and software x87 emulation, 3-slot TLS, GDT/TSS/IDT with #DF task gate, runtime PAE/legacy paging, NX/PSE/PGE; see [cpu.md](cpu.md) | No 386 support, SMP, user threads, AVX/XSAVE support, MTRR write-combining or SMEP/SMAP; #AC remains detection-only |
+| CPU | 486+ detection (CPUID or AC probe), full basic/extended feature reporting, x87/MMX/SSE/SSE2 state and software x87 emulation, 3-slot TLS, GDT/TSS/IDT with #DF task gate, runtime PAE/legacy paging, NX/PSE/PGE, CR0.WP and SMEP/SMAP; see [cpu.md](cpu.md) | No 386 support, SMP, user threads, AVX/XSAVE support or MTRR write-combining; #AC remains detection-only |
 | Interrupts | PIC, local APIC, I/O APIC, ACPI MADT, MSI programming, PCI INTx/PIRQ, ISA IRQ/DMA ownership | No full AML `_PRT`, MSI-X or multi-CPU dispatch |
 | Timers | LAPIC timer / HPET timer 1 / PIT scheduler tick priority, PIT counter, RTC, HPET/TSC/PIT clocksource, interval timers | No POSIX timer devices; no SMP per-CPU tick distribution |
 | Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, mlock/mlockall | No swap; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB |

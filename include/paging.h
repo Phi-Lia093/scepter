@@ -44,6 +44,15 @@ void paging_finalize_kernel_mappings(uintptr_t direct_map_size);
 /* True when NX is enabled for PAE user pages. */
 int paging_nx_enabled(void);
 
+/* Find one mapped supervisor kernel page (4 KiB) whose PTE is writable and
+ * return its virtual address.  Used by the CR0.WP boot test to synthesize a
+ * read-only alias without disturbing real code. */
+uintptr_t paging_find_writable_kernel_page(void);
+
+/* Clear/set the RW bit of a 4 KiB kernel PTE (splits a huge page first).
+ * Returns 0 on success, -1 if no 4 KiB PTE exists at the address. */
+int paging_set_kernel_page_writable(uintptr_t vaddr, int writable);
+
 /* mmtest helper: verify that a huge direct-map page can split into 4 KiB
  * PTEs (used by the kernel-stack guard page path).  Returns 1 if skipped,
  * 0 on success, -1 on failure. */

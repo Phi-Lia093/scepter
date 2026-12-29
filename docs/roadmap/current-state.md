@@ -305,8 +305,10 @@ following are non-blocking and remain as follow-up work:
 - CPU audit work is implemented and documented in [cpu.md](../cpu.md):
   full CPUID/AVX2/NX reporting, fault-safe FPU corroboration, Linux-0.11-derived
   x87 emulation for no-FPU systems, a TSS I/O-bitmap fix, dedicated #DF stack,
-  PSE/PGE/NX, three-slot TLS and a build-time no-x87/SIMD check.  Remaining
-  limits are no SMP/threads/AVX/XSAVE/MTRR/SMEP/SMAP; #AC is detection-only.
+  PSE/PGE/NX, three-slot TLS, a build-time no-x87/SIMD check, CR0.WP and
+  SMEP/SMAP (AC=0 default, stac/clac around direct user copies).  Remaining
+  limits are no SMP/threads/AVX/XSAVE/MTRR write-combining; #AC is
+  detection-only.
 - PAE/highmem is implemented up to the 64 GiB physical address limit with
   dynamic buddy metadata. A non-PAE 486 remains limited to physical RAM below
   4 GiB. RLIMIT_MEMLOCK is not charged for locked pages.
@@ -335,7 +337,7 @@ following are non-blocking and remain as follow-up work:
 | Subsystem | Present | Material gap |
 | --- | --- | --- |
 | Boot | BIOS MBR, LBA INT 13h + CHS fallback, bootfs single kernel.img (no A/B fallback), BCB v2 CRC, bootctl manager, ELF32 stage 2, E820/E801/AH=88 fallback, v2/initramfs handoff, INT 10h VBE + DISPI fallback | No El Torito, floppy/USB boot, installer/rescue media, or UEFI |
-| CPU | CPU detection, full feature reporting, x87 software emulation, 3-slot TLS, GDT/TSS/IDT, PIC/APIC/IO-APIC, runtime PAE/NX/PSE/PGE; see [cpu.md](../cpu.md) | No SMP, user threads, AVX/XSAVE support, MTRR write-combining or SMEP/SMAP; #AC detection-only |
+| CPU | CPU detection, full feature reporting, x87 software emulation, 3-slot TLS, GDT/TSS/IDT, PIC/APIC/IO-APIC, runtime PAE/NX/PSE/PGE, CR0.WP and SMEP/SMAP; see [cpu.md](../cpu.md) | No SMP, user threads, AVX/XSAVE support or MTRR write-combining; #AC detection-only |
 | Memory | E820, 4 KiB paging, real buddy with dynamic metadata, PAE highmem/kmap, 64-bit physical pages, slab, COW, mlock/mlockall, DMA zone + 64 KiB bounce pool, 3 GiB/1 GiB split | No swap; PAE limited to 64 GiB physical addresses; non-PAE RAM limited to below 4 GiB; no RLIMIT_MEMLOCK charging |
 | Timers | LAPIC timer/HPET timer 1/PIT scheduler tick priority, PIT counter, RTC, HPET/TSC/PIT clocksource, interval timers | No POSIX timer devices; no SMP per-CPU tick distribution |
 | Interrupts | PIC and I/O APIC, PCI INTx via config/PIRQ, MSI programming, ISA IRQ/DMA ownership, BAR claiming/conflicts | No full AML `_PRT`, MSI-X or ISA PnP; shared INTx single handler |

@@ -127,7 +127,21 @@ void paging_enable_features(void)
             cr4 |= (1u << 4);
         if (cpu_has_feature(CPU_FEAT_PGE))
             cr4 |= (1u << 7);
+        if (g_cpu_info.leaf7_ebx & (1u << 7))   /* SMEP */
+            cr4 |= (1u << 20);
+        bool smep = (g_cpu_info.leaf7_ebx & CPU_FEAT_SMEP) != 0;
+        bool smap = (g_cpu_info.leaf7_ebx & CPU_FEAT_SMAP) != 0;
+        if (smep)
+            cr4 |= (1u << 20);
+        if (smap)
+            cr4 |= (1u << 21);
         __asm__ volatile("mov %0, %%cr4" :: "r"(cr4) : "memory");
+        cpu_note_cr4_security(smep, smap);
+        if (smap)
+            printk("[MM] SMAP enabled (AC=0 default); SMEP %s\n",
+                   smep ? "enabled" : "absent");
+        else if (smep)
+            printk("[MM] SMEP enabled\n");
     }
 
     if (paging_use_pae && cpu_has_feature(CPU_FEAT_NX) &&
@@ -222,6 +236,50 @@ void paging_finalize_kernel_mappings(uintptr_t direct_map_size)
     } else if (nx_enabled) {
         printk("[MM] NX enabled\n");
     }
+}
+
+uintptr_t paging_find_writable_kernel_page(void)
+{
+    /* Use a page in the direct map that is not the kernel stack guard and is
+     * below the first 16 MiB (always 4 KiB PTEs, never a huge page). */
+    for (uintptr_t va = KERNEL_VMA + 0x200000u; va < KERNEL_VMA + 0x1000000u;
+         va += PAGE_SIZE) {
+        if (paging_use_pae) {
+            uint64_t *pte = kernel_pte64(va);
+            if (pte && (*pte & 0x3) == 0x3)
+                return va;
+        } else {
+            uint32_t *pte = kernel_pte32(va);
+            if (pte && (*pte & 0x3u) == 0x3u)
+                return va;
+        }
+    }
+    return 0;
+}
+
+int paging_set_kernel_page_writable(uintptr_t vaddr, int writable)
+{
+    if (vaddr < KERNEL_VMA || split_kernel_huge(vaddr) < 0)
+        return -1;
+    if (paging_use_pae) {
+        uint64_t *pte = kernel_pte64(vaddr);
+        if (!pte || !(*pte & 1))
+            return -1;
+        if (writable)
+            *pte |= 0x2ULL;
+        else
+            *pte &= ~0x2ULL;
+    } else {
+        uint32_t *pte = kernel_pte32(vaddr);
+        if (!pte || !(*pte & 1))
+            return -1;
+        if (writable)
+            *pte |= 0x2u;
+        else
+            *pte &= ~0x2u;
+    }
+    invlpg(vaddr);
+    return 0;
 }
 
 int paging_selftest_split(void)
