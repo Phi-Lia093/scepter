@@ -91,7 +91,7 @@ copy. Filesystem metadata and data therefore observe coherent cached reads.
 
 | Subsystem | Primary path | Fallback(s) | Final failure |
 | --- | --- | --- | --- |
-| CPU support | CPUID (`EFLAGS.ID` probe) and feature bits | 486 AC-flag probe if CPUID is absent | 386-class CPU is rejected and boot halts |
+| CPU support | CPUID (`EFLAGS.ID` probe) and feature bits; see [cpu.md](cpu.md) | 486 AC-flag probe if CPUID is absent | 386-class CPU is rejected and boot halts |
 | x87/MMX/SSE state | FXSAVE/FXRSTOR when FXSR is available (also saves XMM/MXCSR) | FNSAVE/FRSTOR on 486-class FPU | No FPU: CR0.EM, x87 instructions fault |
 | Interrupt controller | ACPI MADT -> local APIC + I/O APIC | 8259 PIC | PIC mode |
 | Clocksource | ACPI HPET | PIT-calibrated TSC | PIT tick count |
@@ -114,62 +114,10 @@ copy. Filesystem metadata and data therefore observe coherent cached reads.
 
 ## 4. CPU and architecture support
 
-### 4.1 Detection and features
-
-`kernel/cpu_detect.c` supports two paths:
-
-- CPUID-capable CPUs: leaf 0 for the vendor string, leaf 1 for family/model/
-  stepping and FPU, PSE, TSC, MSR, PAE, APIC, PGE, CMOV, MMX, FXSR, SSE and
-  SSE2 feature bits.
-- CPUID-less 486 systems: writes and reads `EFLAGS.AC` (bit 18). A 386 lacks
-  the alignment-check flag and is rejected; a 486 continues with family 4.
-  `INVLPG` is always assumed for 486+, and `CR4` is only used when family >= 5.
-  No x87 instruction is executed during detection; the no-FPU case is
-  determined from CPUID or `CR0.EM`.
-
-`kernel_main` stops with a message if `cpu_detect()` fails. The target CPU
-floor is 486; the build rejects 386-only assumptions.
-
-### 4.2 GDT, TSS, IDT and TLS
-
-`kernel/cpu.c` builds a 7-entry GDT: null, kernel code/data, user code/data,
-a 32-bit TSS and a per-task TLS data segment. Selectors 0x08/0x10 are kernel
-code/data, 0x18/0x20 user code/data, 0x28 the TSS and 0x30 (user 0x33) the TLS
-segment. `tss.esp0` is updated on privilege changes so each task has its own
-kernel stack. The IDT has 256 entries covering CPU exceptions, IRQ gates and
-the `int 0x80` syscall gate.
-
-`kernel/tls.c` updates the TLS GDT entry on task switches. Userland uses the
-i386 `set_thread_area`/`get_thread_area` syscalls; there is no `arch_prctl`.
-
-### 4.3 FPU/x87
-
-`kernel/fpu.c` keeps eager per-task FPU state. On FXSR-capable CPUs it enables
-`CR4.OSFXSR` and, when SSE is present, `CR4.OSXMMEXCPT`, then uses
-FXSAVE/FXRSTOR. A single 512-byte FXSAVE image preserves the x87 registers,
-MMX state, XMM0-7 and MXCSR. New tasks receive an FNINIT-derived template with
-MXCSR reset to the architectural default `0x1F80`; the stale state left by
-firmware is never inherited. CPUs without FXSR use FNSAVE/FRSTOR (which also
-covers MMX through the x87 state). On no-FPU machines CR0.EM stays set and no
-x87 state instruction is executed. The kernel itself is compiled without
-x87/MMX/SSE, so 486SX-class systems can run kernel code.
-
-`fpu_init` logs the active set (x87/MMX, plus SSE and SSE2 when CPUID reports
-them). `fork` copies the live state, `exec` resets it to the template, and
-`schedule` saves/restores it eagerly on every task switch. The userland
-`fputest` stress passed x87, MMX, SSE and SSE2 register state plus MXCSR
-across `fork`, `sched_yield()` and a blocking `waitpid()` on QEMU `486`
-(x87), `pentium3` (SSE) and `qemu32` (SSE2); `486,-fpu` correctly skips the
-floating-point phases.
-
-### 4.4 What is not supported
-
-No SMP/AP bring-up (only the bootstrap processor runs) and no user
-threads/shared address spaces. ACPI CPU entries are enumerated for
-information but are not used to schedule APs. PAE manages physical addresses
-up to the 64 GiB PAE limit; non-PAE 486 systems are limited to RAM below 4 GiB.
-The buddy metadata is allocated dynamically from lowmem, so the kernel image
-no longer grows with the supported RAM span.
+CPU detection, the feature inventory, x87/FPU state, GDT/TSS/IDT/TLS policy,
+exception and privilege behavior, control-register/cache policy, PAE/NX status,
+interrupt/timer selection, build flags, and the current CPU audit and
+next-turn plan are documented in [cpu.md](cpu.md).
 
 ## 5. Interrupts, timers and clocks
 
@@ -439,7 +387,7 @@ sleep state or battery/thermal support.
 
 | Subsystem | Present | Material gaps |
 | --- | --- | --- |
-| CPU | 486+ detection (CPUID or AC probe), x87/MMX/SSE/SSE2 state, TLS, GDT/TSS/IDT, runtime PAE/legacy paging selection | No 386 support, SMP or user threads |
+| CPU | 486+ detection (CPUID or AC probe), x87/MMX/SSE/SSE2 state, TLS, GDT/TSS/IDT, runtime PAE/legacy paging selection; see [cpu.md](cpu.md) | No 386 support, SMP or user threads; no NX, extended CPUID reporting, dedicated #DF stack, or explicit TSS I/O-bitmap policy yet |
 | Interrupts | PIC, local APIC, I/O APIC, ACPI MADT, MSI programming, PCI INTx/PIRQ, ISA IRQ/DMA ownership | No full AML `_PRT`, MSI-X or multi-CPU dispatch |
 | Timers | LAPIC timer / HPET timer 1 / PIT scheduler tick priority, PIT counter, RTC, HPET/TSC/PIT clocksource, interval timers | No POSIX timer devices; no SMP per-CPU tick distribution |
 | Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, mlock/mlockall | No swap; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB |

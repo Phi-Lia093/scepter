@@ -299,6 +299,11 @@ following are non-blocking and remain as follow-up work:
   full ACPI AML `_PRT` evaluation is still not implemented (PIIX/ICH PIRQ
   routing is the fallback), and shared PCI INTx lines still have one handler
   in the dispatch table.
+- CPU audit gaps are tracked in [cpu.md](../cpu.md): missing extended/extra
+  CPUID reporting, no FPU detection corroboration, no NX, no dedicated
+  `#DF`/NMI/`#MC` hardening, no explicit TSS I/O-bitmap policy, and only one
+  GDT TLS slot.  The next-turn plan is in
+  [cpu.md](../cpu.md#3-next-turn-implementation-plan).
 - PAE/highmem is implemented up to the 64 GiB physical address limit with
   dynamic buddy metadata. A non-PAE 486 remains limited to physical RAM below
   4 GiB. RLIMIT_MEMLOCK is not charged for locked pages.
@@ -327,7 +332,7 @@ following are non-blocking and remain as follow-up work:
 | Subsystem | Present | Material gap |
 | --- | --- | --- |
 | Boot | BIOS MBR, LBA INT 13h + CHS fallback, bootfs single kernel.img (no A/B fallback), BCB v2 CRC, bootctl manager, ELF32 stage 2, E820/E801/AH=88 fallback, v2/initramfs handoff, INT 10h VBE + DISPI fallback | No El Torito, floppy/USB boot, installer/rescue media, or UEFI |
-| CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/MMX/SSE/SSE2 context, runtime PAE/legacy paging | No SMP; 486+ only |
+| CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/MMX/SSE/SSE2 context, runtime PAE/legacy paging; see [cpu.md](../cpu.md) | No SMP; 486+ only; no NX, extended CPUID reporting, dedicated #DF stack or TSS I/O-bitmap policy yet |
 | Memory | E820, 4 KiB paging, real buddy with dynamic metadata, PAE highmem/kmap, 64-bit physical pages, slab, COW, mlock/mlockall, DMA zone + 64 KiB bounce pool, 3 GiB/1 GiB split | No swap; PAE limited to 64 GiB physical addresses; non-PAE RAM limited to below 4 GiB; no RLIMIT_MEMLOCK charging |
 | Timers | LAPIC timer/HPET timer 1/PIT scheduler tick priority, PIT counter, RTC, HPET/TSC/PIT clocksource, interval timers | No POSIX timer devices; no SMP per-CPU tick distribution |
 | Interrupts | PIC and I/O APIC, PCI INTx via config/PIRQ, MSI programming, ISA IRQ/DMA ownership, BAR claiming/conflicts | No full AML `_PRT`, MSI-X or ISA PnP; shared INTx single handler |
