@@ -59,6 +59,7 @@ static uint64_t clock_base_ns;           /* monotonic ns at clock_init() */
 
 static uint64_t tsc_hz;
 static uint64_t tsc_start;
+static int tsc_constant;
 
 static inline uint64_t read_tsc(void)
 {
@@ -131,7 +132,14 @@ static int hpet_init(void)
  * relying on periodic-comparator semantics and keeps the PIT counter running
  * for timer_read_count()/flush delays. */
 static uint64_t hpet_sched_period;
+static uint64_t hpet_sched_next;
 static int hpet_sched_active;
+static uint32_t hpet_sched_missed;
+
+uint32_t hpet_sched_missed_ticks(void)
+{
+    return hpet_sched_missed;
+}
 
 int hpet_sched_timer_init(uint32_t hz)
 {
@@ -156,19 +164,39 @@ int hpet_sched_timer_init(uint32_t hz)
 
     hpet_sched_period = period;
     hpet_sched_active = 0;
+    hpet_sched_missed = 0;
+    uint64_t now = hpet_read64(HPET_REG_MAIN);
+    hpet_sched_next = now + period;
     hpet_write64(HPET_REG_T1_CFG, 0);
-    hpet_write64(HPET_REG_T1_CMP, hpet_read64(HPET_REG_MAIN) + period);
+    hpet_write64(HPET_REG_T1_CMP, hpet_sched_next);
     hpet_write64(HPET_REG_T1_CFG, newcfg);
     hpet_sched_active = 1;
     return 0;
 }
 
-void hpet_sched_timer_rearm(void)
+uint32_t hpet_sched_timer_rearm(void)
 {
-    if (!hpet_sched_active || !hpet_mmio)
-        return;
-    hpet_write64(HPET_REG_T1_CMP,
-                 hpet_read64(HPET_REG_MAIN) + hpet_sched_period);
+    uint64_t now;
+    uint32_t missed = 0;
+
+    if (!hpet_sched_active || !hpet_mmio || !hpet_sched_period)
+        return 0;
+
+    now = hpet_read64(HPET_REG_MAIN);
+    /* The comparator is one-shot.  If the handler was delayed by more than
+     * one period, count the elapsed periods and advance the next deadline by
+     * a whole multiple so the phase does not drift; the caller replays the
+     * missed ticks. */
+    hpet_sched_next += hpet_sched_period;
+    if (now > hpet_sched_next) {
+        uint64_t behind = now - hpet_sched_next;
+        uint32_t extra = (uint32_t)(behind / hpet_sched_period) + 1;
+        missed = extra;
+        hpet_sched_next += (uint64_t)extra * hpet_sched_period;
+        hpet_sched_missed += extra;
+    }
+    hpet_write64(HPET_REG_T1_CMP, hpet_sched_next);
+    return missed;
 }
 
 void hpet_sched_timer_disable(void)
@@ -202,6 +230,18 @@ static int calibrate_tsc(void)
         return -1;
     if (timer_get_hz() == 0)
         return -1;
+
+    /* TSC constancy: CPUID.80000007:EDX bit 8 ("invariant TSC").  On CPUs
+     * that do not advertise it, the TSC may change rate with P-states and is
+     * demoted in favour of PIT timekeeping when no HPET is present. */
+    if (g_cpu_info.max_ext_leaf >= 0x80000007u) {
+        uint32_t a, b, c, d;
+        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                         : "a"(0x80000007u), "c"(0));
+        tsc_constant = (d & (1u << 8)) != 0;
+    } else {
+        tsc_constant = 0;
+    }
 
     /* Calibrate against the PIT counter while interrupts are still off.
      * Mode 3 decrements the counter by 2 per PIT input clock (1193182 Hz),
@@ -249,23 +289,35 @@ void clock_init(void)
     if (hpet_init() == 0) {
         g_clock_kind = CLOCK_KIND_HPET;
         g_clock_name = "HPET";
-    } else if (calibrate_tsc() == 0) {
+    } else if (calibrate_tsc() == 0 && tsc_constant) {
         g_clock_kind = CLOCK_KIND_TSC;
         g_clock_name = "TSC";
     } else {
         g_clock_kind = CLOCK_KIND_PIT;
         g_clock_name = "PIT";
+        if (tsc_hz)
+            printk("[CLOCK] TSC not invariant (CPUID.80000007:EDX[8]=0); "
+                   "demoting TSC to PIT tick clocksource\n");
     }
     printk("[CLOCK] clocksource: %s\n", g_clock_name);
     if (g_clock_kind == CLOCK_KIND_HPET)
-        printk("[CLOCK] HPET period %u fs/cycle\n", hpet_period_fs);
+        printk("[CLOCK] HPET period %u fs/cycle, 64-bit counter\n",
+               hpet_period_fs);
     if (g_clock_kind == CLOCK_KIND_TSC)
-        printk("[CLOCK] TSC calibrated: %u Hz\n", (uint32_t)tsc_hz);
+        printk("[CLOCK] TSC calibrated: %u Hz (invariant)\n",
+               (uint32_t)tsc_hz);
 }
 
 const char *clock_source_name(void)
 {
     return g_clock_name;
+}
+
+uint32_t clock_resolution_ns(void)
+{
+    if (g_clock_kind == CLOCK_KIND_PIT)
+        return timer_get_hz() ? (1000000000u / timer_get_hz()) : 0;
+    return 1u;      /* HPET/TSC counters resolve below 1 us; report 1 ns */
 }
 
 uint64_t clock_monotonic_ns(void)

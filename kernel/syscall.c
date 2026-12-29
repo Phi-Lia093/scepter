@@ -1640,9 +1640,15 @@ static int clock_getres_core(int clockid, timespec_t *ts)
 {
     switch (clockid) {
         case CLOCK_REALTIME:
-        case CLOCK_MONOTONIC:
+        case CLOCK_MONOTONIC: {
+            uint32_t ns = clock_resolution_ns();
+            *ts = (timespec_t){ (int32_t)(ns / 1000000000u),
+                                (int32_t)(ns % 1000000000u) };
+            return 0;
+        }
         case CLOCK_PROCESS_CPUTIME_ID:
-            *ts = (timespec_t){ 0, 10000000 };
+            /* CPU-time accounting is driven by the scheduler tick. */
+            *ts = (timespec_t){ 0, 1000000000 / (int32_t)timer_get_hz() };
             return 0;
         default:
             return -EINVAL;

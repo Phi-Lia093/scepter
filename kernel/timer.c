@@ -2,6 +2,7 @@
 #include "irq.h"
 #include "io.h"
 #include "lapic.h"
+#include "gdt.h"
 #include "driver/char/char.h"
 #include "kernel/sched.h"
 #include "fs/devfs.h"
@@ -13,8 +14,10 @@
 #define PIT_CHANNEL0  0x40   /* channel 0 data port  */
 #define PIT_CMD       0x43   /* mode/command register */
 
-/* Command byte: channel 0, lobyte/hibyte access, mode 3 (square wave) */
-#define PIT_CMD_INIT  0x36
+/* Command byte: channel 0, lobyte/hibyte access, mode 2 (rate generator).
+ * Mode 2 is used instead of mode 3 because its decremented counter is the
+ * readable, latch-safe value used by timer_read_count()/calibration. */
+#define PIT_CMD_INIT  0x34
 
 /* PIT input clock frequency (Hz) */
 #define PIT_BASE_HZ   1193182UL
@@ -144,8 +147,48 @@ static int lapic_timer_start(uint8_t vector, uint32_t hz)
 
 static void hpet_timer_irq(uint32_t cs)
 {
-    hpet_sched_timer_rearm();
+    uint32_t missed = hpet_sched_timer_rearm();
     timer_isr(cs);
+    while (missed--)
+        timer_isr(cs);
+}
+
+/* LAPIC timer vector.  It is deliberately outside the PIC/IOAPIC vector
+ * range 0x20-0x2f; the IDT gate uses the same IRQ0-style frame and calls the
+ * timer handler directly (LAPIC EOI is sent by the handler path). */
+#define LAPIC_TIMER_VECTOR 0x70
+
+/* Dedicated LAPIC tick entry: save the same frame shape as the IRQ stubs,
+ * call timer_isr(cs), then send the LAPIC EOI and return. */
+static void __attribute__((naked)) lapic_timer_entry(void)
+{
+    __asm__ volatile(
+        "cli\n\t"
+        "pusha\n\t"
+        "pushl %%ds\n\t"
+        "pushl %%es\n\t"
+        "pushl %%fs\n\t"
+        "pushl %%gs\n\t"
+        "movl %%cr3, %%eax\n\t"
+        "pushl %%eax\n\t"
+        "movw $0x10, %%ax\n\t"
+        "movw %%ax, %%ds\n\t"
+        "movw %%ax, %%es\n\t"
+        "movw %%ax, %%fs\n\t"
+        "movw %%ax, %%gs\n\t"
+        "pushl 56(%%esp)\n\t"       /* interrupted CS */
+        "call timer_isr\n\t"
+        "addl $4, %%esp\n\t"
+        "call lapic_send_eoi\n\t"
+        "popl %%eax\n\t"
+        "movl %%eax, %%cr3\n\t"
+        "popl %%gs\n\t"
+        "popl %%fs\n\t"
+        "popl %%es\n\t"
+        "popl %%ds\n\t"
+        "popa\n\t"
+        "iret\n\t"
+        ::: "memory");
 }
 
 void timer_select_sched_source(uint32_t hz)
@@ -154,10 +197,14 @@ void timer_select_sched_source(uint32_t hz)
         hz = timer_hz;
 
     if (interrupt_get_mode() == INT_MODE_APIC && lapic_is_enabled() &&
-        lapic_timer_start(0x20, hz) == 0) {
+        lapic_timer_start(LAPIC_TIMER_VECTOR, hz) == 0) {
+        /* Install the distinct vector gate after the LAPIC is programmed. */
+        idt_set_gate(LAPIC_TIMER_VECTOR, (uint32_t)lapic_timer_entry,
+                     GDT_KERNEL_CODE, IDT_GATE_INT32);
         interrupt_disable_irq(0);       /* mask the PIT's I/O-APIC route */
         sched_source_name = "LAPIC timer";
-        printk("[TICK] scheduler source: LAPIC timer @%u Hz\n", hz);
+        printk("[TICK] scheduler source: LAPIC timer @%u Hz (vector 0x%02x, "
+               "calibrated rate)\n", hz, LAPIC_TIMER_VECTOR);
         return;
     }
 
@@ -165,7 +212,8 @@ void timer_select_sched_source(uint32_t hz)
         irq_register_named(8, hpet_timer_irq, "hpet");
         interrupt_disable_irq(0);       /* keep the PIT counter, mask IRQ0 */
         sched_source_name = "HPET";
-        printk("[TICK] scheduler source: HPET timer 1 (IRQ8) @%u Hz\n", hz);
+        printk("[TICK] scheduler source: HPET timer 1 (IRQ8) @%u Hz "
+               "(one-shot, missed-tick catch-up)\n", hz);
         return;
     }
 

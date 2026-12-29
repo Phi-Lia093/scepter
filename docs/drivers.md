@@ -121,29 +121,10 @@ documented in [cpu.md](cpu.md).
 
 ## 5. Interrupts, timers and clocks
 
-- **PIT** (`kernel/timer.c`): channel 0 is programmed at 100 Hz and registers
-  `/dev/pit0`. The PIT counter is kept running even when its IRQ is masked, so
-  `timer_read_count()` (AHCI/floppy/clock busy-waits) stays usable. The PIT
-  input clock is 1,193,182 Hz.
-- **Scheduler tick source** (`kernel/timer.c`): selected after the interrupt
-  controller and clocksource are ready in priority order LAPIC timer, HPET
-  timer, PIT. LAPIC timer calibration uses a 10 ms monotonic busy-wait and
-  programs periodic mode on vector 0x20; the PIT I/O-APIC route is then
-  masked. If the LAPIC timer cannot start, HPET timer 1 is programmed in
-  one-shot mode, routed to IRQ8/GSI8 and rearmed from its IRQ handler; the
-  PIT counter remains alive while its IRQ is masked. If neither starts, the
-  normal PIT IRQ0 tick remains. Logs report `[TICK] scheduler source: ...`.
-- **Clocksource** (`kernel/clock.c`): priority HPET (from the ACPI HPET table),
-  then a TSC calibrated against the PIT with interrupts temporarily disabled,
-  then PIT tick count. Clock reads are latch-safe for HPET and monotonic.
-- **RTC** (`driver/char/rtc.c`): CMOS time is captured at init and exposed
-  through `/dev/rtc0`; `settimeofday()` adjusts a RAM offset rather than
-  writing the CMOS chip.
-- **HPET timer**: timer 1 is used only for the scheduler tick (one-shot,
-  IRQ8/GSI8); HPET timer 0/legacy replacement mode is not enabled, leaving
-  the PIT counter available.
-- **Interval timers/signals**: real-time and prof timers are implemented in
-  process state and delivered through the signal path.
+PIT, scheduler tick sources (LAPIC timer > HPET timer 1 > PIT), HPET, TSC
+constancy, timekeeping/RTC, `clock_getres`, and the timer audit are documented
+in [timer.md](timer.md). Interrupt controller setup (PIC/APIC/IO-APIC) and the
+IRQ dispatch table are described below in this document.
 
 ## 6. Memory management
 
@@ -389,7 +370,7 @@ sleep state or battery/thermal support.
 | --- | --- | --- |
 | CPU | 486+ detection (CPUID or AC probe), full basic/extended feature reporting, x87/MMX/SSE/SSE2 state and software x87 emulation, 3-slot TLS, GDT/TSS/IDT with #DF task gate, runtime PAE/legacy paging, NX/PSE/PGE, CR0.WP and SMEP/SMAP; see [cpu.md](cpu.md) | No 386 support, SMP, user threads, AVX/XSAVE support or MTRR write-combining; #AC remains detection-only |
 | Interrupts | PIC, local APIC, I/O APIC, ACPI MADT, MSI programming, PCI INTx/PIRQ, ISA IRQ/DMA ownership | No full AML `_PRT`, MSI-X or multi-CPU dispatch |
-| Timers | LAPIC timer / HPET timer 1 / PIT scheduler tick priority, PIT counter, RTC, HPET/TSC/PIT clocksource, interval timers | No POSIX timer devices; no SMP per-CPU tick distribution |
+| Timers | LAPIC timer (vector 0x70) / HPET timer 1 / PIT scheduler tick priority, PIT mode-2 latchable counter, RTC, HPET/TSC/PIT clocksource, clock_getres, interval timers; see [timer.md](timer.md) | No tickless idle, POSIX timer devices or SMP per-CPU tick distribution |
 | Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, mlock/mlockall | No swap; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB |
 | Video | VGA text, stage-2 INT10 VBE, DISPI fallback, framebuffer console, `/dev/fb0` | No hardware-accelerated 2D/3D or multi-monitor |
 | Input | PS/2 keyboard/mouse, serial tty | No USB HID, touchpad or serial mouse |

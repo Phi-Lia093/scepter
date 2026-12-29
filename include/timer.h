@@ -35,7 +35,9 @@ const char *timer_source_name(void);
 
 /* HPET scheduler-timer hooks (one-shot timer 1 on IRQ8/GSI8). */
 int hpet_sched_timer_init(uint32_t hz);
-void hpet_sched_timer_rearm(void);
+/* Rearm the next comparator; returns how many additional ticks were skipped
+ * because the previous handler ran late (0 when on schedule). */
+uint32_t hpet_sched_timer_rearm(void);
 void hpet_sched_timer_disable(void);
 
 /* =========================================================================
@@ -56,6 +58,10 @@ void clock_init(void);
 
 /* Name of the selected clocksource: "HPET", "TSC" or "PIT". */
 const char *clock_source_name(void);
+
+/* Resolution of the active clocksource: 10 ms for PIT tick counts, else the
+ * hardware counter's sub-microsecond granularity reported as 1 ns. */
+uint32_t clock_resolution_ns(void);
 
 /* Monotonic nanoseconds since boot; realtime is RTC boot time + monotonic. */
 uint64_t clock_monotonic_ns(void);

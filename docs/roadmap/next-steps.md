@@ -52,4 +52,5 @@ support is now implemented.  Known non-blocking follow-ups:
 7. CPU audit follow-ups are now implemented (see [cpu.md](../cpu.md)).
    Remaining CPU limits are no SMP/user threads, no AVX/XSAVE state support,
    no MTRR write-combining, detection-only #AC, and a Linux-0.11-limited x87
-   emulator.  CR0.WP and SMEP/SMAP are enabled feature-gated.
+   emulator.  CR0.WP and SMEP/SMAP are enabled feature-gated.  Timer audit
+   status and limits are in [timer.md](../timer.md).

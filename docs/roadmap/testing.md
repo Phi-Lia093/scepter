@@ -110,6 +110,12 @@ reported `rc=1` (CPL0 execution of a user page denied while SMEP is active).
 The normal `486`/`pentium3`/`max` CPU test runs still pass with the new CR4
 bits enabled.
 
+Timer checks (2026-12-29): 486 selects HPET timer 1 (one-shot, missed-tick
+catch-up), `pentium3`/`max` select the LAPIC timer on vector 0x70, and
+`isapc` 486 falls back to PIT; all boot to the timer script with `sleep` and
+`/proc/uptime` advancing.  `clock_getres(CLOCK_MONOTONIC)` reported 10 ms on
+the PIT run.  See [timer.md](../timer.md).
+
 Storage checks on this revision: the bootfs boot path was verified with
 `bootctl --install` (generation bump) and a corrupted `kernel.img` produced
 `BOOT ERROR: boot failure: kernel.img checksum mismatch`.  A storage run with

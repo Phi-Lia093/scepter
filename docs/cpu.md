@@ -173,8 +173,10 @@ slots.
   8259 PIC is used. Only the bootstrap processor runs; ACPI CPU entries are
   informational and there is no SMP.
 - Scheduler tick priority is **LAPIC timer > HPET timer 1 > PIT**. The LAPIC
-  timer is calibrated against a 10 ms monotonic busy-wait; HPET timer 1 is
-  one-shot on IRQ8; the PIT counter remains running when its IRQ is masked.
+  timer is calibrated against a 10 ms monotonic busy-wait and uses vector
+  0x70; HPET timer 1 is one-shot on IRQ8 with missed-tick catch-up; the PIT
+  counter remains running in mode 2 when its IRQ is masked.  See
+  [timer.md](timer.md) for the full timer chapter.
 - Timekeeping priority is **HPET > PIT-calibrated TSC > PIT**. The ACPI PM
   timer is not used. TSC is also used for AHCI boot-time waits.
 
