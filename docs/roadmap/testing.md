@@ -90,6 +90,19 @@ devices, passed the registry check, and still mounted the root filesystem.
 The 8 GiB run allocated the buddy metadata dynamically (7.5 MiB at 16 MiB
 physical) and the `mmtest` 64 GiB metadata calculation reported about 52 MiB.
 
+CPU/x87/privilege checks (2026-12-29): `fpu=emu` forced the Linux 0.11-derived
+x87 emulator on 486 and produced correct add/mul/div/sub/compare/conversion
+results; hardware x87 passed on 486/pentium3/qemu32/max.  CPL3 `inb` was denied
+by SIGSEGV after the TSS I/O-bitmap fix, and `set_thread_area(-1)` allocated
+the two non-musl GDT TLS slots before returning ESRCH for a third.  On the
+`max` CPU, SSE3/SSSE3/SSE4.1/SSE4.2/POPCNT/XSAVE/AVX/AVX2 and
+LAHF/SAHF/NX/SYSCALL were detected, NX execution denial passed, and PSE/PGE
+reported active.  `cputest` verified the probe exception fixup and NMI-handler
+path; `dftest` reached the dedicated-stack #DF handler.  An 8 GiB `max`-CPU
+`mmtest` passed with PSE/PGE/NX, the forced huge-page split check, highmem and
+the 64 GiB metadata calculation.  The build also runs the no-x87/SIMD
+disassembly check.
+
 Storage checks on this revision: the bootfs boot path was verified with
 `bootctl --install` (generation bump) and a corrupted `kernel.img` produced
 `BOOT ERROR: boot failure: kernel.img checksum mismatch`.  A storage run with

@@ -137,9 +137,9 @@ missing-VBE text fallback was verified with `-vga none`.
   use FP state, signals and `fork`.
 - Add a context-switch stress test with multiple processes using x87 and SSE
   where available.
-- On a no-FPU 486SX, integer userspace still boots. x87 use is expected to fault;
-  no emulator is part of Milestone 1. The `#NM` trap is delivered as `SIGFPE`
-  through the normal Linux signal frame.
+- On a no-FPU 486SX, integer userspace still boots.  The original Milestone 1
+  plan left x87 use to fault; the later CPU-enhancement work added the Linux
+  0.11-derived software x87 emulator (see [CPU support](cpu.md)).
 
 ### 4.5 Replace init and coreutils
 
@@ -166,7 +166,8 @@ All criteria are met as of 2026-12-27:
   work, including the 486-era BIOS fallbacks.
 - Per-task x87/SSE context tests pass.
 - The QEMU matrix in [Testing](testing.md) passes; 486SX/no-FPU boots integer
-  userspace (smoke tests verified on 486, 486,-fpu, pentium, pentium3; see
+  userspace and can use the software x87 emulator (smoke tests verified on
+  486, 486,-fpu, pentium, pentium3; see
   [Current state](current-state.md#22-known-limitations) for un-rerun matrix
   combinations).
 - The custom crt/libc is removed from the default build.

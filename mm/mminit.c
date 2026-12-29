@@ -152,6 +152,7 @@ void mm_init(void)
     printk("[MM] Paging mode: %s\n",
            paging_use_pae ? "PAE (64-bit entries)"
                           : "legacy 2-level (32-bit entries)");
+    paging_enable_features();
 
     mem_total_kb = mem_detect_kb();
     mem_managed_end = mem_detect_highest_end();
@@ -350,6 +351,13 @@ void mm_init(void)
             chunk_start = chunk_end;
         }
         unmap_page(0xFFFFF000);
+    }
+
+    paging_finalize_kernel_mappings(mem_direct_map_size);
+    if (mm_cmdline_has("mmtest")) {
+        int split = paging_selftest_split();
+        printk("[MMTEST] huge-page split: %s\n",
+               split == 0 ? "PASS" : split > 0 ? "SKIP" : "FAIL");
     }
 
     uint32_t mapped = count_mapped_pages(KERNEL_VMA, 0xFFFFF000U);

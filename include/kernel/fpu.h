@@ -4,8 +4,8 @@
 struct task_struct;
 
 /* Initialize the FPU context machinery after CPU detection.  On a system
- * without x87 this installs a no-op policy; user x87 instructions will fault
- * through CR0.EM instead of being emulated. */
+ * without x87, user x87 instructions are handled by the Linux 0.11-derived
+ * software math emulator instead of being executed by hardware. */
 void fpu_init(void);
 
 /* Reset a task's saved state to the initial x87/FXSR template (x87 control

@@ -5,6 +5,7 @@
 #include "cpu.h"
 #include "kernel/sched.h"
 #include "kernel/panic.h"
+#include "kernel/fpu_emu.h"
 #include "mm/pagefault.h"
 #include "lib/printk.h"
 #include <stdint.h>
@@ -107,6 +108,11 @@ static inline uint32_t read_cr4(void)
     return v;
 }
 
+static inline void write_cr3(uint32_t v)
+{
+    __asm__ volatile("mov %0, %%cr3" :: "r"(v) : "memory");
+}
+
 /* =========================================================================
  * panic_isr – called from isr.s with the saved register frame
  * ========================================================================= */
@@ -146,54 +152,83 @@ static int exception_to_signal(int int_no)
  * invoke do_signal(), then copy the (possibly rewritten) user context back.
  * The exception frame has int_no/err_code between the GPRs and the IRET
  * frame, so it cannot be passed to do_signal() directly. */
+static void exception_to_registers(regs_t *r, registers_t *f)
+{
+    f->edi = r->edi;
+    f->esi = r->esi;
+    f->ebp = r->ebp;
+    f->esp_dummy = r->esp_dummy;
+    f->ebx = r->ebx;
+    f->edx = r->edx;
+    f->ecx = r->ecx;
+    f->eax = r->eax;
+    f->gs = r->gs;
+    f->fs = r->fs;
+    f->es = r->es;
+    f->ds = r->ds;
+    f->cr3 = r->cr3_saved;
+    f->eip = r->eip;
+    f->cs = r->cs;
+    f->eflags = r->eflags;
+    f->user_esp = r->useresp;
+    f->ss = r->ss;
+}
+
+static void registers_to_exception(regs_t *r, const registers_t *f)
+{
+    r->edi = f->edi;
+    r->esi = f->esi;
+    r->ebp = f->ebp;
+    r->esp_dummy = f->esp_dummy;
+    r->ebx = f->ebx;
+    r->edx = f->edx;
+    r->ecx = f->ecx;
+    r->eax = f->eax;
+    r->gs = f->gs;
+    r->fs = f->fs;
+    r->es = f->es;
+    r->ds = f->ds;
+    r->eip = f->eip;
+    r->cs = f->cs;
+    r->eflags = f->eflags;
+    r->useresp = f->user_esp;
+    r->ss = f->ss;
+}
+
 static void deliver_user_exception(regs_t *r, int sig)
 {
     registers_t f;
 
-    f.edi = r->edi;
-    f.esi = r->esi;
-    f.ebp = r->ebp;
-    f.esp_dummy = r->esp_dummy;
-    f.ebx = r->ebx;
-    f.edx = r->edx;
-    f.ecx = r->ecx;
-    f.eax = r->eax;
-    f.gs = r->gs;
-    f.fs = r->fs;
-    f.es = r->es;
-    f.ds = r->ds;
-    f.cr3 = r->cr3_saved;
-    f.eip = r->eip;
-    f.cs = r->cs;
-    f.eflags = r->eflags;
-    f.user_esp = r->useresp;
-    f.ss = r->ss;
-
+    exception_to_registers(r, &f);
     current->pending |= (1u << sig);
     do_signal(&f);
-
-    r->edi = f.edi;
-    r->esi = f.esi;
-    r->ebp = f.ebp;
-    r->esp_dummy = f.esp_dummy;
-    r->ebx = f.ebx;
-    r->edx = f.edx;
-    r->ecx = f.ecx;
-    r->eax = f.eax;
-    r->gs = f.gs;
-    r->fs = f.fs;
-    r->es = f.es;
-    r->ds = f.ds;
-    r->eip = f.eip;
-    r->cs = f.cs;
-    r->eflags = f.eflags;
-    r->useresp = f.user_esp;
-    r->ss = f.ss;
+    registers_to_exception(r, &f);
 }
 
 void panic_isr(regs_t *r)
 {
     int from_userspace = (r->cs & 0x3) == 3;
+
+    /* The x87 presence probe is the only kernel-mode fault that resumes at
+     * a fixup address instead of panicking. */
+    if (!from_userspace && cpu_probe_fixup_active &&
+        (r->int_no == 6 || r->int_no == 7)) {
+        cpu_probe_fixup_active = 0;
+        r->eip = cpu_probe_fixup_eip;
+        return;
+    }
+
+    /* NMI and machine check get explicit diagnostics rather than falling
+     * through the generic "unknown exception" panic path. */
+    if (r->int_no == 2) {
+        printk("[CPU] NMI at EIP=%08x CS=%04x\n", r->eip, r->cs & 0xFFFF);
+        return;
+    }
+    if (r->int_no == 18) {
+        printk("[CPU] Machine check at EIP=%08x CS=%04x EAX=%08x\n",
+               r->eip, r->cs & 0xFFFF, r->eax);
+        panic("Machine check");
+    }
 
     /* Special handling for page faults (exception 14) */
     if (r->int_no == 14) {
@@ -221,6 +256,30 @@ void panic_isr(regs_t *r)
         }
         page_fault_handler(r->err_code, fault_addr);
         /* If we get here, the page fault was handled successfully */
+        return;
+    }
+
+    /* No x87 hardware: emulate user-mode x87 instructions on #NM.  The
+     * emulator walks user page tables and copies operands directly, so it
+     * must run with the process's CR3 active. */
+    if (from_userspace && r->int_no == 7 &&
+        !cpu_has_feature(CPU_FEAT_FPU)) {
+        registers_t f;
+        int sig;
+        uint32_t kernel_cr3 = read_cr3();
+
+        exception_to_registers(r, &f);
+        write_cr3(f.cr3);
+        sig = fpu_emulate_user(&f);
+        if (sig == 0) {
+            write_cr3(kernel_cr3);
+            registers_to_exception(r, &f);
+            return;
+        }
+        /* Keep the user CR3 active for signal-frame writes into user
+         * memory, then restore the kernel CR3 expected by isr_common. */
+        deliver_user_exception(r, sig);
+        write_cr3(kernel_cr3);
         return;
     }
 

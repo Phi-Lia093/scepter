@@ -37,6 +37,24 @@ typedef enum {
 #define CPU_FEAT_SSE2    (1u << 11)
 #define CPU_FEAT_CR4     (1u << 12)  /* CR4 exists: Pentium and later */
 #define CPU_FEAT_INVLPG  (1u << 13)  /* INVLPG exists: 486 and later */
+#define CPU_FEAT_SEP     (1u << 14)  /* SYSENTER/SYSEXIT */
+#define CPU_FEAT_MTRR    (1u << 15)
+#define CPU_FEAT_CLFLUSH (1u << 16)
+#define CPU_FEAT_MONITOR (1u << 17)  /* MONITOR/MWAIT */
+#define CPU_FEAT_SSE3    (1u << 18)
+#define CPU_FEAT_SSSE3   (1u << 19)
+#define CPU_FEAT_SSE4_1  (1u << 20)
+#define CPU_FEAT_SSE4_2  (1u << 21)
+#define CPU_FEAT_POPCNT  (1u << 22)
+#define CPU_FEAT_XSAVE   (1u << 23)
+#define CPU_FEAT_OSXSAVE (1u << 24)
+#define CPU_FEAT_AVX     (1u << 25)
+#define CPU_FEAT_AVX2    (1u << 26)
+#define CPU_FEAT_CMPXCHG16B (1u << 27)
+#define CPU_FEAT_LAHF_SAHF  (1u << 28)
+#define CPU_FEAT_NX      (1u << 29)
+#define CPU_FEAT_LM      (1u << 30)  /* long mode */
+#define CPU_FEAT_SYSCALL (1u << 31)  /* SYSCALL/SYSRET */
 
 typedef struct {
     cpu_tier_t tier;
@@ -44,12 +62,31 @@ typedef struct {
     uint32_t model;
     uint32_t stepping;
     uint32_t features;
+    uint32_t max_basic_leaf;
+    uint32_t max_ext_leaf;
+    uint32_t cpuid1_ecx;
+    uint32_t cpuid1_edx;
+    uint32_t cpuid_ext1_ecx;
+    uint32_t cpuid_ext1_edx;
+    uint32_t leaf7_ebx;
+    uint32_t xsave_lo;
+    uint32_t xsave_hi;
+    uint32_t cr0_boot;
     bool     has_cpuid;
     bool     detected;
+    bool     fpu_cpuid;
+    bool     fpu_probed;
+    bool     fpu_probe_ok;
     char     vendor[13];
 } cpu_info_t;
 
 extern cpu_info_t g_cpu_info;
+
+/* Kernel exception-fixup window used only by the x87 presence probe.  When
+ * active, a #NM/#UD in kernel mode resumes at cpu_probe_fixup_eip instead of
+ * panicking. */
+extern volatile int cpu_probe_fixup_active;
+extern uint32_t cpu_probe_fixup_eip;
 
 /*
  * Detect the CPU tier and optional features.  Returns false for a 386 (or
@@ -57,6 +94,17 @@ extern cpu_info_t g_cpu_info;
  * 486 is accepted and reported as tier 486.
  */
 bool cpu_detect(void);
+
+/* Boot-test override: ignore the detected hardware x87 and route user x87
+ * through the software emulator (set with fpu=emu). */
+void cpu_force_fpu_emulation(void);
+
+/* Boot-test helper: trigger an intentional #UD through the probe fixup. */
+bool cpu_test_probe_fixup(void);
+
+/* Assembly probes with exception-fixup resume labels. */
+bool cpu_fpu_probe_asm(void);
+bool cpu_test_probe_fixup_asm(void);
 
 static inline bool cpu_has_feature(uint32_t feature)
 {
@@ -109,6 +157,13 @@ static inline void magic_break(void)
 {
     __asm__ volatile ("xchgw %bx, %bx");
 }
+
+/* Cache maintenance helpers.  WBINVD is available on every accepted CPU;
+ * CLFLUSH is used when CPUID advertises it.  x86 DMA is cache-coherent, so
+ * the current kernel only exposes these for explicit future DMA/mode-switch
+ * call sites; see docs/cpu.md. */
+void cpu_wbinvd(void);
+void cpu_cache_flush_range(void *addr, uint32_t len);
 
 /* =========================================================================
  * CPU / MMU bootstrap

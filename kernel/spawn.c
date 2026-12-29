@@ -149,8 +149,11 @@ int spawn_init(const char *path)
         return -1;
     }
 
+    uint32_t stack_pte_flags = 0x7;
+    if (paging_nx_enabled())
+        stack_pte_flags |= PTE_NX_FLAG;
     if (map_user_page(task, stack_vaddr, VIRT_TO_PHYS((uintptr_t)stack_lo),
-                      0x7) < 0) {
+                      stack_pte_flags) < 0) {
         page_free(stack_lo);
         page_free(stack_hi);
         page_free(stack_tmp);
@@ -158,7 +161,8 @@ int spawn_init(const char *path)
         return -1;
     }
     if (map_user_page(task, stack_vaddr + PAGE_SIZE,
-                      VIRT_TO_PHYS((uintptr_t)stack_hi), 0x7) < 0) {
+                      VIRT_TO_PHYS((uintptr_t)stack_hi),
+                      stack_pte_flags) < 0) {
         mmu_unmap_user_range(task, stack_vaddr, stack_vaddr + PAGE_SIZE);
         page_free(stack_lo);
         page_free(stack_hi);

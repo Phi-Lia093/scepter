@@ -1,92 +1,89 @@
-# CPU Support and Audit
+# CPU Support
 
 This is the CPU chapter moved out of [drivers.md](drivers.md). It covers CPU
-detection and feature reporting, x87/FPU state, GDT/TSS/IDT/TLS policy,
-exception and privilege behavior, control-register/cache policy, PAE/NX
-status, interrupt/timer selection, and the build's instruction-set policy.
+detection and feature reporting, x87 state and software emulation, GDT/TSS/IDT/
+TLS policy, exception and privilege behavior, control-register/cache policy,
+PAE/NX/PSE/PGE, and the build's instruction-set policy.
 
-Last audit: 2026-12-29. This audit/documentation turn made no CPU code
-changes; the implementation plan for the gaps is in
-[Next-turn implementation plan](#3-next-turn-implementation-plan).
+Last updated: 2026-12-29.
 
-## 1. Implemented behavior
+## 1. Detection and feature reporting
 
-### 1.1 Detection and feature reporting
+`kernel/cpu_detect.c` accepts 486-and-later CPUs and rejects 386-class CPUs:
 
-`kernel/cpu_detect.c` has two detection paths:
+- CPUID-capable CPUs use leaf 0 (vendor and maximum basic leaf), leaf 1
+  (family/model/stepping and feature bits), optional leaf 7 (AVX2) and leaf
+  0xD (XSAVE state bits), then the extended leaves `0x80000000`/`0x80000001`.
+- A CPUID-less 486 is recognized by the writable `EFLAGS.AC` probe. `INVLPG`
+  is assumed for 486+, and `CR4` is touched only on family >= 5.
+- Invalid CPUID leaf data (`max_leaf < 1` or an out-of-range family) falls back
+  to the AC probe instead of trusting the garbage leaf. Non-standard vendor
+  strings (Cyrix/Centaur/Transmeta/Geode) are logged and use the same
+  conservative fallback.
 
-- CPUID-capable CPUs: leaf 0 supplies the vendor string and maximum basic leaf;
-  leaf 1 supplies family/model/stepping and the FPU, PSE, TSC, MSR, PAE, APIC,
-  PGE, CMOV, MMX, FXSR, SSE and SSE2 feature bits.
-- CPUID-less 486 systems: the kernel writes and reads `EFLAGS.AC` (bit 18).
-  A 386 lacks that writable flag and is rejected; a 486 continues with
-  family 4 and no CPUID.
+The feature inventory now covers:
 
-`INVLPG` is assumed for every accepted CPU (486+), and the synthetic
-`CPU_FEAT_CR4` bit is set only for family >= 5 so a real 486 never touches
-CR4 during normal kernel operation. The tier is reported as 486, 586 or 686+.
-`kernel_main` halts if `cpu_detect()` fails.
-
-The feature bit inventory is:
-
-| Feature | Current status |
+| Group | Detected features |
 | --- | --- |
-| `CPU_FEAT_FPU` | Detected from CPUID.1:EDX bit 0, or from CR0.EM on CPUID-less 486. Used to decide whether x87 state exists. |
-| `CPU_FEAT_TSC` | Detected; used by timekeeping and AHCI boot waits. |
-| `CPU_FEAT_MSR` | Detected; used only for the APIC base MSR. No MTRR or other MSR setup. |
-| `CPU_FEAT_PAE` | Detected; used for 64-bit PTEs/highmem up to the 64 GiB PAE limit. |
-| `CPU_FEAT_APIC` | Detected; used by the LAPIC/IOAPIC path when available. |
-| `CPU_FEAT_CMOV` | Detected and logged; the kernel is compiled for i386 and does not emit CMOV. |
-| `CPU_FEAT_PSE` | Detected but not enabled/used (all mappings are 4 KiB). |
-| `CPU_FEAT_PGE` | Detected but CR4.PGE is not set. |
-| `CPU_FEAT_MMX`, `FXSR`, `SSE`, `SSE2` | Used for per-task x87/MMX/XMM state; CR4.OSFXSR and, with SSE, CR4.OSXMMEXCPT are enabled. |
-| `CPU_FEAT_CR4` | Synthetic (family >= 5); gates all CR4 access. |
-| `CPU_FEAT_INVLPG` | Synthetic; 486+ instruction used by paging. |
+| Basic | FPU, PSE, TSC, MSR, PAE, APIC, SEP, MTRR, PGE, CMOV, CLFLUSH, MMX, FXSR, SSE, SSE2, MONITOR/MWAIT |
+| SSE/state | SSE3, SSSE3, SSE4.1, SSE4.2, POPCNT, XSAVE, OSXSAVE, AVX, AVX2, CMPXCHG16B |
+| Extended | LAHF/SAHF, SYSCALL/SYSRET, NX, long mode |
 
-The following CPUID information is not parsed or reported:
+The maximum basic/extended leaves and the raw leaf 1/7/0xD words are stored in
+`g_cpu_info`. AVX/AVX2 and the SSE4 group are **detection-only**: the kernel
+does not enable CR4.OSXSAVE, does not manage XSAVE/YMM state, and does not
+expose AVX to userland. SSE3/SSSE3/SSE4 instructions can execute on CPUs with
+the existing XMM state path, but the kernel does not report them.
 
-- CPUID.1:EDX SEP (bit 11), MTRR (bit 12), CLFLUSH (bit 19), and
-  MONITOR/MWAIT (bit 29).
-- CPUID.1:ECX SSE3 (bit 0), SSSE3 (bit 9), CMPXCHG16B (bit 13), SSE4.1
-  (bit 19), SSE4.2 (bit 20), POPCNT (bit 23), XSAVE (bit 26), OSXSAVE
-  (bit 27), and AVX (bit 28).
-- Leaf 5 MONITOR/MWAIT data and leaf 0xD XSAVE/AVX state information.
-- Extended leaves `0x80000000` and `0x80000001`: maximum extended leaf, NX
-  (EDX bit 20), SYSCALL/SYSRET (EDX bit 11), long mode (EDX bit 29), and
-  LAHF/SAHF (ECX bit 0).
-- Leaf 7 and other newer feature leaves.
+`AT_HWCAP` is emitted as 0 in the auxiliary vector, so the kernel supplies no
+feature mask; userland that needs newer features must probe CPUID itself.
 
-Neither the maximum basic leaf nor the maximum extended leaf is stored in
-`cpu_info_t`. `AT_HWCAP` is emitted as 0 in the auxiliary vector
-(`kernel/process.c`), so userland gets no kernel feature mask; userland that
-needs SSE3/SSE4/AVX/etc. must probe CPUID itself, subject to the OSXSAVE/AVX
-caveat below.
+### 1.1 x87 presence probe
 
-### 1.2 FPU/x87 state
+On a CPUID-capable system the CPUID FPU bit is corroborated by an actual
+fault-safe FNINIT/FNSTSW probe. CR0.EM remains the hard gate on the
+CPUID-less path. The probe runs in `kernel/cpu_probe.s` with a real assembly
+resume label; a `#NM`/`#UD` during the probe is converted by `kernel/trap.c`
+into a jump to that label. The resume label is needed because Clang folded a
+C label-as-value expression to address 1 under optimization.
 
-`kernel/fpu.c` keeps eager per-task x87 state:
+CR0.EM, CR0.NE, and CR0.ET are recorded and logged. CR0.CD and CR0.NW are
+cleared so caches remain enabled. CR0.NE/ET are otherwise left as firmware
+set them. The boot option `fpu=emu` forces the software-emulation path even
+when hardware x87 was detected; it exists for testing and for unusual systems.
 
-- With FXSR, CR4.OSFXSR is enabled and CR4.OSXMMEXCPT is enabled when SSE is
-  present. FXSAVE/FXRSTOR preserve x87, MMX, XMM0-7 and MXCSR in a 512-byte
-  image. New tasks receive a template built from FNINIT and with MXCSR set to
-  the architectural default `0x1F80`.
-- Without FXSR, FNSAVE/FRSTOR preserve the x87/MMX state.
-- With no FPU, CR0.EM remains set, no x87 state instruction runs, and x87/XMM
-  user instructions fault.
-- CR0.MP is set, and CR0.EM/TS are cleared when an FPU is present. The kernel
-  performs no lazy FPU switching (TS is not set on task switch).
+## 2. FPU/x87 state and software emulation
 
-The `fputest` userland test passed x87, MMX, SSE and SSE2 and MXCSR state
-across fork/yield/wait on QEMU `486`, `pentium3` and `qemu32`, and skipped the
-floating-point phases on `486,-fpu`.
+Hardware state handling in `kernel/fpu.c` is eager and unchanged in principle:
 
-Detection limits are documented in the audit below: the CPUID FPU bit is
-treated as authoritative, CPUID-less systems only trust CR0.EM, and there is
-no `FNINIT`/status-word corroboration.
+- With FXSR: CR4.OSFXSR is enabled, plus CR4.OSXMMEXCPT when SSE is present;
+  FXSAVE/FXRSTOR preserve x87, MMX, XMM0-7 and MXCSR in a 512-byte image.
+- Without FXSR: FNSAVE/FRSTOR preserve x87/MMX. New tasks receive an
+  FNINIT-derived template with MXCSR set to `0x1F80`.
+- On no-FPU machines, or under `fpu=emu`, CR0.EM stays set and user x87
+  instructions raise `#NM`.
 
-### 1.3 GDT, TSS, IDT and TLS
+The no-FPU path is implemented by porting the Linux 0.11 `kernel/math`
+emulator (Linus Torvalds, 1991): `math_emulate.c`, `add.c`, `mul.c`, `div.c`,
+`compare.c`, `convert.c`, `get_put.c` and `ea.c`. Scepter's version
+([kernel/fpu_emu.c](../kernel/fpu_emu.c)):
 
-`kernel/cpu.c` builds a 7-entry GDT:
+- stores the 108-byte emulation state in `task->fpu_state`;
+- handles x87 loads/stores, integer/BCD conversion, add/sub/mul/div,
+  comparisons, `fninit`/`fnstsw`/control-word operations and the original
+  register forms;
+- accesses user memory through the process page tables, faulting in pages and
+  breaking COW mappings as needed;
+- returns SIGILL/SIGFPE/SIGSEGV through the normal exception/signal path.
+
+The original 0.11 limitations remain: transcendentals such as FSQRT/FSIN/FPTAN
+and other unimplemented x87 opcodes are rejected with SIGILL/SIGFPE rather
+than computed. The emulator is integer-only kernel code and is included in the
+build-time instruction-set check.
+
+## 3. GDT, TSS, IDT, TLS and privilege behavior
+
+The GDT now has 10 entries:
 
 | Entry | Selector | Use |
 | ---: | ---: | --- |
@@ -95,90 +92,81 @@ no `FNINIT`/status-word corroboration.
 | 2 | `0x10` | kernel data, flat 4 GiB |
 | 3 | `0x18` | user code, flat 4 GiB |
 | 4 | `0x20` | user data, flat 4 GiB |
-| 5 | `0x28` | 32-bit TSS |
-| 6 | `0x30` (user `0x33`) | per-task TLS data segment |
+| 5 | `0x28` | main 32-bit TSS |
+| 6-8 | `0x30`, `0x38`, `0x40` | TLS slots 0-2 |
+| 9 | `0x48` | double-fault TSS (task gate) |
 
-The TSS descriptor is installed with access `0x89` (available 32-bit TSS) and
-`LTR` is executed; the CPU marks the descriptor busy as part of `LTR`. The
-kernel does not re-read the descriptor to verify that bit. `ss0` is the kernel
-data selector and `esp0` is updated on privilege transitions. Rings 1 and 2 are
-unused (`ss1`/`ss2`/`esp1`/`esp2` remain zero).
+The main TSS sets `ss0`/`esp0`, is loaded with `LTR`, and its GDT descriptor is
+verified to have been marked busy by the CPU. Rings 1/2 are unused. The TSS
+`iomap_base` is set to `sizeof(tss)` (above the TSS limit), so no I/O bitmap is
+present: with user IOPL=0, CPL3 port I/O raises `#GP`. There is no `iopl`
+syscall; the focused `iotest` confirmed `inb` is denied (child killed by
+SIGSEGV).
 
-TLS uses one shared GDT slot (entry 6). `set_thread_area` accepts
-`entry_number == -1` or `entry_number == 6`; `get_thread_area` requires 6.
-The user-provided limit is accepted up to `0xFFFFF`, with `limit_in_pages` and
-`seg_32bit` converted to the GDT granularity bits. The initial TLS descriptor
-is a flat 4 GiB data segment (limit `0xFFFFF`, G=1); a task's actual limit is
-the value supplied to `set_thread_area`. There is no LDT, no `modify_ldt`
-syscall, and no Linux-style three-GDT-slot TLS allocation; musl only needs the
-single slot.
+Vector 8 is a **task gate** selecting the dedicated double-fault TSS and its
+8 KiB stack, so a kernel-stack overflow has a separate stack. The handler
+prints `*** DOUBLE FAULT (#DF) — dedicated stack active ***` and halts.
+`dftest` (software `int $8`) verified this path.
 
-User EFLAGS starts at `0x202`: IOPL=0. There is no `iopl` syscall.
-`set_thread_area`/`get_thread_area` are the only segment-area syscalls in the
-syscall table.
-
-The TSS has **no I/O permission bitmap installed**. `tss_init` zeroes the
-whole structure and sets `ss0`/`esp0`; the resulting `iomap_base` field is 0,
-while the TSS limit is `sizeof(tss)-1` (103). That means the CPU has a
-non-empty bitmap view overlapping the TSS fields, rather than the intended
-"no bitmap" encoding (`iomap_base >= TSS limit`). No userland I/O policy has
-been defined around this. This is an open correctness/security issue rather
-than a completed feature.
-
-The IDT has 256 entries: CPU exceptions are interrupt gates, IRQ gates are
-installed by `irq_init`, and vector 0x80 is the DPL=3 syscall gate. `#GP` (13)
-and `#SS` (12) use the error-code stubs (`ISR_ERR`), as do the other
-architectural error-code vectors.
-
-### 1.4 Exceptions
-
-`kernel/trap.c` maps CPU exceptions to user signals (for example `#DE`/`#NM`/
-`#MF`/`#XM` to `SIGFPE`, `#DB`/`#BP` to `SIGTRAP`, `#PF` to the page-fault
-path) and panics for unhandled kernel-mode exceptions. `#DF` (8), NMI (2) and
-`#MC` (18) use ordinary IDT interrupt gates on the current stack; there is no
-dedicated double-fault stack or task gate. `#AC` (17) has a signal mapping, but
+The IDT has 256 entries. `#GP`/`#SS` use error-code stubs; `#PF` has the page
+fault path. NMI logs and returns (`cputest` exercises the handler via
+software `int $2`); `#MC` logs and panics. `#AC` has a user SIGBUS mapping but
 CR0.AM is not enabled and user EFLAGS.AC is not set, so alignment checking is
-currently detection-only (the `EFLAGS.AC` probe in `cpu_detect`).
+detection-only. The kernel exception-fixup window is used only by the x87
+presence probe.
 
-### 1.5 Control registers, cache and paging features
+The user x87 exceptions are emulated only when `!CPU_FEAT_FPU`. The emulator
+runs with the process CR3 active and delivers failures through the normal
+user-exception path.
 
-- CR0.PG is set during boot; CR4.PAE is set on PAE-capable CPUs.
-- CR0.WP is not set. CR0.CD and CR0.NW are not modified by the kernel; the
-  firmware state is inherited (normally both clear). There is no explicit cache
-  control policy.
-- CR4.OSFXSR and CR4.OSXMMEXCPT are enabled when applicable (see FPU).
-- CR4.PGE and CR4.PSE are not set, despite the corresponding CPUID bits being
-  detected. CR4.OSXSAVE is not set and XSAVE/AVX is not enabled.
-- There is no NX/EFER setup. PAE page entries use no execute-disable bit;
-  `mm/pagefault.c` notes NX as future work.
-- There are no `WBINVD`/`CLFLUSH` helpers or MTRR programming. Framebuffers
-  and other MMIO are mapped as ordinary uncached/PAT-default mappings; MTRR
-  write-combining is not set up. No code explicitly relies on cache
-  invalidation for DMA.
-- No SMEP/SMAP or other newer control-register features are enabled.
+### 3.1 TLS
 
-### 1.6 Interrupt controller, timers and clocks
+Linux-compatible three-slot TLS is implemented on GDT entries 6-8.
+`set_thread_area(-1)` allocates the first free slot for the task and returns
+the GDT entry number; an explicit entry must be 6, 7 or 8. `get_thread_area`
+validates that the slot is in use. Limits are user supplied up to `0xFFFFF`,
+with `limit_in_pages`/`seg_32bit` mapped to GDT granularity. The scheduler
+restores all three descriptors on a task switch; fork copies them and exec
+clears them. There is no LDT and no `modify_ldt`; musl uses one of the three
+slots.
 
-This is the current CPU-facing policy; the driver-level detail remains in
-[drivers.md section 5](drivers.md#5-interrupts-timers-and-clocks).
+## 4. Control registers, paging and cache policy
 
-- When ACPI/APIC support is usable, the kernel uses the local APIC and I/O
-  APIC; otherwise it falls back to the 8259 PIC. Only the bootstrap processor
-  is started; ACPI CPU entries are informational.
-- Scheduler tick source priority is **LAPIC timer > HPET timer 1 > PIT**. The
-  LAPIC timer is calibrated against a 10 ms monotonic busy-wait and programmed
-  in periodic mode; HPET timer 1 is a one-shot IRQ8 source; the PIT counter
-  stays running when its IRQ is masked.
-- Timekeeping clocksource priority is **HPET > PIT-calibrated TSC > PIT tick
-  count**. HPET and TSC clock reads are monotonic/latch-safe as implemented.
-- The ACPI PM timer is not used. TSC calibration against the PIT is used both
-  for the clocksource and by AHCI boot-time waits.
-- The focused 2026-12-28 tests selected LAPIC timer on `pentium3`, HPET timer
-  1 on `486`, and PIT on `isapc`; `sleep`/`/proc/uptime` advanced correctly.
+- CR0.PG and CR4.PAE are set during boot. CR0.WP is not set. CR0.CD/NW are
+  cleared. CR0.NE/ET are observed but not changed. CR0.MP is set when an x87
+  is present.
+- CR4.PSE and CR4.PGE are enabled when detected on Pentium-and-later CPUs.
+  The direct map from 16 MiB up to the direct-map limit uses 2 MiB PAE pages
+  or 4 MiB non-PAE pages; the first 16 MiB and the tail remain 4 KiB. Kernel
+  mappings carry the global bit. A kernel-stack guard page in a huge direct-map
+  page splits that page into 4 KiB PTEs on demand.
+- CR4.OSXSAVE and XSAVE/AVX state management are **not** enabled. AVX/AVX2 are
+  detected only.
+- NX is enabled when PAE and CPUID.80000001:EDX.NX are available: EFER.NXE is
+  set and PTE bit 63 is used for non-executable user VMAs. ELF, `mmap`, stack
+  mappings, COW and `mprotect` maintain the NX bit. Non-PAE systems fall back
+  to no NX.
+- Cache helpers `cpu_wbinvd()` and `cpu_cache_flush_range()` use CLFLUSH when
+  advertised and WBINVD otherwise. x86 DMA is cache-coherent, so the current
+  kernel has no mandatory explicit cache-flush call site; the helpers are for
+  documented future DMA/mode-switch use. MTRR write-combining (for example for
+  framebuffers) is not programmed.
+- SMEP/SMAP and other newer control-register features are not enabled.
 
-### 1.7 Build and instruction-set policy
+## 5. Interrupt controller and timer policy
 
-The toolchain defaults (`cmake/i386-toolchain.cmake`) include:
+- ACPI/APIC-capable systems use the local APIC and I/O APIC; otherwise the
+  8259 PIC is used. Only the bootstrap processor runs; ACPI CPU entries are
+  informational and there is no SMP.
+- Scheduler tick priority is **LAPIC timer > HPET timer 1 > PIT**. The LAPIC
+  timer is calibrated against a 10 ms monotonic busy-wait; HPET timer 1 is
+  one-shot on IRQ8; the PIT counter remains running when its IRQ is masked.
+- Timekeeping priority is **HPET > PIT-calibrated TSC > PIT**. The ACPI PM
+  timer is not used. TSC is also used for AHCI boot-time waits.
+
+## 6. Build and instruction-set policy
+
+`cmake/i386-toolchain.cmake` uses:
 
 ```
 -m32 -march=i386 -ffreestanding -fno-builtin -fno-stack-protector
@@ -189,125 +177,39 @@ The kernel target adds:
 
 ```
 -mno-80387 -mno-mmx -mno-sse -mno-sse2
+-mgeneral-regs-only -fno-tree-vectorize
 ```
 
-The i386 baseline is intentional: a real 386 must be able to reach
-`cpu_detect()` and be rejected cleanly, so switching the whole kernel to
-`-march=i486` would undermine that boot path. The no-x87/no-SIMD flags keep
-generic kernel code from using floating point or vector instructions; the
-explicit FPU state helpers in `kernel/fpu.c` are the intentional x87 users.
-An objdump scan of the current kernel ELF for common x87 arithmetic and
-SIMD mnemonics found only the FPU state helpers (FNINIT/FNSAVE/FRSTOR/FXSAVE/
-FXRSTOR); it did not find x87 arithmetic or SIMD instructions in generic
-kernel code.
+The i386 baseline is intentional so a real 386 can reach `cpu_detect()` and be
+rejected cleanly; switching the whole kernel to `-march=i486` would undermine
+that path. Generic kernel code therefore cannot emit x87, MMX, SSE or SIMD.
+The only x87 instructions allowed are the explicit state helpers in
+`kernel/fpu.c` and the presence probe in `kernel/cpu_probe.s`.
 
-Not yet specified: `-msoft-float`, `-mgeneral-regs-only`, and
-`-fno-tree-vectorize`. The current flags already suppress x87/MMX/SSE/SSE2,
-but the audit plan pins the remaining compiler-level guarantees and adds a
-disassembly check.
+`tools/scepter.py build` now requires `llvm-objdump` and runs
+`tools/check_kernel_isa.py` after the build. The check fails on x87 arithmetic
+or any XMM/YMM/MM/ST register use outside the allowed state helpers. It does
+not flag two-digit data bytes embedded in `.text`.
 
-## 2. Audit against the enhancement suggestions
+## 7. Verification and remaining limits
 
-Status values: **Done** means implemented and documented here; **Partial**
-means some relevant work exists but the suggestion is incomplete; **Missing**
-means no implementation.
+Focused verification on this revision:
 
-| # | Suggestion | Status | Current behavior / gap |
-| ---: | --- | --- | --- |
-| 1 | Enumerate additional CPUID features | **Partial** | Basic leaf 1 features above; SEP, MTRR, CLFLUSH, MONITOR/MWAIT, SSE3/SSSE3/SSE4.1/SSE4.2, CMPXCHG16B, LAHF/SAHF, POPCNT, XSAVE/OSXSAVE/AVX and extended leaves are not parsed. Max leaves are not stored. |
-| 2 | FPU detection gap | **Partial** | CPUID-less 486 uses CR0.EM; CPUID-capable systems trust CPUID.1:EDX.FPU and never execute x87 during detection. No CR0.NE/ET policy, no FNINIT/status-word probe, and no cross-check of CPUID FPU against actual presence. |
-| 3 | Cache-control policy | **Missing** | No WBINVD/CLFLUSH helpers, no MTRR setup, and CR0.CD/NW are not explicitly managed. The policy is effectively "leave firmware bits and use normal memory attributes", but this is not enforced or documented beyond this audit. |
-| 4 | Exception-handling gaps | **Partial** | `#GP`/`#SS` error-code stubs exist; `#PF` has a handler; `#AC` has a user signal mapping. `#DF` has no dedicated stack/task gate, NMI and `#MC` use the generic exception path, and CR0.AM is not enabled. |
-| 5 | TSS / privilege details | **Partial** | TSS `ss0`/`esp0` and `LTR` are set; rings 1/2 are unused; `LTR` marks the descriptor busy by hardware. There is no I/O permission bitmap policy and `iomap_base=0` is an open issue; there is no `iopl` syscall. |
-| 6 | TLS segment details | **Partial** | One GDT TLS slot (entry 6), user-provided limit <= `0xFFFFF`, no LDT and no three-slot Linux-style allocator. musl works with the single slot; this is a compatibility limitation. |
-| 7 | PAE/NX | **Partial** | PAE is implemented (64 GiB physical limit). NX is not enabled; extended CPUID is not parsed and EFER.NXE is not set. |
-| 8 | APIC / timer policy | **Done** | LAPIC/IOAPIC with PIC fallback; scheduler tick priority LAPIC > HPET > PIT; timekeeping HPET > calibrated TSC > PIT; TSC calibration policy; ACPI PM timer not used; APs not started. |
-| 9 | CPUID-less 486 edge cases | **Partial** | EFLAGS.AC detects 486 vs 386; CR0.EM is respected. No CPUID-leaf sanity check, no vendor whitelist/blacklist for Cyrix/Transmeta/Geode, and no FNINIT/status probe for CPUID-capable CPUs with a questionable FPU bit. |
-| 10 | Compiler flags documentation | **Partial** | `-m32 -march=i386` plus `-mno-80387/-mno-mmx/-mno-sse/-mno-sse2` are present and documented here. Missing: `-msoft-float`, `-mgeneral-regs-only`, `-fno-tree-vectorize`, and an automated disassembly check. `-march=i486` is intentionally not used because of the 386 rejection path. |
+- `486` hardware x87, `fpu=emu` x87 emulation, `pentium3`, `qemu32` and
+  `max`: x87 arithmetic/conversion test passed; port I/O denied on all;
+  three-slot TLS (`set_thread_area` allocated the two non-musl slots, the next
+  returned ESRCH) passed.
+- `max`: CPUID logs SSE3/SSSE3/SSE4.1/SSE4.2/POPCNT/XSAVE/AVX/AVX2 and
+  LAHF/SAHF/NX/SYSCALL; NX execute denial passed; PSE 2 MiB direct map and PGE
+  global kernel mappings were active.
+- `cputest`: probe exception fixup PASS and NMI-handler path returned.
+- `dftest`: #DF task gate reached the dedicated-stack handler.
+- 8 GiB `mmtest` on `max`: PSE/PGE/NX, the forced huge-page split check,
+  highmem, and the 64 GiB metadata calculation all passed.
 
-Additional audit findings not in the suggestion list:
-
-- `AT_HWCAP` is 0; no CPU feature mask is exported through the auxiliary
-  vector.
-- `CR0.WP` is not set, so kernel writes to read-only pages are not trapped.
-- `CPU_FEAT_PGE` and `CPU_FEAT_PSE` are detected but not enabled/used.
-- AVX must not be assumed even if the CPU supports it: CR4.OSXSAVE is not set
-  and the XSAVE/AVX state area is not managed. SSE3/SSSE3/SSE4 can execute
-  through the existing XMM state path, but the kernel does not report them.
-
-## 3. Next-turn implementation plan
-
-This plan covers the **next turn only after this documentation turn**. The
-current turn deliberately changes no CPU code.
-
-### Priority 0 — privilege/security correctness
-
-1. **Disable the accidental TSS I/O bitmap.** Set `iomap_base` to
-   `sizeof(tss)` (or the architectural no-bitmap encoding) and verify CPL3
-   `in`/`out` instructions generate `#GP`. Decide and document the I/O policy:
-   no userland I/O by default. Add an `iopl` syscall only if there is a
-   concrete userland requirement; do not grant IOPL=3 globally.
-2. Confirm and document the TSS busy bit by reading the GDT descriptor after
-   `LTR` in a boot self-check (or rely on and document the architectural
-   behavior if a self-check is not worth the boot path).
-
-### Priority 1 — CPU detection and FPU correctness
-
-3. Extend `cpu_info_t`/`cpu_detect.c` with maximum basic and extended leaves
-   and the missing CPUID features: SEP, MTRR, CLFLUSH, MONITOR/MWAIT, SSE3,
-   SSSE3, CMPXCHG16B, SSE4.1, SSE4.2, POPCNT, XSAVE/OSXSAVE/AVX, and extended
-   NX/LM/SYSCALL/LAHF-SAHF. Log the new groups; do not enable AVX/XSAVE yet.
-   Add leaf 0xD feature reporting and record leaf 7 presence for future use.
-4. Harden FPU detection: inspect CR0.NE/ET, cross-check CPUID.1:EDX.FPU against
-   CR0.EM, and add an `FNINIT`/status-word probe only when CR0.EM is clear and
-   the probe can be made fault-safe. Preserve the no-x87 guarantee during
-   detection. Add explicit tests for `486,-fpu`, CPUID-capable 486 with FPU
-   bit 0, and the CPUID-less path.
-5. Add CPUID-less/vendor sanity: record vendor and, for known problematic
-   Cyrix/Transmeta/Geode parts, treat corrupt leaf 1 data conservatively.
-   Do not make a vendor whitelist the gate for normal Intel/AMD/QEMU CPUs.
-
-### Priority 1 — paging security
-
-6. Enable NX on PAE CPUs that advertise CPUID.80000001:EDX.NX: set EFER.NXE,
-   use PTE bit 63, mark non-executable mappings, and keep a fallback when NX
-   is absent. Test execute-denied mappings and the existing user/COW paths.
-
-### Priority 1/2 — exception hardening
-
-7. Add a dedicated `#DF` stack path (TSS task gate or a separately configured
-   double-fault handler stack) so a kernel-stack overflow produces a useful
-   diagnostic instead of a triple fault. Add minimal NMI and `#MC` logging
-   paths that do not recurse through the normal exception path. Decide whether
-   to enable CR0.AM/`#AC`; if not, document it as intentionally detection-only
-   and keep the current signal mapping.
-
-### Priority 2 — cache and compiler policy
-
-8. Add explicit cache-maintenance helpers and policy: `WBINVD` fallback on
-   CPUs without CLFLUSH, CLFLUSH where advertised, leave CR0.CD/NW clear, and
-   use them only at documented DMA/mode-switch points. Treat MTRR framebuffer
-   write-combining as a separate follow-up unless needed by the video driver.
-9. Add `-fno-tree-vectorize` and evaluate `-mgeneral-regs-only`/
-   `-msoft-float` for the kernel target. Keep the i386 baseline for the 386
-   rejection path rather than switching to `-march=i486`. Add a build-time
-   disassembly check that fails if generic object code contains x87 or
-   SIMD instructions outside `kernel/fpu.c`.
-
-### Priority 2 — TLS compatibility
-
-10. Decide whether to implement three Linux-style GDT TLS slots
-    (`GDT_ENTRY_TLS_MIN..MAX`) or keep the single-slot implementation. If
-    adding slots, make task switch update all task TLS entries, cap
-    `set_thread_area` allocation to the Linux-compatible number, and keep
-    `modify_ldt` unsupported without claiming full Linux TLS parity.
-
-### Testing for the next turn
-
-- CPUID feature logging on `486`, `pentium3`, `qemu32` and `isapc`.
-- `486,-fpu` no-FPU detection and `fputest`/FPU-state regression.
-- CPL3 port I/O must `#GP` after the TSS bitmap fix.
-- NX execute-denied fault, if enabled, and existing `mmtest`/`memstress`.
-- Scheduler tick source regression on LAPIC/HPET/PIT.
-- `set_thread_area`/TLS slot-limit test if TLS slots change.
-- Build/disassembly check for x87/MMX/SSE leakage.
+Remaining limits: no SMP/AP bring-up, no user threads, no AVX/XSAVE support,
+no MTRR programming, no SMEP/SMAP, `#AC` is detection-only, `#MC` is a
+log-and-panic path rather than recovery, and `CR0.WP` is not enabled. The
+software x87 emulator is intentionally the limited Linux 0.11 instruction set.
+QEMU's `-fpu` switch clears the CPUID FPU bit but TCG still executes real x87,
+so the actual no-x87 path was forced with `fpu=emu` for testing.

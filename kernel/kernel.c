@@ -49,6 +49,9 @@ boot_info_t *g_boot_info = NULL;
 char boot_console[16] = "tty0";
 char boot_root_spec[128] = "";
 static int boot_devtest;
+static int boot_force_fpu_emu;
+static int boot_cputest;
+static int boot_dftest;
 
 /* Pick console=... and root=... out of the boot command line.  Only the
  * console device name is needed by the kernel; userspace gets it via
@@ -81,6 +84,12 @@ static void parse_cmdline(const char *cmd)
             boot_root_spec[n] = '\0';
         } else if (len == 7 && strncmp(start, "devtest", 7) == 0) {
             boot_devtest = 1;
+        } else if (len == 7 && strncmp(start, "fpu=emu", 7) == 0) {
+            boot_force_fpu_emu = 1;
+        } else if (len == 7 && strncmp(start, "cputest", 7) == 0) {
+            boot_cputest = 1;
+        } else if (len == 6 && strncmp(start, "dftest", 6) == 0) {
+            boot_dftest = 1;
         }
     }
 }
@@ -261,6 +270,12 @@ void kernel_main(boot_info_t *boot)
 {
     g_boot_info = boot;
 
+    /* Pick up early CPU-related boot options before cpu_detect()/fpu_init(). */
+    if (boot && boot->magic == BOOT_INFO_MAGIC &&
+        boot->version >= BOOT_INFO_VERSION_MIN &&
+        boot->version <= BOOT_INFO_VERSION)
+        parse_cmdline(boot->cmdline);
+
     /* ------------------------------------------------------------------
      * CPU / interrupt infrastructure (i386: GDT/TSS/IDT,
      * exception gates, IRQ gates, early PIC for boot)
@@ -279,8 +294,26 @@ void kernel_main(boot_info_t *boot)
         }
     }
 
+    if (boot_force_fpu_emu) {
+        cpu_force_fpu_emulation();
+        printk("[CPU] fpu=emu: hardware x87 disabled, using software emulation\n");
+    }
+
     /* x87/FXSR state is per task; a no-FPU machine stays integer-only. */
     fpu_init();
+
+    if (boot_cputest) {
+        bool ok = cpu_test_probe_fixup();
+        printk("[CPUTEST] probe exception fixup: %s\n",
+               ok ? "PASS" : "FAIL");
+        printk("[CPUTEST] invoking NMI handler via int $2\n");
+        __asm__ volatile("int $2");
+        printk("[CPUTEST] NMI handler returned\n");
+    }
+    if (boot_dftest) {
+        printk("[DFTEST] triggering #DF task gate on dedicated stack\n");
+        __asm__ volatile("int $8");
+    }
 
     /* Boot protocol information from the stage-2 loader. */
     if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC &&
@@ -312,7 +345,6 @@ void kernel_main(boot_info_t *boot)
             }
         }
         printk("[BOOT] cmdline: '%s'\n", g_boot_info->cmdline);
-        parse_cmdline(g_boot_info->cmdline);
     } else {
         printk("[BOOT] WARNING: no valid boot protocol data; using CPU fallbacks\n");
         g_boot_info = NULL;

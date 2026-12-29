@@ -8,6 +8,16 @@
 #include "kernel/signal.h"
 #include "abi.h"
 
+/* Linux i386 gives each thread three GDT TLS slots. */
+#define TLS_MAX_ENTRIES 3
+typedef struct tls_entry {
+    uint32_t base;
+    uint32_t limit;
+    uint32_t access;
+    uint32_t gran;
+    bool     valid;
+} tls_entry_t;
+
 /* =========================================================================
  * Process States
  * ========================================================================= */
@@ -105,11 +115,7 @@ typedef struct task_struct {
     uint32_t      rlimit_cur[RLIM_NLIMITS];   /* soft limits         */
     uint32_t      rlimit_max[RLIM_NLIMITS];   /* hard limits         */
     uintptr_t cleartid;      /* set_tid_address pointer (0=none) */
-    uint32_t      tls_base;      /* i386 TLS segment base (GS)      */
-    uint32_t      tls_limit;
-    uint32_t      tls_access;
-    uint32_t      tls_gran;
-    bool          tls_valid;
+    tls_entry_t   tls[TLS_MAX_ENTRIES]; /* i386 GDT TLS slots 6-8 */
     char          name[32];
     int           priority;        /* nice value; lower = higher priority */
     uint32_t      wait_ticks;      /* ticks spent READY but not running (aging) */

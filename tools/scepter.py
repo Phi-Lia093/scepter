@@ -91,6 +91,20 @@ def find_lld(clang: Path | None):
     return _first(cands)
 
 
+def find_objdump(clang: Path | None):
+    cands = [os.environ.get("SCEPTER_OBJDUMP"), shutil.which("llvm-objdump")]
+    if clang:
+        cands.append(clang.parent / _exe("llvm-objdump"))
+    cands += [
+        "/opt/homebrew/opt/llvm/bin/llvm-objdump",
+        "/usr/local/opt/llvm/bin/llvm-objdump",
+        "/usr/lib/llvm/bin/llvm-objdump",
+    ]
+    cands += list(_program_files_glob("LLVM", "bin", _exe("llvm-objdump")))
+    cands += list(_program_files_glob("llvm*", "bin", _exe("llvm-objdump")))
+    return _first(cands)
+
+
 def find_cmake():
     return _first([
         os.environ.get("SCEPTER_CMAKE"),
@@ -145,6 +159,8 @@ def build() -> None:
                      "Install CMake or set SCEPTER_CMAKE=/path/to/cmake.")
     ninja = _require(find_ninja(cmake), "ninja",
                      "Install Ninja or set SCEPTER_NINJA=/path/to/ninja.")
+    objdump = _require(find_objdump(clang), "llvm-objdump",
+                       "Install LLVM's objdump or set SCEPTER_OBJDUMP.")
 
     env = tool_env(clang, lld, cmake, ninja)
     BUILD.mkdir(parents=True, exist_ok=True)
@@ -162,6 +178,7 @@ def build() -> None:
     print(f"[scepter] lld   : {lld}")
     print(f"[scepter] cmake : {cmake}")
     print(f"[scepter] ninja : {ninja}")
+    print(f"[scepter] objdump: {objdump}")
     print("[scepter] configuring...")
     subprocess.run([
         str(cmake), "-S", str(ROOT), "-B", str(BUILD), "-G", "Ninja",
@@ -177,6 +194,9 @@ def build() -> None:
     if not KERNEL.exists():
         raise SystemExit(f"error: build finished but {KERNEL} is missing")
     print(f"[scepter] kernel ready: {KERNEL}")
+    subprocess.run([str(sys.executable),
+                    str(ROOT / "tools" / "check_kernel_isa.py"),
+                    str(KERNEL), str(objdump)], check=True)
 
     sysroot = MUSL_BUILD / "sysroot"
     if not (sysroot / "usr" / "lib" / "libc.so").exists():

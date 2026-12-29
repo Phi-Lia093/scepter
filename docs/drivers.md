@@ -92,7 +92,7 @@ copy. Filesystem metadata and data therefore observe coherent cached reads.
 | Subsystem | Primary path | Fallback(s) | Final failure |
 | --- | --- | --- | --- |
 | CPU support | CPUID (`EFLAGS.ID` probe) and feature bits; see [cpu.md](cpu.md) | 486 AC-flag probe if CPUID is absent | 386-class CPU is rejected and boot halts |
-| x87/MMX/SSE state | FXSAVE/FXRSTOR when FXSR is available (also saves XMM/MXCSR) | FNSAVE/FRSTOR on 486-class FPU | No FPU: CR0.EM, x87 instructions fault |
+| x87/MMX/SSE state | FXSAVE/FXRSTOR when FXSR is available (also saves XMM/MXCSR) | FNSAVE/FRSTOR on 486-class FPU | No FPU: CR0.EM + Linux-0.11-derived x87 emulation |
 | Interrupt controller | ACPI MADT -> local APIC + I/O APIC | 8259 PIC | PIC mode |
 | Clocksource | ACPI HPET | PIT-calibrated TSC | PIT tick count |
 | Scheduler tick | LAPIC timer (APIC mode) | HPET timer 1 (IRQ8), then PIT IRQ0 | PIT if neither alternative starts |
@@ -115,9 +115,9 @@ copy. Filesystem metadata and data therefore observe coherent cached reads.
 ## 4. CPU and architecture support
 
 CPU detection, the feature inventory, x87/FPU state, GDT/TSS/IDT/TLS policy,
-exception and privilege behavior, control-register/cache policy, PAE/NX status,
-interrupt/timer selection, build flags, and the current CPU audit and
-next-turn plan are documented in [cpu.md](cpu.md).
+exception and privilege behavior, control-register/cache policy, PAE/NX/PSE/PGE
+status, x87 emulation, interrupt/timer selection, and build/ISA policy are
+documented in [cpu.md](cpu.md).
 
 ## 5. Interrupts, timers and clocks
 
@@ -387,7 +387,7 @@ sleep state or battery/thermal support.
 
 | Subsystem | Present | Material gaps |
 | --- | --- | --- |
-| CPU | 486+ detection (CPUID or AC probe), x87/MMX/SSE/SSE2 state, TLS, GDT/TSS/IDT, runtime PAE/legacy paging selection; see [cpu.md](cpu.md) | No 386 support, SMP or user threads; no NX, extended CPUID reporting, dedicated #DF stack, or explicit TSS I/O-bitmap policy yet |
+| CPU | 486+ detection (CPUID or AC probe), full basic/extended feature reporting, x87/MMX/SSE/SSE2 state and software x87 emulation, 3-slot TLS, GDT/TSS/IDT with #DF task gate, runtime PAE/legacy paging, NX/PSE/PGE; see [cpu.md](cpu.md) | No 386 support, SMP, user threads, AVX/XSAVE support, MTRR write-combining or SMEP/SMAP; #AC remains detection-only |
 | Interrupts | PIC, local APIC, I/O APIC, ACPI MADT, MSI programming, PCI INTx/PIRQ, ISA IRQ/DMA ownership | No full AML `_PRT`, MSI-X or multi-CPU dispatch |
 | Timers | LAPIC timer / HPET timer 1 / PIT scheduler tick priority, PIT counter, RTC, HPET/TSC/PIT clocksource, interval timers | No POSIX timer devices; no SMP per-CPU tick distribution |
 | Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, mlock/mlockall | No swap; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB |
@@ -417,7 +417,7 @@ IDE.
 | Area | Source |
 | --- | --- |
 | Boot loader and bootfs/BCB | `boot/stage1.S`, `boot/stage2.c`, `include/bootfs.h`, `include/boot_control_block.h` |
-| CPU, GDT/TSS/IDT, TLS | `kernel/cpu.c`, `kernel/cpu_detect.c`, `kernel/tls.c`, `kernel/irq.c`, `kernel/pic.c`, `kernel/lapic.c`, `kernel/ioapic.c` |
+| CPU, GDT/TSS/IDT, TLS, x87 emulation | `kernel/cpu.c`, `kernel/cpu_detect.c`, `kernel/cpu_probe.s`, `kernel/fpu_emu.c`, `kernel/fpu.c`, `kernel/tls.c`, `kernel/irq.c`, `kernel/pic.c`, `kernel/lapic.c`, `kernel/ioapic.c` |
 | FPU | `kernel/fpu.c` |
 | Timers/clocks | `kernel/timer.c`, `kernel/clock.c`, `driver/char/rtc.c` |
 | Memory | `kernel/mem.c`, `mm/mminit.c`, `mm/buddy.c`, `mm/highmem.c`, `mm/memtest.c`, `mm/slab.c`, `mm/pagefault.c`, `mm/vma.c`, `mm/vmalloc.c`, `mm/dma.c`, `kernel/paging.c`, `kernel/boot.s` |

@@ -20,15 +20,15 @@ The current ABI, CPU, boot and hardware plan is in
 | Python 3.9+ | build driver, ext2 image writer |
 | CMake 3.22+ | build configuration |
 | Ninja | build backend |
-| LLVM: `clang` and `ld.lld` | kernel, boot loader, musl sysroot, userland |
+| LLVM: `clang`, `ld.lld`, `llvm-objdump` | kernel, boot loader, musl sysroot, userland; ISA check |
 | MSYS2 (Windows) or POSIX `bash` + `make` | building the musl sysroot |
 | QEMU: `qemu-system-i386` | running the image |
 
 The driver searches `PATH` and the usual install locations (on Windows,
 `C:\Program Files\LLVM\bin`, `C:\Program Files\qemu`,
 `C:\Program Files\cmake-*\bin`, …).  Override any of them with environment
-variables `SCEPTER_CLANG`, `SCEPTER_LLD`, `SCEPTER_CMAKE`, `SCEPTER_NINJA`,
-`SCEPTER_QEMU`.
+variables `SCEPTER_CLANG`, `SCEPTER_LLD`, `SCEPTER_OBJDUMP`,
+`SCEPTER_CMAKE`, `SCEPTER_NINJA`, `SCEPTER_QEMU`.
 
 ## Musl sysroot
 

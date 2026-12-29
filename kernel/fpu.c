@@ -8,6 +8,7 @@
  * ============================================================================ */
 
 #include "kernel/fpu.h"
+#include "kernel/fpu_emu.h"
 #include "kernel/sched.h"
 #include "cpu.h"
 #include "lib/printk.h"
@@ -77,9 +78,9 @@ void fpu_init(void)
     fpu_ready = false;
 
     if (!cpu_has_feature(CPU_FEAT_FPU)) {
-        /* Leave CR0.EM set by cpu_detect.  User x87/XMM instructions fault;
-         * the kernel never touches them. */
-        printk("[FPU] no x87 present; integer-only userland\n");
+        /* Leave CR0.EM set by cpu_detect.  User x87 instructions #NM and are
+         * handled by the Linux 0.11-derived software emulator. */
+        printk("[FPU] no x87 present; x87 math emulation enabled\n");
         return;
     }
 
@@ -128,8 +129,12 @@ void fpu_init(void)
 
 void fpu_init_task(struct task_struct *task)
 {
-    if (!task || !fpu_ready)
+    if (!task)
         return;
+    if (!fpu_ready) {
+        fpu_emu_init_task(task);
+        return;
+    }
     memcpy(task->fpu_state, fpu_template, sizeof(task->fpu_state));
 }
 

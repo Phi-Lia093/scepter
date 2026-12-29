@@ -273,6 +273,8 @@ static int elf_load_common(struct task_struct *task, int fd,
             uint32_t pte_flags = 0x5;    /* Present | User */
             if (page_flags & PF_W)
                 pte_flags |= 0x2;        /* Read/Write */
+            if (!(page_flags & PF_X) && paging_nx_enabled())
+                pte_flags |= PTE_NX_FLAG;
 
             void *map = kmap_page(phys);
             if (!map) {

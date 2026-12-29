@@ -38,7 +38,8 @@ Milestone 1 is complete under its exit criteria:
 - Per-task x87/MMX/SSE/SSE2 state is saved and restored with FNSAVE/FRSTOR or
   FXSAVE/FXRSTOR (XMM and MXCSR included), including across fork, context
   switches and signal delivery.  New tasks get a clean FNINIT/MXCSR template.
-  The 486SX no-FPU case boots integer userspace.
+  The 486SX no-FPU case boots and now runs user x87 through the Linux
+  0.11-derived software emulator.
 - The custom crt/libc and the private user-visible syscall ABI are gone; the
   default image uses the musl userland.
 

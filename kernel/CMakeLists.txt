@@ -41,6 +41,7 @@ target_compile_options(kernel PRIVATE
     # on 486SX-class machines with no x87.  User x87/FXSR state is handled by
     # kernel/fpu.c with explicit save/restore instructions.
     -mno-80387 -mno-mmx -mno-sse -mno-sse2
+    -mgeneral-regs-only -fno-tree-vectorize
     # Diagnostics and hardening: reliable EBP stack traces, stack protector
     # with a global canary (no TLS/GS setup needed).
     -fno-omit-frame-pointer

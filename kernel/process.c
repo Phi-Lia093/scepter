@@ -223,11 +223,7 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
     memcpy(child->rlimit_cur, parent->rlimit_cur, sizeof(child->rlimit_cur));
     memcpy(child->rlimit_max, parent->rlimit_max, sizeof(child->rlimit_max));
     child->cleartid = 0;
-    child->tls_base = parent->tls_base;
-    child->tls_limit = parent->tls_limit;
-    child->tls_access = parent->tls_access;
-    child->tls_gran = parent->tls_gran;
-    child->tls_valid = parent->tls_valid;
+    memcpy(child->tls, parent->tls, sizeof(child->tls));
 
     /* A child inherits the parent's live x87/FXSR state.  FNSAVE resets the
      * hardware state, so snapshot the parent, copy it, and restore it. */
@@ -850,13 +846,9 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     task->stop_reported = 0;
     task->continued  = 0;
 
-    /* A new image starts without the old program's TLS descriptor.  musl will
-     * install its own with set_thread_area during startup. */
-    task->tls_base = 0;
-    task->tls_limit = 0;
-    task->tls_access = 0;
-    task->tls_gran = 0;
-    task->tls_valid = false;
+    /* A new image starts without the old program's TLS descriptors.  musl
+     * will install its own with set_thread_area during startup. */
+    memset(task->tls, 0, sizeof(task->tls));
     tls_switch(task);
 
     /* A new image starts with the architecturally clean x87/FXSR state. */
@@ -904,15 +896,19 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
         return -E2BIG;
     }
 
+    uint32_t stack_pte_flags = 0x7;
+    if (paging_nx_enabled())
+        stack_pte_flags |= PTE_NX_FLAG;
     if (mmu_map_user(task, stack_vaddr, VIRT_TO_PHYS((uintptr_t)stack_lo),
-                     0x7) < 0) {
+                     stack_pte_flags) < 0) {
         page_free(stack_lo);
         page_free(stack_hi);
         page_free(stack_tmp);
         return -ENOMEM;
     }
     if (mmu_map_user(task, stack_vaddr + PAGE_SIZE,
-                     VIRT_TO_PHYS((uintptr_t)stack_hi), 0x7) < 0) {
+                     VIRT_TO_PHYS((uintptr_t)stack_hi),
+                     stack_pte_flags) < 0) {
         mmu_unmap_user_range(task, stack_vaddr, stack_vaddr + PAGE_SIZE);
         page_free(stack_lo);
         page_free(stack_hi);

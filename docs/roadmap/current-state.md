@@ -65,9 +65,11 @@
   get an FNINIT template with MXCSR reset to `0x1F80`; the FXSAVE image covers
   x87, MMX, XMM0-7 and MXCSR. A userland stress (`fputest`) has passed x87,
   MMX, SSE and SSE2 register state plus MXCSR across `fork`, `sched_yield()`
-  and a blocking `waitpid()` on QEMU `486`, `pentium3` and `qemu32`;
-  `486,-fpu` still boots the integer userland to the shell and never executes
-  x87 state instructions.
+  and a blocking `waitpid()` on QEMU `486`, `pentium3` and `qemu32`.  Actual
+  no-x87 systems (or the `fpu=emu` override) use the Linux 0.11-derived
+  software emulator; QEMU's `-fpu` only clears the CPUID FPU bit while TCG
+  still executes x87, so the fault-safe presence probe reports the hardware
+  that is actually present.
 - Signal delivery now carries the Linux i386 `_fpstate_32` (624 bytes): the
   112-byte legacy FPU header plus the 512-byte FXSAVE image on FXSR CPUs, or
   the legacy header built from FNSAVE on older FPUs. `sigcontext.fpstate`
@@ -75,8 +77,9 @@
   after the handler returns. A handler that clobbers ST0/XMM0 no longer
   destroys the interrupted process's FPU/SSE state. Dynamic musl tests passed
   x87 state and the `_fpstate` legacy ST on `486`, `pentium` and `pentium3`,
-  plus XMM0 state and the `_fpstate` XMM area on `pentium3`; `486,-fpu`
-  reports no FPU context and skips.
+  plus XMM0 state and the `_fpstate` XMM area on `pentium3`.  A system with no
+  hardware x87 reports no FPU context; its user x87 instructions are handled by
+  the software emulator instead of reaching the hardware signal path.
 - Linux i386 `rt_sigaction`/`rt_sigreturn` are implemented with the Linux
   `k_sigaction` layout and per-action `sa_restorer`. Signal delivery now builds
   Linux i386 `sigframe`/`rt_sigframe` frames on the user stack; musl's
@@ -299,11 +302,11 @@ following are non-blocking and remain as follow-up work:
   full ACPI AML `_PRT` evaluation is still not implemented (PIIX/ICH PIRQ
   routing is the fallback), and shared PCI INTx lines still have one handler
   in the dispatch table.
-- CPU audit gaps are tracked in [cpu.md](../cpu.md): missing extended/extra
-  CPUID reporting, no FPU detection corroboration, no NX, no dedicated
-  `#DF`/NMI/`#MC` hardening, no explicit TSS I/O-bitmap policy, and only one
-  GDT TLS slot.  The next-turn plan is in
-  [cpu.md](../cpu.md#3-next-turn-implementation-plan).
+- CPU audit work is implemented and documented in [cpu.md](../cpu.md):
+  full CPUID/AVX2/NX reporting, fault-safe FPU corroboration, Linux-0.11-derived
+  x87 emulation for no-FPU systems, a TSS I/O-bitmap fix, dedicated #DF stack,
+  PSE/PGE/NX, three-slot TLS and a build-time no-x87/SIMD check.  Remaining
+  limits are no SMP/threads/AVX/XSAVE/MTRR/SMEP/SMAP; #AC is detection-only.
 - PAE/highmem is implemented up to the 64 GiB physical address limit with
   dynamic buddy metadata. A non-PAE 486 remains limited to physical RAM below
   4 GiB. RLIMIT_MEMLOCK is not charged for locked pages.
@@ -332,7 +335,7 @@ following are non-blocking and remain as follow-up work:
 | Subsystem | Present | Material gap |
 | --- | --- | --- |
 | Boot | BIOS MBR, LBA INT 13h + CHS fallback, bootfs single kernel.img (no A/B fallback), BCB v2 CRC, bootctl manager, ELF32 stage 2, E820/E801/AH=88 fallback, v2/initramfs handoff, INT 10h VBE + DISPI fallback | No El Torito, floppy/USB boot, installer/rescue media, or UEFI |
-| CPU | CPU detection, PIC, APIC/IO-APIC, ACPI parsing, x87/MMX/SSE/SSE2 context, runtime PAE/legacy paging; see [cpu.md](../cpu.md) | No SMP; 486+ only; no NX, extended CPUID reporting, dedicated #DF stack or TSS I/O-bitmap policy yet |
+| CPU | CPU detection, full feature reporting, x87 software emulation, 3-slot TLS, GDT/TSS/IDT, PIC/APIC/IO-APIC, runtime PAE/NX/PSE/PGE; see [cpu.md](../cpu.md) | No SMP, user threads, AVX/XSAVE support, MTRR write-combining or SMEP/SMAP; #AC detection-only |
 | Memory | E820, 4 KiB paging, real buddy with dynamic metadata, PAE highmem/kmap, 64-bit physical pages, slab, COW, mlock/mlockall, DMA zone + 64 KiB bounce pool, 3 GiB/1 GiB split | No swap; PAE limited to 64 GiB physical addresses; non-PAE RAM limited to below 4 GiB; no RLIMIT_MEMLOCK charging |
 | Timers | LAPIC timer/HPET timer 1/PIT scheduler tick priority, PIT counter, RTC, HPET/TSC/PIT clocksource, interval timers | No POSIX timer devices; no SMP per-CPU tick distribution |
 | Interrupts | PIC and I/O APIC, PCI INTx via config/PIRQ, MSI programming, ISA IRQ/DMA ownership, BAR claiming/conflicts | No full AML `_PRT`, MSI-X or ISA PnP; shared INTx single handler |

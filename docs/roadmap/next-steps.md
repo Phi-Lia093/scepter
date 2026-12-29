@@ -49,8 +49,7 @@ support is now implemented.  Known non-blocking follow-ups:
    the current revision.
 6. Keep the 386 rejection guard and CPU detection; test only the 486-and-later
    QEMU matrix.
-7. CPU audit follow-ups are prioritized in
-   [cpu.md](../cpu.md#3-next-turn-implementation-plan): TSS I/O-bitmap correctness,
-   additional/extended CPUID reporting, FPU detection corroboration, NX,
-   exception hardening, cache policy, TLS-slot compatibility and compiler-flag
-   guarantees.
+7. CPU audit follow-ups are now implemented (see [cpu.md](../cpu.md)).
+   Remaining CPU limits are no SMP/user threads, no AVX/XSAVE state support,
+   no MTRR write-combining, no SMEP/SMAP, detection-only #AC, and a
+   Linux-0.11-limited x87 emulator.

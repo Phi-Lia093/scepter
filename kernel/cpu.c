@@ -3,12 +3,16 @@
 #include "irq.h"
 #include "paging.h"
 #include "pic.h"
+#include "driver/char/serial.h"
+#include "lib/printk.h"
+
+extern volatile uint32_t kernel_page_table;
 
 /* =========================================================================
  * GDT
  * ========================================================================= */
 
-#define GDT_ENTRIES 7  /* null, kcode, kdata, ucode, udata, TSS, TLS */
+#define GDT_ENTRIES 10  /* null, kcode, kdata, ucode, udata, TSS, TLS0-2, DF TSS */
 
 static gdt_entry_t gdt[GDT_ENTRIES];
 static gdt_ptr_t   gdt_ptr;
@@ -18,6 +22,26 @@ static gdt_ptr_t   gdt_ptr;
  * ========================================================================= */
 
 tss_entry_t tss;  /* Global TSS */
+
+/* Dedicated double-fault stack and TSS.  Vector 8 is a task gate pointing
+ * at the tss_df descriptor below, so a kernel-stack overflow cannot reuse
+ * the faulting stack.  tss_df also disables its I/O bitmap. */
+static uint8_t df_stack[8192] __attribute__((aligned(16)));
+static tss_entry_t tss_df;
+
+static void df_puts(const char *s)
+{
+    while (*s)
+        serial_write_char(*s++);
+}
+
+static void __attribute__((noreturn)) double_fault_handler(void)
+{
+    df_puts("\n*** DOUBLE FAULT (#DF) — dedicated stack active ***\n");
+    for (;;) {
+        __asm__ volatile("cli; hlt");
+    }
+}
 
 /* Fill one GDT entry with a flat segment descriptor */
 static void gdt_set_entry(int idx, uint32_t base, uint32_t limit,
@@ -68,18 +92,21 @@ static void gdt_init(void)
     /* 5: TSS - selector 0x28 */
     /* Will be initialized by tss_init() */
 
-    /* 6: per-task TLS data segment, selector 0x30 (GS = 0x33 in user mode).
-     * It starts as a valid zero-base data descriptor so every task can use
-     * the fixed TLS selector; the scheduler updates the base on task switch. */
-    gdt_set_entry(GDT_TLS_INDEX, 0, 0xFFFFF, 0xF2, 0xCF);
+    /* 6-8: three Linux-style per-task TLS data segments (selectors 0x30,
+     * 0x38, 0x40).  They start as flat data descriptors; the scheduler
+     * updates their bases/limits on task switch. */
+    for (int i = 0; i < GDT_TLS_SLOTS; i++)
+        gdt_set_entry(GDT_TLS_FIRST_INDEX + i, 0, 0xFFFFF, 0xF2, 0xCF);
 
     gdt_flush(&gdt_ptr);
 }
 
-void gdt_set_tls_entry(uint32_t base, uint32_t limit,
+void gdt_set_tls_entry(int slot, uint32_t base, uint32_t limit,
                        uint8_t access, uint8_t gran)
 {
-    gdt_set_entry(GDT_TLS_INDEX, base, limit, access, gran);
+    if (slot < 0 || slot >= GDT_TLS_SLOTS)
+        return;
+    gdt_set_entry(GDT_TLS_FIRST_INDEX + slot, base, limit, access, gran);
 }
 
 static void tss_init(void)
@@ -97,18 +124,47 @@ static void tss_init(void)
     
     /* esp0 will be set dynamically when entering userspace */
     tss.esp0 = 0;
+
+    /* No I/O permission bitmap: iomap_base >= TSS limit means all I/O
+     * instructions at CPL3 (IOPL=0) raise #GP. */
+    tss.iomap_base = (uint16_t)sizeof(tss);
     
     /* Add TSS descriptor to GDT 
      * access: 0x89 = 1000 1001 -> P=1, DPL=0, S=0 (system), Type=1001 (available 32-bit TSS)
      * gran: 0x40 = 0100 0000 -> G=0 (byte granularity), DB=1, L=0, AVL=0
      */
     gdt_set_entry(5, base, limit, 0x89, 0x40);
+
+    /* Dedicated double-fault TSS for the vector-8 task gate. */
+    for (int i = 0; i < (int)sizeof(tss_df); i++)
+        ((uint8_t *)&tss_df)[i] = 0;
+    uint32_t df_sp = (uint32_t)(df_stack + sizeof(df_stack));
+    tss_df.ss0 = GDT_KERNEL_DATA;
+    tss_df.esp0 = df_sp;
+    tss_df.esp = df_sp;
+    tss_df.ss = GDT_KERNEL_DATA;
+    tss_df.cs = GDT_KERNEL_CODE;
+    tss_df.ds = GDT_KERNEL_DATA;
+    tss_df.es = GDT_KERNEL_DATA;
+    tss_df.fs = GDT_KERNEL_DATA;
+    tss_df.gs = GDT_KERNEL_DATA;
+    tss_df.eip = (uint32_t)double_fault_handler;
+    tss_df.eflags = 0x2;
+    tss_df.cr3 = kernel_page_table;
+    tss_df.iomap_base = (uint16_t)sizeof(tss_df);
+    gdt_set_entry(GDT_DF_TSS_INDEX, (uint32_t)&tss_df,
+                  sizeof(tss_df) - 1, 0x89, 0x40);
     
     /* Reload GDT to include TSS */
     gdt_flush(&gdt_ptr);
     
     /* Load TSS (selector 0x28 with RPL=0) */
     __asm__ volatile("ltr %%ax" :: "a"(GDT_TSS));
+
+    /* LTR marks the descriptor busy in the GDT; verify the architectural
+     * transition rather than silently trusting a malformed GDT. */
+    if ((gdt[5].access & 0x0F) != 0x0B)
+        printk("[CPU] WARNING: main TSS descriptor is not busy after LTR\n");
 }
 
 /* =========================================================================
@@ -152,7 +208,8 @@ static void isr_init(void)
     idt_set_gate( 5, (uint32_t)isr5,  GDT_KERNEL_CODE, IDT_GATE_INT32);
     idt_set_gate( 6, (uint32_t)isr6,  GDT_KERNEL_CODE, IDT_GATE_INT32);
     idt_set_gate( 7, (uint32_t)isr7,  GDT_KERNEL_CODE, IDT_GATE_INT32);
-    idt_set_gate( 8, (uint32_t)isr8,  GDT_KERNEL_CODE, IDT_GATE_INT32);
+    /* #DF uses a task gate to a dedicated stack/TSS. */
+    idt_set_gate( 8, 0, GDT_DF_TSS, 0x85);
     idt_set_gate( 9, (uint32_t)isr9,  GDT_KERNEL_CODE, IDT_GATE_INT32);
     idt_set_gate(10, (uint32_t)isr10, GDT_KERNEL_CODE, IDT_GATE_INT32);
     idt_set_gate(11, (uint32_t)isr11, GDT_KERNEL_CODE, IDT_GATE_INT32);
@@ -209,4 +266,28 @@ void cpu_init(void)
     isr_init();
     irq_init();              /* install IDT gates for IRQs 0-15 (vectors 32-47) */
     pic_init(0x20, 0x28);    /* initialize PIC early for boot (replaced by APIC later) */
+}
+
+/* =========================================================================
+ * Cache maintenance (see docs/cpu.md)
+ * ========================================================================= */
+
+void cpu_wbinvd(void)
+{
+    __asm__ volatile("wbinvd" ::: "memory");
+}
+
+void cpu_cache_flush_range(void *addr, uint32_t len)
+{
+    uintptr_t p = (uintptr_t)addr;
+    uintptr_t end = p + len;
+
+    if (len == 0)
+        return;
+    if (cpu_has_feature(CPU_FEAT_CLFLUSH)) {
+        for (; p < end; p += 64)
+            __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
+    } else {
+        cpu_wbinvd();
+    }
 }

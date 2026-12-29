@@ -35,9 +35,10 @@ static uint32_t vma_flags_to_pte(uint32_t vm_flags)
     
     /* User-accessible (always set for user VMAs) */
     pte_flags |= 0x04;
-    
-    /* Note: x86 doesn't have a separate execute bit in 32-bit mode */
-    /* We could use NX bit if PAE is enabled, but that's for later */
+
+    /* PAE NX: non-executable VMAs use PTE bit 63. */
+    if (!(vm_flags & VM_EXEC) && paging_nx_enabled())
+        pte_flags |= PTE_NX_FLAG;
     
     return pte_flags;
 }
@@ -218,7 +219,7 @@ static int cow_handle_fault(task_struct_t *task, uint32_t fault_addr)
         kunmap_page(new_map);
         kunmap_page(old_map);
         if (mmu_user_update(task, vaddr, new_phys,
-                            (pte_flags & 0xFFFu) | 0x2u) < 0) {
+                            (pte_flags & ~0x2u) | 0x2u) < 0) {
             page_free_phys(new_phys);
             return 0;
         }

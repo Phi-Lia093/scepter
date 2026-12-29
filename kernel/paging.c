@@ -13,6 +13,8 @@
 
 #include "paging.h"
 #include "abi.h"
+#include "cpu.h"
+#include "msr.h"
 #include "kernel/sched.h"
 #include "mm/buddy.h"
 #include "mm/highmem.h"
@@ -23,6 +25,15 @@
 #include <stddef.h>
 
 uint32_t paging_use_pae;
+static int nx_enabled;
+
+static uint64_t *kernel_pte64(uintptr_t virt);
+static uint32_t *kernel_pte32(uintptr_t virt);
+
+int paging_nx_enabled(void)
+{
+    return nx_enabled;
+}
 
 /* ============================================================================
  * Low-level helpers
@@ -31,6 +42,223 @@ uint32_t paging_use_pae;
 static inline void invlpg(uintptr_t virt)
 {
     __asm__ volatile("invlpg (%0)" :: "r"(virt) : "memory");
+}
+
+static inline uint32_t pge_flag(void)
+{
+    return cpu_has_feature(CPU_FEAT_PGE) ? 0x100u : 0u;
+}
+
+static inline uint64_t pte64_phys_flags(uint64_t phys, uint32_t flags)
+{
+    uint64_t v = (phys & ~0xFFFULL) | (uint64_t)(flags & 0xFFFu);
+    if (nx_enabled && (flags & PTE_NX_FLAG))
+        v |= (1ULL << 63);
+    return v;
+}
+
+static inline uint32_t user_flags32_from_pte64(uint64_t pte)
+{
+    uint32_t f = (uint32_t)(pte & 0xFFFu);
+    if (nx_enabled && (pte & (1ULL << 63)))
+        f |= PTE_NX_FLAG;
+    return f;
+}
+
+/* Split a kernel 2/4 MiB direct-map page into 4 KiB PTEs on demand.  This is
+ * needed for kernel-stack guard pages, which are unmapped/remapped through
+ * the same direct-map helpers. */
+static int split_kernel_huge(uintptr_t virt_addr)
+{
+    if (virt_addr < KERNEL_VMA)
+        return 0;
+
+    if (paging_use_pae) {
+        uint64_t *pd = (uint64_t *)boot_page_directory;
+        uint32_t pdi = (uint32_t)((virt_addr - KERNEL_VMA) >> 21);
+        uint64_t *pt;
+        uint32_t pt_phys;
+
+        if (pdi >= 512 || !(pd[pdi] & 0x80u))
+            return 0;
+        pt_phys = (uint32_t)(uintptr_t)page_alloc_flags(PAGE_SIZE, MEM_PHY);
+        if (!pt_phys)
+            return -1;
+        pt = (uint64_t *)PHYS_TO_VIRT(pt_phys);
+        uint64_t base = pd[pdi] & 0x000FFFFFFFE00000ULL;
+        for (uint32_t i = 0; i < 512; i++)
+            pt[i] = pte64_phys_flags(base + (uint64_t)i * PAGE_SIZE,
+                                     0x3u | pge_flag());
+        pd[pdi] = (uint64_t)pt_phys | 0x3ULL | (uint64_t)pge_flag();
+        invlpg(KERNEL_VMA + ((uintptr_t)pdi << 21));
+        invlpg(virt_addr);
+        return 0;
+    }
+
+    {
+        uint32_t *pd = (uint32_t *)boot_page_directory;
+        uint32_t pdi = (uint32_t)(virt_addr >> 22);
+        uint32_t *pt;
+        uint32_t pt_phys;
+        uint32_t base;
+
+        if (!(pd[pdi] & 0x80u))
+            return 0;
+        pt_phys = (uint32_t)(uintptr_t)page_alloc_flags(PAGE_SIZE, MEM_PHY);
+        if (!pt_phys)
+            return -1;
+        pt = (uint32_t *)PHYS_TO_VIRT(pt_phys);
+        base = pd[pdi] & 0xFFC00000u;
+        for (uint32_t i = 0; i < 1024; i++)
+            pt[i] = (base + i * PAGE_SIZE) | 0x3u | pge_flag();
+        pd[pdi] = pt_phys | 0x3u | pge_flag();
+        invlpg((uintptr_t)pdi << 22);
+        invlpg(virt_addr);
+        return 0;
+    }
+}
+
+void paging_enable_features(void)
+{
+    if (cpu_has_feature(CPU_FEAT_CR4)) {
+        uint32_t cr4;
+        __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+        if (cpu_has_feature(CPU_FEAT_PSE))
+            cr4 |= (1u << 4);
+        if (cpu_has_feature(CPU_FEAT_PGE))
+            cr4 |= (1u << 7);
+        __asm__ volatile("mov %0, %%cr4" :: "r"(cr4) : "memory");
+    }
+
+    if (paging_use_pae && cpu_has_feature(CPU_FEAT_NX) &&
+        cpu_has_feature(CPU_FEAT_MSR)) {
+        uint64_t efer = rdmsr(0xC0000080u);
+        efer |= (1ULL << 11);       /* EFER.NXE */
+        wrmsr(0xC0000080u, efer);
+        nx_enabled = 1;
+    }
+}
+
+static void mark_kernel_global(void)
+{
+    if (!cpu_has_feature(CPU_FEAT_PGE))
+        return;
+
+    if (paging_use_pae) {
+        uint64_t *pd = (uint64_t *)boot_page_directory;
+        for (uint32_t pdi = 0; pdi < 512; pdi++) {
+            uint64_t pde = pd[pdi];
+            if (!(pde & 1))
+                continue;
+            if (pde & 0x80u) {
+                pd[pdi] = pde | 0x100u;
+                continue;
+            }
+            pd[pdi] = pde | 0x100u;
+            uint64_t *pt = (uint64_t *)PHYS_TO_VIRT((uint32_t)(pde & 0xFFFFF000ULL));
+            for (uint32_t pti = 0; pti < 512; pti++)
+                if (pt[pti] & 1)
+                    pt[pti] |= 0x100u;
+        }
+    } else {
+        uint32_t *pd = (uint32_t *)boot_page_directory;
+        for (uint32_t pdi = 768; pdi < 1024; pdi++) {
+            uint32_t pde = pd[pdi];
+            if (!(pde & 1))
+                continue;
+            if (pde & 0x80u) {
+                pd[pdi] = pde | 0x100u;
+                continue;
+            }
+            pd[pdi] = pde | 0x100u;
+            uint32_t *pt = (uint32_t *)PHYS_TO_VIRT(pde & 0xFFFFF000u);
+            for (uint32_t pti = 0; pti < 1024; pti++)
+                if (pt[pti] & 1)
+                    pt[pti] |= 0x100u;
+        }
+    }
+}
+
+void paging_finalize_kernel_mappings(uintptr_t direct_map_size)
+{
+    const uintptr_t start_phys = 0x1000000u; /* keep 0-16 MiB 4 KiB */
+    uintptr_t end_phys = direct_map_size;
+
+    if (!cpu_has_feature(CPU_FEAT_CR4) ||
+        !cpu_has_feature(CPU_FEAT_PSE) || end_phys <= start_phys) {
+        mark_kernel_global();
+        if (cpu_has_feature(CPU_FEAT_PGE))
+            flush_tlb();
+        return;
+    }
+
+    if (paging_use_pae) {
+        uint64_t *pd = (uint64_t *)boot_page_directory;
+        uint32_t first_pdi = (uint32_t)(start_phys >> 21);
+        uint32_t end_pdi = (uint32_t)(end_phys >> 21);
+        for (uint32_t pdi = first_pdi; pdi < end_pdi && pdi < 512; pdi++) {
+            uint64_t phys = (uint64_t)pdi * 0x200000ULL;
+            pd[pdi] = phys | 0x83ULL | (uint64_t)pge_flag();
+        }
+        printk("[MM] PSE: 2 MiB direct-map pages (phys 16 MiB..%u MiB)\n",
+               (uint32_t)((end_pdi << 21) >> 20));
+    } else {
+        uint32_t *pd = (uint32_t *)boot_page_directory;
+        uint32_t first_pdi = (uint32_t)((KERNEL_VMA + start_phys) >> 22);
+        uint32_t end_pdi = (uint32_t)((KERNEL_VMA + end_phys) >> 22);
+        for (uint32_t pdi = first_pdi; pdi < end_pdi && pdi < 1024; pdi++) {
+            uint32_t phys = (pdi - 768u) * 0x400000u;
+            pd[pdi] = phys | 0x83u | pge_flag();
+        }
+        printk("[MM] PSE: 4 MiB direct-map pages (phys 16 MiB..%u MiB)\n",
+               (uint32_t)((end_pdi - 768u) * 4u));
+    }
+
+    mark_kernel_global();
+    if (cpu_has_feature(CPU_FEAT_PGE)) {
+        flush_tlb();
+        printk("[MM] PGE: global kernel mappings enabled%s\n",
+               nx_enabled ? ", NX enabled" : "");
+    } else if (nx_enabled) {
+        printk("[MM] NX enabled\n");
+    }
+}
+
+int paging_selftest_split(void)
+{
+    uintptr_t v = KERNEL_VMA + 0x1000000u;
+
+    if (paging_use_pae) {
+        uint64_t *pd = (uint64_t *)boot_page_directory;
+        uint32_t pdi = (uint32_t)((v - KERNEL_VMA) >> 21);
+        uint64_t *pte;
+
+        if (!(pd[pdi] & 0x80u))
+            return 1;               /* no huge map at 16 MiB */
+        if (split_kernel_huge(v) < 0)
+            return -1;
+        pte = kernel_pte64(v);
+        if (!pte || !(*pte & 1) ||
+            (*pte & 0x0000FFFFFFFFF000ULL) != 0x1000000ULL)
+            return -1;
+        return 0;
+    }
+
+    {
+        uint32_t *pd = (uint32_t *)boot_page_directory;
+        uint32_t pdi = (uint32_t)(v >> 22);
+        uint32_t *pte;
+
+        if (!(pd[pdi] & 0x80u))
+            return 1;
+        if (split_kernel_huge(v) < 0)
+            return -1;
+        pte = kernel_pte32(v);
+        if (!pte || !(*pte & 1) ||
+            (*pte & 0xFFFFF000u) != 0x1000000u)
+            return -1;
+        return 0;
+    }
 }
 
 static inline uint64_t *kernel_pd64(void)
@@ -73,7 +301,7 @@ static uint32_t *kernel_pte32(uintptr_t virt)
     pdi = (uint32_t)(virt >> 22);
     pti = (uint32_t)((virt >> 12) & 0x3FF);
     pde = kernel_pd32()[pdi];
-    if (!(pde & 1))
+    if (!(pde & 1) || (pde & 0x80u))
         return NULL;
     pt = (uint32_t *)PHYS_TO_VIRT(pde & 0xFFFFF000u);
     return &pt[pti];
@@ -100,6 +328,8 @@ int map_page(void *pgdir, uintptr_t virt_addr, uint64_t phys_addr,
             return -1;
         if (pgdir && pgdir != boot_page_directory)
             return -1;
+        if (split_kernel_huge(virt_addr) < 0)
+            return -1;
 
         pdi = (uint32_t)((virt_addr - KERNEL_VMA) >> 21);
         if (pdi >= 512)
@@ -115,14 +345,15 @@ int map_page(void *pgdir, uintptr_t virt_addr, uint64_t phys_addr,
             pt_phys = (uint32_t)(uintptr_t)pt_alloc;
             pt = (uint64_t *)PHYS_TO_VIRT(pt_phys);
             memset(pt, 0, PAGE_SIZE);
-            pd[pdi] = (uint64_t)pt_phys | 0x3ULL; /* Present | Writable */
+            pd[pdi] = (uint64_t)pt_phys | 0x3ULL |
+                      (uint64_t)pge_flag(); /* Present | Writable */
         } else if (pde & 0x80u) {
             printk("[PGTABLE] ERROR: unexpected 2 MiB PAE page\n");
             return -1;
         }
         pt = (uint64_t *)PHYS_TO_VIRT((uint32_t)(pd[pdi] & 0xFFFFF000ULL));
         pti = (uint32_t)((virt_addr >> 12) & 0x1FF);
-        pt[pti] = ((uint64_t)phys_addr & ~0xFFFULL) | (uint64_t)(flags & 0xFFFu);
+        pt[pti] = pte64_phys_flags(phys_addr, flags | pge_flag());
         invlpg(virt_addr);
         return 0;
     }
@@ -136,6 +367,8 @@ int map_page(void *pgdir, uintptr_t virt_addr, uint64_t phys_addr,
         uint32_t *pt;
         uint32_t pti;
 
+        if (virt_addr >= KERNEL_VMA && split_kernel_huge(virt_addr) < 0)
+            return -1;
         if (!(*pde & 1)) {
             void *pt_alloc = page_alloc_flags(PAGE_SIZE, MEM_PHY);
             if (!pt_alloc) {
@@ -145,13 +378,17 @@ int map_page(void *pgdir, uintptr_t virt_addr, uint64_t phys_addr,
             uint32_t pde_flags = 0x3;
             if (flags & 0x4)
                 pde_flags |= 0x4;
+            if (virt_addr >= KERNEL_VMA)
+                pde_flags |= pge_flag();
             *pde = (uint32_t)(uintptr_t)pt_alloc | pde_flags;
             pt = (uint32_t *)PHYS_TO_VIRT((uint32_t)(uintptr_t)pt_alloc);
             memset(pt, 0, PAGE_SIZE);
         }
         pt = (uint32_t *)PHYS_TO_VIRT(*pde & 0xFFFFF000u);
         pti = (uint32_t)((virt_addr >> 12) & 0x3FF);
-        pt[pti] = (uint32_t)phys_addr | flags;
+        pt[pti] = ((uint32_t)phys_addr & ~0xFFFu) | (flags & 0xFFFu);
+        if (virt_addr >= KERNEL_VMA)
+            pt[pti] |= pge_flag();
         invlpg(virt_addr);
         return 0;
     }
@@ -160,6 +397,9 @@ int map_page(void *pgdir, uintptr_t virt_addr, uint64_t phys_addr,
 void unmap_page(uintptr_t virt_addr)
 {
     virt_addr &= ~(uintptr_t)0xFFF;
+
+    if (virt_addr >= KERNEL_VMA && split_kernel_huge(virt_addr) < 0)
+        return;
 
     if (paging_use_pae) {
         uint64_t *pte = kernel_pte64(virt_addr);
@@ -212,15 +452,29 @@ uint32_t count_mapped_pages(uintptr_t virt_start, uintptr_t virt_end)
     virt_end = (virt_end + 0xFFF) & ~(uintptr_t)0xFFF;
 
     if (paging_use_pae) {
+        uint64_t *pd = kernel_pd64();
         for (uintptr_t addr = virt_start;
              addr < virt_end && addr >= virt_start; addr += PAGE_SIZE) {
+            if (addr >= KERNEL_VMA) {
+                uint32_t pdi = (uint32_t)((addr - KERNEL_VMA) >> 21);
+                if (pdi < 512 && (pd[pdi] & 0x81ULL) == 0x81ULL) {
+                    mapped++;
+                    continue;
+                }
+            }
             uint64_t *pte = kernel_pte64(addr);
             if (pte && (*pte & 1))
                 mapped++;
         }
     } else {
+        uint32_t *pd = kernel_pd32();
         for (uintptr_t addr = virt_start;
              addr < virt_end && addr >= virt_start; addr += PAGE_SIZE) {
+            uint32_t pdi = (uint32_t)(addr >> 22);
+            if (pdi < 1024 && (pd[pdi] & 0x81u) == 0x81u) {
+                mapped++;
+                continue;
+            }
             uint32_t *pte = kernel_pte32(addr);
             if (pte && (*pte & 1))
                 mapped++;
@@ -324,7 +578,7 @@ int mmu_map_user(struct task_struct *task, uintptr_t vaddr, uint64_t phys,
                 (uint64_t)VIRT_TO_PHYS((uintptr_t)pt) | 0x7ULL;
         }
         ((uint64_t *)mmu->page_tables[tidx])[pti] =
-            ((uint64_t)phys & ~0xFFFULL) | (uint64_t)(flags & 0xFFFu);
+            pte64_phys_flags(phys, flags);
         invlpg(vaddr);
         return 0;
     }
@@ -367,9 +621,9 @@ int mmu_user_lookup(struct task_struct *task, uintptr_t vaddr,
         if (!pte || !(*pte & 1))
             return 0;
         if (phys_out)
-            *phys_out = *pte & ~0xFFFULL;
+            *phys_out = *pte & 0x0000FFFFFFFFF000ULL;
         if (flags_out)
-            *flags_out = (uint32_t)(*pte & 0xFFFu);
+            *flags_out = user_flags32_from_pte64(*pte);
         return 1;
     }
 
@@ -395,7 +649,7 @@ int mmu_user_update(struct task_struct *task, uintptr_t vaddr,
         uint64_t *pte = user_pte64(task, vaddr);
         if (!pte)
             return -1;
-        *pte = ((uint64_t)phys & ~0xFFFULL) | (uint64_t)(flags & 0xFFFu);
+        *pte = pte64_phys_flags(phys, flags);
         invlpg(vaddr);
         return 0;
     }
@@ -442,6 +696,23 @@ void mmu_set_user_writable(struct task_struct *task, uintptr_t vaddr,
     } else {
         flags &= ~0x2u;
     }
+    (void)mmu_user_update(task, vaddr, phys, flags);
+}
+
+void mmu_set_user_executable(struct task_struct *task, uintptr_t vaddr,
+                             int executable)
+{
+    uint64_t phys;
+    uint32_t flags;
+
+    if (!nx_enabled)
+        return;
+    if (!mmu_user_lookup(task, vaddr, &phys, &flags))
+        return;
+    if (executable)
+        flags &= ~PTE_NX_FLAG;
+    else
+        flags |= PTE_NX_FLAG;
     (void)mmu_user_update(task, vaddr, phys, flags);
 }
 

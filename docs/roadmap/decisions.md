@@ -36,8 +36,8 @@
      CPUID-less 486s use the 486 alignment-check probe.
    - 386 is outside the supported and tested matrix. The rejection path remains
      as a safety guard; QEMU cannot exercise it.
-   - 486SX/no-FPU systems boot and run integer userspace. A missing x87 is not
-     emulated in this milestone; x87 use is expected to fault.
+   - 486SX/no-FPU systems boot and run integer kernel code; user x87 use is
+     handled by the Linux 0.11-derived software emulator.
    - Use runtime feature gates for APIC, MSR, TSC, PSE and later optional
      features. A 486 uses PIC/PIT and IDE. AHCI remains disabled on CPUs without
      a usable TSC until a PIT-based timeout path is written.
@@ -94,14 +94,14 @@
 - **CPU floor:** 486. The kernel is i386-compiled for the 386 rejection guard;
   the musl userland is built for i486.
 - **386:** rejected at boot as a safety guard; not tested or supported.
-- **486SX/no-FPU:** boots and runs integer userspace; x87 instructions fault.
-  No x87 emulator is required in Milestone 1.
-- **586 and later:** full musl target; use CPUID/TSC/APIC/PSE features when
-  present and keep PIC/PIT fallbacks.
+- **486SX/no-FPU:** boots and runs integer kernel code; user x87 instructions
+  are handled by a Linux 0.11-derived software emulator instead of faulting.
+- **586 and later:** full musl target; use CPUID/TSC/APIC/PSE/PGE/NX features
+  when present and keep PIC/PIT fallbacks.
 - **P6/Pentium III and later:** PAE is selected at boot by CPUID and enables
-  64-bit page-table entries and highmem above 4 GiB; PGE and SSE remain
-  optional, feature-gated paths. SSE context is saved only when the CPU
-  supports it.
+  64-bit page-table entries, highmem above 4 GiB, NX and global kernel pages;
+  PSE maps the direct map with huge pages. SSE context is saved only when the
+  CPU supports it; AVX/XSAVE is detected but not enabled.
 - **Hardware target:** PC-compatible BIOS machines from the 486 era through
   roughly 1995-2005, with the 486 as the software floor. This includes ISA/PCI,
   IDE/ATAPI, PS/2, VGA/VBE, Ethernet and optional USB/audio of that period.

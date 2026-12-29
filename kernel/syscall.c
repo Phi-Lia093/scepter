@@ -653,9 +653,12 @@ static int mm_protect_range(task_struct_t *task, uint32_t start, uint32_t end,
                          (VM_SHARED | VM_GROWSDOWN | VM_IO | VM_LOCKED)) |
                         vm_flags;
         for (uint32_t a = vma->vm_start; a < vma->vm_end; a += 0x1000) {
-            if (mmu_user_present(task, a))
+            if (mmu_user_present(task, a)) {
                 mmu_set_user_writable(task, a,
                                       (vm_flags & VM_WRITE) != 0);
+                mmu_set_user_executable(task, a,
+                                        (vm_flags & VM_EXEC) != 0);
+            }
         }
 
         if (vma->vm_end <= cur)

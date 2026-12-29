@@ -32,6 +32,23 @@ struct task_struct;
 /* Set by the boot loader after CPUID PAE detection. */
 extern uint32_t paging_use_pae;
 
+/* Software representation of PAE PTE bit 63 (no-execute). */
+#define PTE_NX_FLAG 0x80000000U
+
+/* Enable CR4.PSE/PGE and EFER.NXE when the CPU/PAE combination supports them,
+ * then convert the direct map to huge/global pages and mark kernel mappings
+ * global.  Call after mm_init's final unmap pass. */
+void paging_enable_features(void);
+void paging_finalize_kernel_mappings(uintptr_t direct_map_size);
+
+/* True when NX is enabled for PAE user pages. */
+int paging_nx_enabled(void);
+
+/* mmtest helper: verify that a huge direct-map page can split into 4 KiB
+ * PTEs (used by the kernel-stack guard page path).  Returns 1 if skipped,
+ * 0 on success, -1 on failure. */
+int paging_selftest_split(void);
+
 /* Boot page tables (defined in kernel/boot.s).  boot_page_directory is the
  * non-PAE page directory or the PAE kernel page directory. */
 extern uint32_t boot_page_directory[];
@@ -117,6 +134,11 @@ int mmu_user_present(struct task_struct *task, uintptr_t vaddr);
 /** Set/clear write permission on one already-present user page (mprotect). */
 void mmu_set_user_writable(struct task_struct *task, uintptr_t vaddr,
                            int writable);
+
+/* Set/clear execute permission on one already-present user page (mprotect).
+ * No-op when NX is unavailable. */
+void mmu_set_user_executable(struct task_struct *task, uintptr_t vaddr,
+                             int executable);
 
 /** Clear (unmap) user PTEs in [start, end) and invalidate the TLB. */
 void mmu_unmap_user_range(struct task_struct *task, uintptr_t start,
