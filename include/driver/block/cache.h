@@ -25,6 +25,9 @@
  */
 void cache_init(void);
 
+/* Flush dirty blocks and drop all cached entries (media reprobe). */
+void cache_drop_all(void);
+
 /**
  * Look up a block in the cache
  * 

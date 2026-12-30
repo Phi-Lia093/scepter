@@ -180,8 +180,11 @@ loader that supplies no boot info.
   bus-master DMA with PIO fallback.  AHCI remains in the tree but is not the
   default disk and is not modified.
 - ATAPI CD-ROMs are exposed as `/dev/cd0` and use bus-master DMA with PIO
-  fallback.  The 3.5" 1.44 MB floppy driver exposes `/dev/fd0` and `/dev/fd1`
-  (drives A/B) and probes media lazily on first access.
+  fallback.  The floppy driver exposes `/dev/fd0` and `/dev/fd1` (drives A/B),
+  probes media lazily on first access and detects the format (3.5" 1.44 MB/
+  720 KB/2.88 MB, 5.25" 1.2 MB/360 KB/320 KB/180 KB/160 KB).  GPT (protective
+  MBR + CRC-validated header/entries) and MBR/EBR partition tables are
+  supported, with EBR loopback safety and a media update reprobe ioctl.
 - `fat` supports read/write FAT12/FAT16/FAT32, including 8.3 and VFAT long
   names, create/write/append/truncate, mkdir/rmdir, unlink and rename, FAT32
   FSInfo updates, DOS creation/access/write timestamps (with `chmod`/`utime`

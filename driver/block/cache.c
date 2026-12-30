@@ -116,6 +116,22 @@ static uint32_t cache_shrinker(uint32_t need_pages)
     }
     return evicted;
 }
+int cache_flush(void);
+
+/* Flush dirty entries and drop every cached block (media update/reprobe). */
+void cache_drop_all(void)
+{
+    (void)cache_flush();
+    while (!list_empty(&lru_list)) {
+        cache_entry_t *e = list_first_entry(&lru_list, cache_entry_t, node);
+        list_del(&e->node);
+        kfree(e->data);
+        kfree(e);
+        if (num_entries)
+            num_entries--;
+    }
+}
+
 void cache_init(void)
 {
     uint64_t ram_mb;

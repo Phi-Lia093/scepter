@@ -266,6 +266,13 @@
   partitions 5-7 mounted and written through `/dev/hdb5`, and a userland test
   of bootvol restrictions and in-place bcb/kernel writes.  IDE remains the
   default disk; AHCI is unchanged.
+- Storage chapter extracted to [storage.md](../storage.md). Floppy formats
+  extended to 1.44M/1.2M/720K/360K/320K/180K/160K/2.88M with lazy media type
+  detection (data rate + geometry probing), EBR chains get loopback/bounds/
+  overlap safety, GPT partition support added (`part_gpt.c/h`, protective MBR,
+  header/entry CRC verification, GUID type mapping, `/dev/hdaN` nodes), and a
+  media update mechanism (`block_media_update`, `BLOCK_IOCTL_MEDIA_UPDATE`)
+  reprobes all floppy media and all disk partition tables.
 - The boot volume is now a `bootfs` filesystem (`include/bootfs.h`) with
   fixed files `bcb`, `kernel.img` and `initrd.img` (the initramfs is the
   regular in-place read/write `initrd.img` extent with a fixed 4 MiB
@@ -357,7 +364,7 @@ syscall numbers are Linux 87/115 (452/453 kept as aliases).
 | Interrupts | PIC and I/O APIC, PCI INTx via config/PIRQ, MSI programming, ISA IRQ/DMA ownership, BAR claiming/conflicts | No full AML `_PRT`, MSI-X or ISA PnP; shared INTx single handler |
 | Console/video | VGA text; stage-2 INT 10h VBE BIOS linear mode; DISPI VBE fallback | Real VBE card coverage beyond QEMU not validated |
 | Input | PS/2 keyboard and mouse, serial console | No USB HID, serial mouse or touchpad-specific support |
-| Storage | IDE/ATA PIO LBA28+LBA48 and bus-master DMA, ATAPI CD over DMA (PIO fallback), 1.44 MB floppy drives A/B, MBR primary + extended/logical; AHCI unchanged (not default) | No SCSI, USB storage, GPT or other floppy formats |
+| Storage | IDE/ATA PIO LBA28+LBA48 and bus-master DMA, ATAPI CD over DMA (PIO fallback), floppy drives A/B with media format detection (eight 512-byte formats), MBR primary + extended/logical (EBR loopback/bounds safety), GPT (CRC-validated header/entries), media update reprobe ioctl; AHCI unchanged (not default); see [storage.md](../storage.md) | No SCSI, USB storage, floppy/CD install boot |
 | Filesystems | ext2, minix3, read/write FAT12/16/32 (LFN, FSInfo, timestamps, read-only attribute), ISO9660 (basic, read-only), tmpfs, devfs, procfs, bootfs mount (`bootvol`), root UUID/LABEL, mount auto-probe | No exFAT/backup FSInfo, ext3 journal, Joliet/Rock Ridge or ISO multi-extent |
 | Networking | RTL8139; raw frames; ARP/ICMP echo | No NE2000/3c90x/e1000, TCP/UDP/DHCP/DNS or socket API |
 | Audio | PC speaker | No SB16/AdLib/AC'97/OSS-style PCM |

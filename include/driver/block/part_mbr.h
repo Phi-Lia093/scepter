@@ -55,11 +55,14 @@ typedef int (*disk_write_fn)(int disk_idx, uint32_t lba, uint8_t count,
  * @param name       Device name, e.g. "hda" or "sda" (no partitions suffix)
  * @param base_prim  First prim_id of the disk family (0 = IDE, 8 = AHCI)
  * @param disk_idx   Index within the family (0-3)
+ * @param sectors    Total sectors on the disk (0 = unknown; bounds checks use
+ *                   the largest LBA seen when unknown)
  * @param read       Sector read function
  * @param write      Sector write function
  */
 void mbr_register_disk(const char *name, int base_prim, int disk_idx,
-                       disk_read_fn read, disk_write_fn write);
+                       uint32_t sectors, disk_read_fn read,
+                       disk_write_fn write);
 
 /* =========================================================================
  * MBR Structures
@@ -108,6 +111,13 @@ typedef struct {
  * Scans all IDE disks for MBR partition tables
  */
 void mbr_init(void);
+
+/**
+ * Re-probe the partition tables of all registered disks (MBR/EBR and GPT):
+ * frees the cached partition lists, re-reads the on-disk tables and updates
+ * the devfs partition nodes.  Returns the total number of partitions found.
+ */
+int mbr_reprobe(void);
 
 /**
  * Return the partition numbers (primary and logical) present on the disk

@@ -854,8 +854,8 @@ void ide_init(void)
         else
             printk("[IDE] Failed to register %s\n", names[i]);
         devfs_register_device(names[i], DT_BLKDEV, i, 0);
-        mbr_register_disk(names[i], 0, i, ide_read_sectors,
-                          ide_write_sectors);
+        mbr_register_disk(names[i], 0, i, ide_disks[i].sectors,
+                          ide_read_sectors, ide_write_sectors);
     }
 
     for (int i = 0; i < IDE_MAX_DISKS; i++) {

@@ -65,6 +65,20 @@ int block_ioctl(int prim_id, int scnd_id, unsigned int command, uint32_t arg);
 /** Map a block device's physical memory. Returns 0 + *phys, or -1. */
 int block_mmap(int prim_id, int scnd_id, uint32_t length, uint32_t *phys);
 
+/* Block ioctl commands (usable through an open /dev/hd*, /dev/sd*, /dev/fd*
+ * descriptor; devfs forwards ioctl to the block layer). */
+#define BLOCK_IOCTL_MEDIA_UPDATE  0x424D0001u  /* reprobe all media/partitions */
+#define BLOCK_IOCTL_GET_SECTORS   0x424D0002u  /* arg = ignored; returns sectors */
+#define BLOCK_IOCTL_GET_MEDIA     0x424D0003u  /* arg = ptr to int; 0/1 present */
+
+/**
+ * Reprocess all media: flush/drop the block cache, re-probe floppy drives
+ * (media presence + format) and re-parse every disk's partition table
+ * (MBR/EBR/GPT), updating devfs partition nodes.  Returns the number of
+ * partitions found across all disks, or -1 if no media was updated.
+ */
+int block_media_update(void);
+
 /**
  * Initialise all block devices: IDE disks, MBR partition table.
  * Must be called after cache_init().

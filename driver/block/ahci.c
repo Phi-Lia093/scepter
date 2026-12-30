@@ -714,7 +714,7 @@ static void ahci_pci_callback(pci_device_t *pci_dev)
             printk("[AHCI] Failed to register %s\n", names[i]);
 
         devfs_register_device(names[i], DT_BLKDEV, AHCI_BASE_PRIM + i, 0);
-        mbr_register_disk(names[i], AHCI_BASE_PRIM, i,
+        mbr_register_disk(names[i], AHCI_BASE_PRIM, i, p->sectors,
                           ahci_read_sectors, ahci_write_sectors);
     }
 }

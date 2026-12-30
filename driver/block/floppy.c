@@ -1,10 +1,14 @@
 /* ============================================================================
- * PC 3.5" 1.44 MB floppy driver (drives A and B)
+ * PC floppy driver (drives A and B) with format detection
  *
- * 80 cylinders, 2 heads, 18 sectors/track, 512-byte sectors (2880 sectors).
+ * Supports the common 3.5" and 5.25" MFM formats (512-byte sectors):
+ *   3.5"  1.44 MB (80/2/18), 720 KB (80/2/9), 2.88 MB (80/2/36)
+ *   5.25" 1.2 MB (80/2/15), 360 KB (40/2/9), 320 KB (40/2/8),
+ *         180 KB (40/1/9), 160 KB (40/1/8)
  * Uses DMA channel 2 with a bounce buffer below 16 MiB and polls the FDC
  * instead of requiring an IRQ6 handler.  The controller is initialised on
- * first use; media presence is probed lazily per drive.
+ * first use; media presence and format are probed lazily per drive by
+ * trying the candidate geometries at their data rates (media type detect).
  * ============================================================================ */
 
 #include "driver/block/floppy.h"
@@ -26,17 +30,39 @@
 #define FDC_MSR_RQM   0x80
 #define FDC_MSR_DIO   0x40
 
-#define FLOPPY_SECTORS_PER_TRACK 18
-#define FLOPPY_HEADS             2
-#define FLOPPY_CYLINDERS         80
-#define FLOPPY_TOTAL_SECTORS     (FLOPPY_CYLINDERS * FLOPPY_HEADS * \
-                                  FLOPPY_SECTORS_PER_TRACK)
 #define FLOPPY_DRIVES            2
 #define FLOPPY_BLOCK_BASE        17
+#define FLOPPY_MAX_FORMATS       8
 
 #define FDC_DOR_RESET        0x00
 #define FDC_DOR_NORMAL       0x0C
-#define FDC_DOR_BOTH_MOTORS  0x3C   /* reset normal + DMA + motors A and B */
+#define FDC_DOR_BOTH_MOTORS  0x0C   /* reset normal + DMA + motors (no rate) */
+/* Data rate select (DOR bits 6-7) */
+#define FDC_RATE_500K        0x00
+#define FDC_RATE_300K        0x40
+#define FDC_RATE_250K        0x80
+#define FDC_RATE_1M          0xC0
+
+typedef struct {
+    const char *name;
+    uint8_t  cyls;
+    uint8_t  heads;
+    uint8_t  spt;
+    uint8_t  rate;       /* DOR rate bits */
+    uint32_t total_sectors;
+} floppy_format_t;
+
+/* Ordered by likelihood a 3.5" 1.44 MB drive is fitted first. */
+static const floppy_format_t floppy_formats[] = {
+    { "1.44MB 3.5in", 80, 2, 18, FDC_RATE_500K, 2880 },
+    { "1.2MB  5.25in", 80, 2, 15, FDC_RATE_500K, 2400 },
+    { "720KB  3.5in",  80, 2,  9, FDC_RATE_300K, 1440 },
+    { "360KB  5.25in", 40, 2,  9, FDC_RATE_300K, 720 },
+    { "320KB  5.25in", 40, 2,  8, FDC_RATE_300K, 640 },
+    { "180KB  5.25in", 40, 1,  9, FDC_RATE_300K, 360 },
+    { "160KB  5.25in", 40, 1,  8, FDC_RATE_300K, 320 },
+    { "2.88MB 3.5in",  80, 2, 36, FDC_RATE_1M,   5760 },
+};
 
 static uint8_t *floppy_buf;         /* 512-byte DMA bounce buffer */
 static uint32_t floppy_buf_phys;
@@ -46,6 +72,8 @@ static int current_drive = -1;
 static int current_cyl[FLOPPY_DRIVES] = { -1, -1 };
 static int media_known[FLOPPY_DRIVES];
 static int media_present[FLOPPY_DRIVES];
+static int drive_format[FLOPPY_DRIVES];      /* index into floppy_formats */
+static uint8_t drive_rate[FLOPPY_DRIVES];    /* DOR rate bits */
 
 /* ------------------------------------------------------------------------- */
 /* Timing / port helpers                                                     */
@@ -113,13 +141,22 @@ static void fdc_select_drive(int drive)
 {
     if (drive < 0 || drive >= FLOPPY_DRIVES)
         return;
-    outb(FDC_DOR, (uint8_t)(FDC_DOR_BOTH_MOTORS | (drive & 3)));
+    outb(FDC_DOR, (uint8_t)(FDC_DOR_BOTH_MOTORS | drive_rate[drive] |
+                            (drive & 3)));
     if (current_drive != drive) {
         /* The controller's current-cylinder state is shared between drives;
          * force a seek on the next access. */
         current_drive = drive;
         current_cyl[drive] = -1;
     }
+}
+
+static void fdc_set_rate(int drive, uint8_t rate)
+{
+    if (drive < 0 || drive >= FLOPPY_DRIVES)
+        return;
+    drive_rate[drive] = rate;
+    fdc_select_drive(drive);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -195,14 +232,17 @@ static int fdc_read_id(int drive, uint8_t *st0)
     return 0;
 }
 
+/* forward declaration */
+static int floppy_probe_format(int drive);
+
+/* Probe media presence and format for a drive.  Returns 0 when a media is
+ * present and a supported format was identified. */
 static int fdc_probe_drive(int drive)
 {
-    uint8_t st0 = 0;
     media_known[drive] = 1;
     media_present[drive] = 0;
-    if (fdc_recalibrate(drive) == 0 && fdc_read_id(drive, &st0) == 0) {
+    if (floppy_probe_format(drive) == 0) {
         media_present[drive] = 1;
-        current_cyl[drive] = 0;
         return 0;
     }
     return -1;
@@ -237,20 +277,145 @@ static int fdc_controller_init(void)
         current_cyl[i] = -1;
         media_known[i] = 0;
         media_present[i] = 0;
+        drive_format[i] = 0;
+        drive_rate[i] = FDC_RATE_500K;
     }
     return 0;
+}
+
+/* Issue a single-sector READ DATA / WRITE DATA command using explicit
+ * geometry (used both for normal I/O and for format probing).  Returns 0 on
+ * success; on failure the FDC status is not interpreted as media absence. */
+static int floppy_raw_xfer(int drive, uint8_t cyl, uint8_t head,
+                           uint8_t sector, uint8_t spt, int is_write,
+                           void *buf)
+{
+    uint8_t cmd[9];
+    uint8_t r[7];
+    uint8_t st0;
+
+    if (!floppy_present || drive < 0 || drive >= FLOPPY_DRIVES)
+        return -1;
+    if (fdc_controller_init() != 0)
+        return -1;
+    if ((int)cyl != current_cyl[drive]) {
+        if (fdc_seek(drive, (int)cyl) != 0)
+            return -1;
+    }
+    if (is_write)
+        memcpy(floppy_buf, buf, 512);
+    dma2_program(floppy_buf_phys, 512, is_write);
+
+    fdc_select_drive(drive);
+    cmd[0] = is_write ? 0x45 : 0x46;          /* WRITE/READ DATA, MFM */
+    cmd[1] = (uint8_t)((drive & 3) | (head << 2));
+    cmd[2] = cyl;
+    cmd[3] = head;
+    cmd[4] = sector;
+    cmd[5] = 2;                               /* 512-byte sectors */
+    cmd[6] = spt;                             /* EOT */
+    cmd[7] = 0x1B;                            /* gap length */
+    cmd[8] = 0xFF;
+    for (int i = 0; i < 9; i++) {
+        if (fdc_send(cmd[i]) != 0) {
+            dma2_mask(1);
+            return -1;
+        }
+    }
+    if (fdc_read_result(r, 7) != 0) {
+        dma2_mask(1);
+        return -1;
+    }
+    dma2_mask(1);
+    outb(0x0C, 0xFF);
+    st0 = r[0];
+    if ((st0 & 0xC0) != 0 || (r[1] & 0xC0) != 0)
+        return -1;
+    if (is_write)
+        floppy_delay_ms(5);
+    else
+        memcpy(buf, floppy_buf, 512);
+    return 0;
+}
+
+/* Probe read helper: recalibrate the FDC after a failed read so that the
+ * next probe command starts from a clean state. */
+static int floppy_probe_read(int drive, uint8_t cyl, uint8_t head,
+                             uint8_t sector, uint8_t spt, void *buf)
+{
+    int r = floppy_raw_xfer(drive, cyl, head, sector, spt, 0, buf);
+    if (r != 0)
+        fdc_recalibrate(drive);
+    return r;
+}
+
+/* Try to identify a media format: for each candidate geometry set the data
+ * rate and attempt to read sector 1 of track 0; additionally verify the
+ * distinguishing geometry boundaries (sector count / head count / cylinder
+ * count) so 1.44M is not confused with 1.2M, 720K with 360K, etc. */
+static int floppy_probe_format(int drive)
+{
+    uint8_t buf[512];
+    uint8_t st0;
+
+    if (!floppy_present || drive < 0 || drive >= FLOPPY_DRIVES)
+        return -1;
+    if (fdc_controller_init() != 0)
+        return -1;
+
+    for (unsigned f = 0; f < sizeof(floppy_formats) / sizeof(floppy_formats[0]); f++) {
+        const floppy_format_t *fmt = &floppy_formats[f];
+        int ok = 1;
+
+        fdc_set_rate(drive, fmt->rate);
+        if (fdc_recalibrate(drive) != 0)
+            continue;
+        if (fdc_read_id(drive, &st0) != 0) {
+            /* No media or wrong rate - keep trying other formats. */
+            continue;
+        }
+        /* Probe first sector at cylinder 0 head 0 with this format's EOT. */
+        if (floppy_probe_read(drive, 0, 0, 1, fmt->spt, buf) != 0)
+            continue;
+        /* Distinguish same-rate formats by their last sector (R = spt) and
+         * head 1 / cylinder boundaries. */
+        if (fmt->spt > 1 &&
+            floppy_probe_read(drive, 0, 0, fmt->spt, fmt->spt, buf) != 0)
+            ok = 0;
+        if (ok && fmt->spt < 18 && fmt->spt >= 9) {
+            /* 1.44M has 18 spt; verify sector spt+1 is invalid so a 1.44M
+             * media is not misdetected as 1.2M. */
+            if (floppy_probe_read(drive, 0, 0, (uint8_t)(fmt->spt + 1),
+                                fmt->spt + 1, buf) == 0)
+                ok = 0;
+        }
+        if (ok && fmt->heads > 1 &&
+            floppy_probe_read(drive, 0, 1, 1, fmt->spt, buf) != 0)
+            ok = 0;
+        if (ok && fmt->cyls > 40 &&
+            floppy_probe_read(drive, 40, 0, 1, fmt->spt, buf) != 0)
+            ok = 0;
+        if (ok && fmt->cyls <= 40 &&
+            floppy_probe_read(drive, 40, 0, 1, fmt->spt, buf) == 0)
+            ok = 0;
+        if (ok) {
+            drive_format[drive] = (int)f;
+            current_cyl[drive] = 40;   /* the last probe moved the head */
+            printk("[FDC] fd%d: %s detected (%u sectors)\n",
+                   drive, fmt->name, fmt->total_sectors);
+            return 0;
+        }
+    }
+    return -1;
 }
 
 /* Read/write one sector.  Returns 0 on success. */
 static int floppy_xfer(int drive, uint32_t lba, void *buf, int is_write)
 {
+    const floppy_format_t *fmt;
     uint32_t cyl, head, sector;
-    uint8_t cmd[9];
-    uint8_t r[7];
-    uint8_t st0;
 
-    if (!floppy_present || drive < 0 || drive >= FLOPPY_DRIVES ||
-        lba >= FLOPPY_TOTAL_SECTORS)
+    if (!floppy_present || drive < 0 || drive >= FLOPPY_DRIVES)
         return -1;
     if (fdc_controller_init() != 0)
         return -1;
@@ -258,59 +423,21 @@ static int floppy_xfer(int drive, uint32_t lba, void *buf, int is_write)
         if (fdc_probe_drive(drive) != 0)
             return -1;
     }
-
-    cyl = lba / (FLOPPY_SECTORS_PER_TRACK * FLOPPY_HEADS);
-    head = (lba / FLOPPY_SECTORS_PER_TRACK) % FLOPPY_HEADS;
-    sector = (lba % FLOPPY_SECTORS_PER_TRACK) + 1;
-
-    if ((int)cyl != current_cyl[drive]) {
-        if (fdc_seek(drive, (int)cyl) != 0)
-            return -1;
-    }
-
-    if (is_write)
-        memcpy(floppy_buf, buf, 512);
-    dma2_program(floppy_buf_phys, 512, is_write);
-
-    fdc_select_drive(drive);
-    if (!is_write)
-        cmd[0] = 0x46;                  /* READ DATA, MFM */
-    else
-        cmd[0] = 0x45;                  /* WRITE DATA, MFM */
-    cmd[1] = (uint8_t)((drive & 3) | (head << 2));
-    cmd[2] = (uint8_t)cyl;
-    cmd[3] = (uint8_t)head;
-    cmd[4] = (uint8_t)sector;
-    cmd[5] = 2;                         /* 512-byte sectors */
-    cmd[6] = (uint8_t)sector;           /* EOT: transfer this sector only */
-    cmd[7] = 0x1B;                      /* gap length */
-    cmd[8] = 0xFF;
-
-    for (int i = 0; i < 9; i++) {
-        if (fdc_send(cmd[i]) != 0) {
-            dma2_mask(1);
-            return -1;
-        }
-    }
-
-    if (fdc_read_result(r, 7) != 0) {
-        dma2_mask(1);
+    fmt = &floppy_formats[drive_format[drive]];
+    if (lba >= fmt->total_sectors)
         return -1;
-    }
-    dma2_mask(1);
-    outb(0x0C, 0xFF);
 
-    st0 = r[0];
-    if ((st0 & 0xC0) != 0 || (r[1] & 0xC0) != 0) {
+    cyl = lba / (fmt->spt * fmt->heads);
+    head = (lba / fmt->spt) % fmt->heads;
+    sector = (lba % fmt->spt) + 1;
+
+    if (floppy_raw_xfer(drive, (uint8_t)cyl, (uint8_t)head,
+                        (uint8_t)sector, fmt->spt, is_write, buf) != 0) {
         media_present[drive] = 0;
         media_known[drive] = 0;
         fdc_recalibrate(drive);
         return -1;
     }
-    if (is_write)
-        floppy_delay_ms(5);
-    else
-        memcpy(buf, floppy_buf, 512);
     return 0;
 }
 
@@ -352,6 +479,33 @@ static int floppy_block_write(int prim_id, int scnd_id, const void *buf,
 /* ------------------------------------------------------------------------- */
 /* Initialisation                                                            */
 /* ------------------------------------------------------------------------- */
+
+/* Re-probe media presence and format on all drives (media update). */
+void floppy_reprobe_all(void)
+{
+    for (int drive = 0; drive < FLOPPY_DRIVES; drive++) {
+        media_known[drive] = 0;
+        media_present[drive] = 0;
+        drive_format[drive] = 0;
+        current_cyl[drive] = -1;
+    }
+    if (floppy_present)
+        (void)floppy_probe_format(0);
+}
+
+int floppy_get_total_sectors(int drive)
+{
+    if (drive < 0 || drive >= FLOPPY_DRIVES)
+        return 0;
+    return (int)floppy_formats[drive_format[drive]].total_sectors;
+}
+
+const char *floppy_get_format_name(int drive)
+{
+    if (drive < 0 || drive >= FLOPPY_DRIVES)
+        return NULL;
+    return floppy_formats[drive_format[drive]].name;
+}
 
 void floppy_init(void)
 {

@@ -144,6 +144,20 @@ int bwrite(int prim_id, int scnd_id, const void *buf,
 int block_ioctl(int prim_id, int scnd_id, unsigned int command, uint32_t arg)
 {
     block_device_t *dev = find_block_device(prim_id);
+
+    /* Generic block-layer commands usable on any block device. */
+    if (command == BLOCK_IOCTL_MEDIA_UPDATE)
+        return block_media_update();
+    if (command == BLOCK_IOCTL_GET_SECTORS) {
+        if (prim_id >= 17 && prim_id <= 18)
+            return floppy_get_total_sectors(prim_id - 17);
+        return -1;
+    }
+    if (command == BLOCK_IOCTL_GET_MEDIA) {
+        if (prim_id >= 17 && prim_id <= 18)
+            return floppy_get_total_sectors(prim_id - 17) > 0 ? 1 : 0;
+        return dev != NULL ? 1 : 0;
+    }
     if (!dev || !dev->ops.ioctl)
         return -1;
     return dev->ops.ioctl(prim_id, scnd_id, command, arg);
@@ -164,6 +178,19 @@ int block_mmap(int prim_id, int scnd_id, uint32_t length, uint32_t *phys)
  * devfs nodes.  mbr_init() parses MBR partition tables and registers
  * partition block devices; mbr_print_partitions() reports the result.
  * ========================================================================= */
+
+int block_media_update(void)
+{
+    extern void cache_drop_all(void);
+    int total;
+
+    /* Media may have changed: drop any cached sectors first. */
+    cache_drop_all();
+    floppy_reprobe_all();
+    total = mbr_reprobe();
+    mbr_print_partitions();
+    return total;
+}
 
 void block_init(void)
 {

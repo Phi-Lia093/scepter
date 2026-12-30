@@ -1,4 +1,5 @@
 #include "fs/devfs.h"
+#include "driver/block/block.h"
 #include "fs/fs.h"
 #include "driver/driver.h"
 #include "mm/slab.h"
@@ -349,12 +350,11 @@ static int devfs_ioctl(void *file_private, uint32_t cmd, uint32_t arg)
 
     devfs_node_t *node = f->node;
 
-    /* Only character devices support ioctl */
-    if (node->type == DT_CHRDEV) {
+    if (node->type == DT_CHRDEV)
         return cioctl(node->dev_id, node->minor, cmd, arg);
-    }
-
-    return -ENOTTY;  /* Block devices don't support ioctl yet */
+    if (node->type == DT_BLKDEV)
+        return block_ioctl(node->dev_id, node->minor, cmd, arg);
+    return -ENOTTY;
 }
 
 /* ---- readdir ---- */
