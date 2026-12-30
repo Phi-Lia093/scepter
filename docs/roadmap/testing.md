@@ -157,3 +157,19 @@ test kmods, disk-root chroot, swap, across 486/pentium/pentium3/qemu32/max).
 (initramfs + disk-root chroot + swap) with no test kmods embedded.  The loader
 rejects malformed/incompatible ELFs, only resolves exported KALLSYMS symbols
 and supports R_386_32/R_386_PC32; see docs/modding.md.
+
+
+Storage/kmod/initrd regression pass (2026-12-30, tests/: tests/mkdisk_tests.py,
+tests/user/storetest.c): fixed procfs pb_printf `%x` on 32-bit long (kernel
+addresses with the high bit set looped forever and overflowed the kernel
+stack; /proc/kallsyms now reads correctly), GPT header CRC offset (16, not
+20), EBR logical-overlap check excluding the extended container, restored
+RLIMIT_AS enforcement in mmap and RLIMIT_MEMLOCK charging in mlock, and floppy
+detection (DSR data-rate register, correct 250k/300k rates, cylinder-41
+boundary probe, stale-IRQ drain). Verified: GPT disk (1 partition parsed,
+/dev/hdb1 mounted, ext2 content read), malicious EBR self-loop disk (chain
+terminated, valid logical partition hdc5 mounted and read), bootvol mounted at
+/boot listing bcb/kernel.img/initrd.img, /proc/kallsyms readable, floppy
+1.44M/720K/1.2M/360K detected and 360K media detection, media-update ioctl
+reprobes all disks, RLIMIT_AS/MEMLOCK limits enforced. Kernel tree contains no
+test code; tests live in tests/ (kmods) and tests/user + tests/*.py.

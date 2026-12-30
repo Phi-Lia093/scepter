@@ -182,7 +182,7 @@ int gpt_parse(uint32_t disk_idx, uint32_t sectors,
     {
         uint8_t copy[512];
         memcpy(copy, sector_buf, 512);
-        memset(copy + 20, 0, 4);
+        memset(copy + 16, 0, 4);
         if (gpt_crc32(copy, hdr.header_size) != hdr_crc)
             return -1;
     }

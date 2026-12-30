@@ -690,6 +690,13 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
     uint32_t page_len = (uint32_t)(((uint64_t)length + 0xFFF) &
                                    ~(uint64_t)0xFFF);
 
+    /* Enforce RLIMIT_AS: existing mapped bytes plus this mapping. */
+    if (task->rlimit_cur[RLIMIT_AS] != RLIM_INFINITY) {
+        uint64_t total = page_len + task->mm.total_vm;
+        if (total > task->rlimit_cur[RLIMIT_AS])
+            return -ENOMEM;
+    }
+
     int is_anon = (flags & LINUX_MAP_ANONYMOUS) != 0;
     if (!is_anon) {
         if (fd < 0 || !fs_fd_valid(fd))
@@ -767,6 +774,8 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
         }
         vma->vm_flags |= VM_LOCKED;
     }
+
+    task->mm.total_vm += page_len;
 
     /* Other pages are allocated on-demand via the page fault handler. */
     return (int)map_addr;
@@ -3200,12 +3209,24 @@ int sys_fchown(int fd, uint32_t uid, uint32_t gid)
 static int mm_lock_vma(task_struct_t *task, vma_t *vma, int lock)
 {
     if (lock) {
+        uint64_t bytes = vma->vm_end - vma->vm_start;
+        if (vma->vm_flags & VM_LOCKED)
+            return 0;
+        if (task->rlimit_cur[RLIMIT_MEMLOCK] != RLIM_INFINITY &&
+            task->mm.locked_vm + bytes > task->rlimit_cur[RLIMIT_MEMLOCK])
+            return -ENOMEM;
         for (uintptr_t p = vma->vm_start; p < vma->vm_end; p += PAGE_SIZE) {
             if (mm_fault_in_page((uint32_t)p) < 0)
                 return -ENOMEM;
         }
         vma->vm_flags |= VM_LOCKED;
+        task->mm.locked_vm += bytes;
     } else {
+        if (vma->vm_flags & VM_LOCKED) {
+            uint64_t bytes = vma->vm_end - vma->vm_start;
+            task->mm.locked_vm = task->mm.locked_vm >= bytes
+                                     ? task->mm.locked_vm - bytes : 0;
+        }
         vma->vm_flags &= ~VM_LOCKED;
     }
     return 0;

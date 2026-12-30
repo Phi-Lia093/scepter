@@ -193,7 +193,7 @@ static int mbr_scan_extended(mbr_disk_t *d, int disk_index,
                     if (start <= ebr_lba && ebr_lba < start + entry->lba_count)
                         ok = 0;
                     for (mbr_part_node_t *q = partitions[disk_index]; q; q = q->next) {
-                        if (!q->info.valid)
+                        if (!q->info.valid || mbr_is_extended_type(q->info.type))
                             continue;
                         if (start < q->info.lba_start + q->info.lba_count &&
                             q->info.lba_start < start + entry->lba_count &&

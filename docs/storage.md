@@ -60,22 +60,26 @@ Supported MFM formats (512-byte sectors):
 | Format | Cylinders / heads / sectors per track | Sectors | Data rate |
 | --- | --- | ---: | --- |
 | 3.5" 1.44 MB | 80 / 2 / 18 | 2880 | 500 kbps |
-| 3.5" 720 KB | 80 / 2 / 9 | 1440 | 300 kbps |
+| 3.5" 720 KB | 80 / 2 / 9 | 1440 | 250 kbps |
 | 3.5" 2.88 MB | 80 / 2 / 36 | 5760 | 1 Mbps |
 | 5.25" 1.2 MB | 80 / 2 / 15 | 2400 | 500 kbps |
 | 5.25" 360 KB | 40 / 2 / 9 | 720 | 300 kbps |
-| 5.25" 320 KB | 40 / 2 / 8 | 640 | 300 kbps |
+| 5.25" 320 KB | 40 / 2 / 8 | 640 | 250 kbps |
 | 5.25" 180 KB | 40 / 1 / 9 | 360 | 300 kbps |
 | 5.25" 160 KB | 40 / 1 / 8 | 320 | 300 kbps |
 
 **Media type detection.** Media presence and format are probed lazily per
-drive (`floppy_probe_format`): the FDC is recalibrated and READ ID checked,
-then each candidate format is tried at its data rate by reading track 0
-sector 1; the candidate is confirmed by its last sector (sectors/track), the
-side-1 and cylinder-40 boundaries so 1.44 MB is not confused with 1.2 MB and
-720 KB is not confused with 360 KB.  The detected geometry (cylinders, heads,
-sectors/track, rate) drives all LBA-to-CHS translation.  A failed transfer
-invalidates the cached media so the next access re-detects it.
+drive (`floppy_probe_format`): the FDC data rate is programmed via the Data
+Rate Select register (DSR, write 0x3F4: 0=500k, 1=300k, 2=250k, 3=1M), the FDC
+is recalibrated and READ ID checked, then each candidate format is tried at
+its data rate by reading track 0 sector 1; the candidate is confirmed by its
+last sector (sectors/track), the side-1 and cylinder-41 boundaries so 1.44 MB
+is not confused with 1.2 MB and 720 KB is not confused with 360 KB.  (Note
+QEMU uses 250 kbps for 3.5" 720K and 5.25" 320K, 300 kbps for 5.25" 360K.)
+The detected geometry (cylinders, heads, sectors/track, rate) drives all
+LBA-to-CHS translation.  A failed transfer invalidates the cached media so the
+next access re-detects it; stale FDC interrupt results after failed probes are
+drained during recalibration.
 
 ### 1.5 Partitions and MBR/EBR
 

@@ -115,23 +115,27 @@ static void pb_printf(procbuf_t *pb, const char *fmt, ...)
             case 'd':
             case 'x': {
                 int is_signed = (*p == 'd');
-                long v = is_signed ? (long)va_arg(ap, int)
-                                   : (long)va_arg(ap, unsigned int);
-                char tmp[24];
+                unsigned long v;
+                char tmp[32];
                 int  ti = 0;
+                if (is_signed) {
+                    int sv = va_arg(ap, int);
+                    if (sv < 0) {
+                        pb_putc(pb, '-');
+                        v = (unsigned long)(-(long)sv);
+                    } else {
+                        v = (unsigned long)sv;
+                    }
+                } else {
+                    v = (unsigned long)va_arg(ap, unsigned int);
+                }
                 if (v == 0) {
                     tmp[ti++] = '0';
+                } else if (*p == 'x') {
+                    static const char hex[] = "0123456789abcdef";
+                    while (v) { tmp[ti++] = hex[v & 0xF]; v >>= 4; }
                 } else {
-                    if (is_signed && v < 0) {
-                        pb_putc(pb, '-');
-                        v = -v;
-                    }
-                    if (*p == 'x') {
-                        static const char hex[] = "0123456789abcdef";
-                        while (v) { tmp[ti++] = hex[v & 0xF]; v >>= 4; }
-                    } else {
-                        while (v) { tmp[ti++] = (char)('0' + (v % 10)); v /= 10; }
-                    }
+                    while (v) { tmp[ti++] = (char)('0' + (v % 10)); v /= 10; }
                 }
                 /* right-align to width with spaces or zeros */
                 while (ti < width) {
