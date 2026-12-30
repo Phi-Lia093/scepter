@@ -173,9 +173,6 @@ uint32_t buddy_free_dma_pages(void);
 uint32_t buddy_free_lowmem_pages(void);
 uint32_t buddy_free_highmem_pages(void);
 
-/* Internal allocator self-test used by the "mmtest" kernel command line. */
-int buddy_selftest(void);
-
 /* Release a reserved range (initramfs) back to the free pool. */
 void buddy_reserved_to_free(uint64_t start_phys, uint64_t end_phys);
 

@@ -144,3 +144,16 @@ UUID, plus FAT label/serial and ISO label matching.  The userland
 An extended-MBR test disk exposed primary `hdb1` and logical `hdb5`-`hdb7`;
 `mount /dev/hdb5 /mnt` read and wrote its ext2 filesystem.  The IDE path
 exercised LBA48 and bus-master DMA reads/writes (no PIO fallback was logged).
+
+
+kmod / test relocation (2026-12-30): the kernel no longer parses `mmtest`,
+`swaptest`, `devtest`, `cputest`, `dftest`, `wptest`, `fpu=emu` or
+`SYS_SMAPPROBE`/`SYS_SMEPPROBE`; all of those test hooks were removed. Tests
+now live in `tests/` as kmod sources built by `tools/build_kmods.py`
+(`ksmoke`, `memsmoke`, `mmstress`) and are loaded only through userland
+`insmod` during `python tools/scepter.py matrix` (128 MiB: initramfs root,
+test kmods, disk-root chroot, swap, across 486/pentium/pentium3/qemu32/max).
+`python tools/scepter.py run --headless` boots the full-featured machine
+(initramfs + disk-root chroot + swap) with no test kmods embedded.  The loader
+rejects malformed/incompatible ELFs, only resolves exported KALLSYMS symbols
+and supports R_386_32/R_386_PC32; see docs/modding.md.

@@ -159,21 +159,24 @@ maximum-feature matrix for `486`, `pentium`, `pentium3`, `qemu32` and `max`
 (initramfs root → disk chroot → `swapon`/`swapoff` from the disk root).
 ## 7. Verification and limits
 
-- `mmtest` (kernel cmdline) runs order 0-10 split/coalesce, refcount, DMA,
-  highmem kmap nesting, above-4-GiB allocation/mapping, the 64 GiB metadata
-  size calculation, and randomized allocate/free with leak checks. It passed
-  on PAE at 128 MiB, 1/2/4/8 GiB and on 486 at 128 MiB/1 GiB; the 8 GiB run
-  allocated 7.5 MiB metadata dynamically.
+- Memory tests are `tests/` kmods (`memsmoke`, `mmstress`) which call the
+  exported buddy API through KALLSYMS; they are built by
+  `tools/build_kmods.py` and loaded only during `scepter.py matrix`. The old
+  in-kernel `mmtest` hook (order 0-10 split/coalesce, refcount, DMA, highmem
+  kmap nesting, above-4-GiB mapping, randomized allocate/free) was removed
+  from the kernel; the buddy self-test code no longer ships in the kernel.
 - `memstress` maps/touches 256 MiB and forks a 64 MiB COW region.
 - `mlocktest` verified mlock/munlock/unmapped ENOMEM/MAP_LOCKED/mlockall.
-- `swaptest` (kernel cmdline, runs after root mount): a prepared 1 MiB
-  `/swapfile` containing `SWAPSPACE2` was enabled through `swap_enable()`
-  (256 pages), a private anonymous page was evicted to slot 0 (used=1),
-  faulted back with content verified, and swap disabled cleanly. The same
-  path was verified with a Linux-swap primary partition `/dev/hdb1` on a
-  second disk (512 pages) — block swap enabled, page swapped/faulted back,
-  swapoff OK. Userland `swapon`/`swapoff` syscalls (452/453) wrap the same
-  functions.
+- Swap is exercised from userland: swapon/swapoff use Linux i386 syscall
+  numbers 87/115 (452/453 kept as aliases); `scepter.py matrix` attaches a
+  2 MiB Linux-swap partition `/dev/hdb1` on a second disk and the disk
+  root's rc runs `swapon`/`swapoff` (512 pages / 2 MiB), while
+  `scepter.py run` enables it from `/etc/initramfs.conf` (`swapon=/dev/hdb1`).
+  The old kernel `swaptest` hook was removed from the kernel tree.
+
+Kernel modules: see [modding.md](modding.md). Test modules live under
+`tests/` and are built by `tools/build_kmods.py`; the kernel never loads
+hardcoded modules.
 
 Implemented audit items (2026-12-30): gfp-style `page_alloc_gfp()` with
 `ALLOC_DMA/LOW/HIGH/ATOMIC/ZERO` zone fallback; per-page owner tagging

@@ -234,12 +234,13 @@
 /* Test-only SMAP probe (smaptest builds): supervisor read of a user pointer
  * with AC=0, then with AC=1.  Returns bit0 = AC=0 read faulted, bit1 = AC=1
  * read succeeded. */
-#define SYS_SMAPPROBE 450
-#define SYS_SMEPPROBE 451
 #define SYS_SWAPON   87   /* Linux i386 swapon */
 #define SYS_SWAPOFF  115  /* Linux i386 swapoff */
 #define SYS_SWAPON_ALIAS  452
 #define SYS_SWAPOFF_ALIAS 453
+#define SYS_INIT_MODULE   128  /* insmod: path to .kmod */
+#define SYS_DELETE_MODULE 129  /* rmmod: module name */
+#define SYS_KALLSYMS      454  /* lookup: name -> address (0 if absent) */
 #define SYS_GET_THREAD_AREA 244
 
 /* ---- exit_group / set_tid_address (252..258) ---- */

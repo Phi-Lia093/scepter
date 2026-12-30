@@ -282,42 +282,7 @@ int paging_set_kernel_page_writable(uintptr_t vaddr, int writable)
     return 0;
 }
 
-int paging_selftest_split(void)
-{
-    uintptr_t v = KERNEL_VMA + 0x1000000u;
 
-    if (paging_use_pae) {
-        uint64_t *pd = (uint64_t *)boot_page_directory;
-        uint32_t pdi = (uint32_t)((v - KERNEL_VMA) >> 21);
-        uint64_t *pte;
-
-        if (!(pd[pdi] & 0x80u))
-            return 1;               /* no huge map at 16 MiB */
-        if (split_kernel_huge(v) < 0)
-            return -1;
-        pte = kernel_pte64(v);
-        if (!pte || !(*pte & 1) ||
-            (*pte & 0x0000FFFFFFFFF000ULL) != 0x1000000ULL)
-            return -1;
-        return 0;
-    }
-
-    {
-        uint32_t *pd = (uint32_t *)boot_page_directory;
-        uint32_t pdi = (uint32_t)(v >> 22);
-        uint32_t *pte;
-
-        if (!(pd[pdi] & 0x80u))
-            return 1;
-        if (split_kernel_huge(v) < 0)
-            return -1;
-        pte = kernel_pte32(v);
-        if (!pte || !(*pte & 1) ||
-            (*pte & 0xFFFFF000u) != 0x1000000u)
-            return -1;
-        return 0;
-    }
-}
 
 static inline uint64_t *kernel_pd64(void)
 {

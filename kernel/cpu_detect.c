@@ -113,52 +113,6 @@ void cpu_note_cr4_security(bool smep, bool smap)
     g_cpu_info.smap_enabled = smap;
 }
 
-void cpu_force_fpu_emulation(void)
-{
-    uint32_t cr0;
-
-    g_cpu_info.features &= ~CPU_FEAT_FPU;
-    g_cpu_info.fpu_probe_ok = false;
-    cr0 = read_cr0();
-    cr0 |= CR0_EM;
-    cr0 &= ~CR0_TS;
-    write_cr0(cr0);
-}
-
-bool cpu_test_probe_fixup(void)
-{
-    return cpu_test_probe_fixup_asm();
-}
-
-bool cpu_test_wp_write_fault(void)
-{
-    uintptr_t page = paging_find_writable_kernel_page();
-    bool faulted;
-    uint32_t saved;
-
-    if (!page)
-        return false;
-    saved = *(volatile uint32_t *)page;
-    if (paging_set_kernel_page_writable(page, 0) < 0)
-        return false;
-    faulted = cpu_test_wp_write_fault_asm_page(page);
-    paging_set_kernel_page_writable(page, 1);
-    *(volatile uint32_t *)page = saved;
-    return faulted;
-}
-
-extern char kernel_end[];
-
-bool cpu_test_smap_user_access(uint32_t user_addr)
-{
-    return cpu_test_smap_user_access_asm(user_addr);
-}
-
-bool cpu_test_smep_user_exec(uint32_t user_code)
-{
-    return cpu_test_smep_user_exec_asm(user_code);
-}
-
 bool cpu_detect(void)
 {
     uint32_t max_leaf = 0;

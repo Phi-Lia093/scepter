@@ -21,7 +21,27 @@ file(GLOB KERNEL_SOURCES CONFIGURE_DEPENDS
     ${PROJECT_SOURCE_DIR}/net/*.c
 )
 
-add_executable(kernel ${KERNEL_SOURCES})
+# KALLSYMS: generate the exported-symbol table from the linked kernel ELF.
+# On the very first configure the ELF may not exist yet; generate an empty
+# table, then refresh it after each successful link so modules can resolve
+# the current kernel symbols.
+set(KALLSYMS_C "${CMAKE_BINARY_DIR}/kallsyms_data.c")
+if(EXISTS "${CMAKE_BINARY_DIR}/kernel/kernel.elf")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env
+        python "${PROJECT_SOURCE_DIR}/tools/gen_kallsyms_elf.py"
+        "${CMAKE_BINARY_DIR}/kernel/kernel.elf" "${KALLSYMS_C}")
+else()
+    file(WRITE "${KALLSYMS_C}"
+        "/* KALLSYMS table (empty until the first kernel link) */\n"
+        "#include \"kernel/kallsyms.h\"\n"
+        "size_t kallsyms_count(void) { return 0; }\n"
+        "int kallsyms_at(size_t i, const char **name, uintptr_t *addr)\n"
+        "{ (void)i; (void)name; (void)addr; return 0; }\n"
+        "uintptr_t kallsyms_lookup(const char *name)\n"
+        "{ (void)name; return 0; }\n")
+endif()
+
+add_executable(kernel ${KERNEL_SOURCES} ${KALLSYMS_C})
 set_target_properties(kernel PROPERTIES
     OUTPUT_NAME kernel
     SUFFIX ".elf"
@@ -60,6 +80,9 @@ add_custom_command(TARGET kernel POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory ${PROJECT_SOURCE_DIR}/boot
     COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:kernel>
             ${PROJECT_SOURCE_DIR}/boot/kernel.elf
-    COMMENT "Publishing boot/kernel.elf"
+    COMMAND ${CMAKE_COMMAND} -E env python
+            ${PROJECT_SOURCE_DIR}/tools/gen_kallsyms_elf.py
+            $<TARGET_FILE:kernel> ${KALLSYMS_C}
+    COMMENT "Publishing boot/kernel.elf and refreshing kallsyms_data.c"
     VERBATIM
 )

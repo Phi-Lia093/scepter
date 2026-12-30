@@ -8,6 +8,8 @@
 #include "kernel/sched.h"
 #include "kernel/process.h"
 #include "kernel/tls.h"
+#include "kernel/kmod.h"
+#include "kernel/kallsyms.h"
 #include "kernel/linux_abi.h"
 #include "kernel/signal.h"
 #include "linux/fcntl.h"
@@ -3979,21 +3981,32 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_CHOWN32:
             return sys_chown((const char *)arg1, arg2, arg3);
 
-        case SYS_SMAPPROBE: {
-            uint32_t probe = (uint32_t)arg1;
-            bool blocked = cpu_test_smap_user_access(probe);
-            bool allowed = false;
-            if (blocked) {
-                user_access_begin();
-                allowed = (*(volatile uint32_t *)probe == 0x5A5A5A5Au);
-                user_access_end();
-            }
-            return (blocked ? 1 : 0) | (allowed ? 2 : 0);
+        case SYS_INIT_MODULE: {
+            if (current->euid != 0)
+                return -EPERM;
+            char path[MAX_PATH_LEN];
+            int r = copy_path_from_user((const char *)arg1, path, sizeof(path));
+            if (r < 0)
+                return r;
+            int rc = kmod_insmod(path);
+            return rc < 0 ? rc : 0;
         }
-
-        case SYS_SMEPPROBE: {
-            bool blocked = cpu_test_smep_user_exec((uint32_t)arg1);
-            return blocked ? 1 : 0;
+        case SYS_DELETE_MODULE: {
+            if (current->euid != 0)
+                return -EPERM;
+            char name[64];
+            int r = copy_path_from_user((const char *)arg1, name, sizeof(name));
+            if (r < 0)
+                return r;
+            int rc = kmod_rmmod(name);
+            return rc < 0 ? rc : 0;
+        }
+        case SYS_KALLSYMS: {
+            char name[128];
+            int r = copy_path_from_user((const char *)arg1, name, sizeof(name));
+            if (r < 0)
+                return r;
+            return (int)kallsyms_lookup(name);
         }
 
         case SYS_SWAPON:

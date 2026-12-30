@@ -67,23 +67,6 @@ void mm_layout_init(void)
     mm_layout.managed_end = 0;
 }
 
-static int mm_cmdline_has(const char *needle)
-{
-    const char *s;
-    size_t n = strlen(needle);
-
-    if (!g_boot_info || g_boot_info->magic != BOOT_INFO_MAGIC || n == 0)
-        return 0;
-    s = g_boot_info->cmdline;
-    while (*s) {
-        if (strncmp(s, needle, n) == 0 &&
-            (s[n] == '\0' || s[n] == ' ' || s[n] == '\t'))
-            return 1;
-        s++;
-    }
-    return 0;
-}
-
 static uint32_t mm_e820_sorted(boot_e820_entry_t *sorted)
 {
     uint32_t n = 0;
@@ -395,12 +378,6 @@ void mm_init(void)
     }
 
     paging_finalize_kernel_mappings(mem_direct_map_size);
-    if (mm_cmdline_has("mmtest")) {
-        int split = paging_selftest_split();
-        printk("[MMTEST] huge-page split: %s\n",
-               split == 0 ? "PASS" : split > 0 ? "SKIP" : "FAIL");
-    }
-
     uint32_t mapped = count_mapped_pages(KERNEL_VMA, 0xFFFFF000U);
     printk("[MM]   Verified mapped:  %u pages (%u MB)\n",
            mapped, (mapped * PAGE_SIZE) / (1024 * 1024));
@@ -409,9 +386,6 @@ void mm_init(void)
     vmalloc_init();
     highmem_init();
     dma_pool_init();
-
-    if (mm_cmdline_has("mmtest"))
-        buddy_selftest();
 
     printk("[MM] Memory management initialized\n\n");
 }

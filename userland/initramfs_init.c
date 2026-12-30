@@ -19,6 +19,7 @@
 #include "sys/mount.h"
 #include "sys/wait.h"
 #include "errno.h"
+#include <sys/syscall.h>
 
 static void do_mount(const char *src, const char *tgt, const char *type)
 {
@@ -26,6 +27,25 @@ static void do_mount(const char *src, const char *tgt, const char *type)
     if (mount(src, tgt, type, 0, NULL) < 0 && errno != EBUSY)
         fprintf(stderr, "initramfs/init: mount %s at %s failed (%d)\n",
                 type, tgt, errno);
+}
+
+/* Find "key=<value>" on one line of the config text; copies the value into
+ * out (size outsz). Returns 1 if found. */
+static int cfg_value(const char *cfg, const char *key, char *out, size_t outsz)
+{
+    size_t klen = strlen(key);
+    const char *p = cfg;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (strncmp(p, key, klen) != 0)
+        return 0;
+    p += klen;
+    size_t n = 0;
+    while (*p && *p != '\n' && *p != '\r' && *p != ' ' && *p != '\t' &&
+           n + 1 < outsz)
+        out[n++] = *p++;
+    out[n] = 0;
+    return n > 0;
 }
 
 static int path_exists(const char *p)
@@ -61,6 +81,29 @@ int main(int argc, char *argv[], char *envp[])
                 chroot_to_disk = 0;
             else if (strstr(cfg, "chroot=yes") || strstr(cfg, "chroot=/mnt"))
                 chroot_to_disk = path_exists("/mnt/init");
+            {
+                /* swapon=<path> enables a swap area; insmod=<path> loads a
+                 * module; rmmod=<name> unloads it (used by test setups). */
+                char val[96];
+                const char *p = cfg;
+                while (*p) {
+                    const char *line = p;
+                    while (*p && *p != '\n') p++;
+                    size_t llen = (size_t)(p - line);
+                    if (*p) p++;
+                    (void)llen;
+                    if (cfg_value(line, "swapon=", val, sizeof(val))) {
+                        long rc = syscall(87, val, 0);
+                        printf("initramfs/init: swapon %s -> %ld\n", val, rc);
+                    } else if (cfg_value(line, "insmod=", val, sizeof(val))) {
+                        long rc = syscall(128, val);
+                        printf("initramfs/init: insmod %s -> %ld\n", val, rc);
+                    } else if (cfg_value(line, "rmmod=", val, sizeof(val))) {
+                        long rc = syscall(129, val);
+                        printf("initramfs/init: rmmod %s -> %ld\n", val, rc);
+                    }
+                }
+            }
         }
     }
 

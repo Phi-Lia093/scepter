@@ -22,7 +22,8 @@ DIRS = ["bin", "lib", "etc", "proc", "sys", "dev", "mnt", "tmp"]
 BINS = [
     "bin/sh", "bin/mount", "bin/umount", "bin/echo", "bin/cat", "bin/ls",
     "bin/sleep", "bin/poweroff", "bin/halt", "bin/df", "bin/free", "bin/ps",
-    "bin/uname", "bin/busybox",
+    "bin/uname", "bin/busybox", "bin/insmod", "bin/rmmod",
+    "bin/swapon", "bin/swapoff", "bin/testmod",
 ]
 
 
@@ -37,7 +38,8 @@ def _entry(name: str, data: bytes, mode: int) -> bytes:
     return out
 
 
-def build(root: Path, init: Path | None, output: Path, config: str) -> None:
+def build(root: Path, init: Path | None, output: Path, config: str,
+          include_modules: bool = True) -> None:
     entries: list[bytes] = []
     for d in DIRS:
         entries.append(_entry(d, b"", 0o040755))
@@ -63,6 +65,13 @@ def build(root: Path, init: Path | None, output: Path, config: str) -> None:
                 entries.append(_entry(f"lib/{p.name}", p.read_bytes(), 0o100755))
 
     entries.append(_entry("etc/initramfs.conf", config.encode() + b"\n", 0o100644))
+
+    # Optional kernel test modules built by tools/build_kmods.py.
+    kmods = Path(__file__).resolve().parent.parent / "build" / "kmods"
+    if include_modules and kmods.is_dir() and any(kmods.glob("*.kmod")):
+        entries.append(_entry("lib/modules", b"", 0o040755))
+        for km in sorted(kmods.glob("*.kmod")):
+            entries.append(_entry(f"lib/modules/{km.name}", km.read_bytes(), 0o100644))
     entries.append(_entry("TRAILER!!!", b"", 0))
     raw = b"".join(entries)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -76,8 +85,11 @@ def main() -> int:
     ap.add_argument("--init", type=Path, default=None)
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--config", default="chroot=yes")
+    ap.add_argument("--no-modules", action="store_true",
+                    help="do not embed test kmods from build/kmods")
     args = ap.parse_args()
-    build(args.root, args.init, args.output, args.config)
+    build(args.root, args.init, args.output, args.config,
+          not args.no_modules)
     return 0
 
 

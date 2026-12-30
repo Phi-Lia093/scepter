@@ -207,6 +207,10 @@ def build() -> None:
     subprocess.run([str(sys.executable),
                     str(ROOT / "tools" / "build_musl_userland.py")],
                    check=True)
+    if (ROOT / "tests").is_dir():
+        print("[scepter] building test kmods...")
+        subprocess.run([str(sys.executable),
+                        str(ROOT / "tools" / "build_kmods.py")], check=True)
 
 
 def image(cmdline: str = "", initramfs: str | None = None,
@@ -230,9 +234,11 @@ def image(cmdline: str = "", initramfs: str | None = None,
 # run
 # --------------------------------------------------------------------------
 
-def build_initramfs(out: Path) -> Path:
+def build_initramfs(out: Path, config: str = "chroot=yes",
+                    modules: bool = True) -> Path:
     """Compile userland/initramfs_init (if present) and build a gzip cpio
-    initramfs from build/musl-root."""
+    initramfs from build/musl-root.  Test kmods from build/kmods are embedded
+    only when modules=True (the explicit matrix/test path)."""
     root = BUILD / "musl-root"
     if not root.is_dir():
         root = MUSL_BUILD / "sysroot"
@@ -258,11 +264,19 @@ def build_initramfs(out: Path) -> Path:
                        check=True)
         init_bin = exe
     cmd = [sys.executable, str(ROOT / "tools" / "mkinitramfs.py"),
-           "--root", str(root), "--output", str(out)]
+           "--root", str(root), "--output", str(out), "--config", config]
     if init_bin:
         cmd += ["--init", str(init_bin)]
+    if not modules:
+        cmd += ["--no-modules"]
     subprocess.run(cmd, check=True)
     return out
+
+
+def build_test_kmods() -> None:
+    """Build the kernel-test modules in tests/ (only used by tests/matrix)."""
+    subprocess.run([sys.executable, str(ROOT / "tools" / "build_kmods.py")],
+                   check=True)
 
 
 def make_swap_disk(path: Path) -> Path:
@@ -290,7 +304,15 @@ def matrix(timeout: float | None = 25.0, no_build: bool = False) -> int:
         build()
     if not KERNEL.exists():
         raise SystemExit("error: kernel missing (run build first)")
-    initrd = build_initramfs(BUILD / "initramfs.cpio.gz")
+    build_test_kmods()
+    initrd = build_initramfs(BUILD / "initramfs.cpio.gz",
+                             config="chroot=yes\ninsmod=/lib/modules/ksmoke.kmod\n"
+                                    "insmod=/lib/modules/memsmoke.kmod\n"
+                                    "insmod=/lib/modules/mmstress.kmod\n"
+                                    "insmod=/lib/modules/mmtest.kmod\n"
+                                    "rmmod=ksmoke\nrmmod=memsmoke\n"
+                                    "rmmod=mmstress\nrmmod=mmtest\n",
+                             modules=True)
     swap_disk = make_swap_disk(BUILD / "swapdisk.img")
     qemu = _require(find_qemu(), "qemu-system-i386",
                     "Install QEMU or set SCEPTER_QEMU=/path/to/qemu-system-i386.")
@@ -344,9 +366,23 @@ def matrix(timeout: float | None = 25.0, no_build: bool = False) -> int:
 def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool,
         cmdline: str = "", initramfs: str | None = None,
         force_chs: bool = False, force_e820: bool = False,
-        fresh: bool = False) -> int:
+        fresh: bool = False, use_swap: bool = True) -> int:
     if not no_build:
         build()
+    # Default full-featured run: gzip-cpio initramfs root (initramfs /init
+    # chroots to the disk root) + a swap partition.  No test kmods are built
+    # into the initramfs for a normal run; test kmods live under tests/ and
+    # are loaded explicitly by `scepter.py matrix` or `insmod`.
+    swap_disk = None
+    if use_swap:
+        swap_disk = make_swap_disk(BUILD / "swapdisk.img")
+    if initramfs is None:
+        cfg = "chroot=yes"
+        if use_swap:
+            cfg += "\nswapon=/dev/hdb1"
+        initramfs = str(build_initramfs(BUILD / "initramfs.cpio.gz", config=cfg,
+                                        modules=False))
+    if not no_build or not IMAGE.exists():
         image(cmdline, initramfs, force_chs, force_e820, fresh)
     elif not IMAGE.exists():
         raise SystemExit("error: no scepter.img (run without --no-build first)")
@@ -370,6 +406,10 @@ def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool,
     cmd = [
         str(qemu), "-m", "128",
         "-drive", f"file={IMAGE},format=raw,if=ide,index=0",
+    ]
+    if swap_disk is not None:
+        cmd += ["-drive", f"file={swap_disk},format=raw,if=ide,index=1"]
+    cmd += [
         "-boot", "c",
         "-netdev", "user,id=net0",
         "-device", "rtl8139,netdev=net0",
@@ -504,6 +544,8 @@ def main() -> int:
     p_run.add_argument("--serial-console", action="store_true",
                        help="set cmdline 'console=ttyS0' (shell on the serial port; "
                             "output goes to build/serial.log)")
+    p_run.add_argument("--no-swap", action="store_true",
+                       help="do not attach a swap partition to the run")
     p_matrix = sub.add_parser("matrix", help="run the 128 MiB maximum-feature CPU matrix")
     p_matrix.add_argument("--timeout", type=float, default=25.0,
                           help="per-CPU timeout in seconds")
@@ -544,7 +586,8 @@ def main() -> int:
                        boot_cmdline, getattr(args, "initramfs", None),
                        getattr(args, "force_chs", False),
                        getattr(args, "force_e820", False),
-                       getattr(args, "fresh", False))
+                       getattr(args, "fresh", False),
+                       not getattr(args, "no_swap", False))
         elif cmd == "matrix":
             return matrix(getattr(args, "timeout", 25.0),
                           getattr(args, "no_build", False))

@@ -21,6 +21,8 @@
 #include "errno.h"
 #include "kernel/sched.h"
 #include "kernel/syscall.h"
+#include "kernel/kallsyms.h"
+#include "kernel/kmod.h"
 #include "mm/buddy.h"
 #include "mm/slab.h"
 #include "lib/string.h"
@@ -170,12 +172,14 @@ enum {
     PROC_STAT,
     PROC_TASKS,
     PROC_MOUNTS,
+    PROC_KALLSYMS,
+    PROC_MODULES,
     PROC_NFILES
 };
 
 static const char *proc_names[PROC_NFILES] = {
     "version", "uptime", "meminfo", "cpuinfo",
-    "loadavg", "stat", "tasks", "mounts"
+    "loadavg", "stat", "tasks", "mounts", "kallsyms", "modules"
 };
 
 static const char *state_name(task_state_t s)
@@ -269,9 +273,26 @@ static void gen_mounts(procbuf_t *pb)
         pb_printf(pb, "%s %s %s\n", mi.m_device, mi.m_path, mi.m_fstype);
 }
 
+static void gen_kallsyms(procbuf_t *pb)
+{
+    for (size_t i = 0; i < kallsyms_count(); i++) {
+        const char *name = NULL;
+        uintptr_t addr = 0;
+        if (kallsyms_at(i, &name, &addr))
+            pb_printf(pb, "%08x T %s\n", (uint32_t)addr, name);
+    }
+}
+
+static void gen_modules(procbuf_t *pb)
+{
+    for (struct kmod *m = kmod_list_head(); m; m = m->next)
+        pb_printf(pb, "%s %u\n", m->name, (uint32_t)m->size);
+}
+
 static void (*proc_generators[PROC_NFILES])(procbuf_t *) = {
     gen_version, gen_uptime, gen_meminfo, gen_cpuinfo,
-    gen_loadavg, gen_stat,   gen_tasks,   gen_mounts
+    gen_loadavg, gen_stat,   gen_tasks,   gen_mounts,
+    gen_kallsyms, gen_modules
 };
 
 /* ============================================================================

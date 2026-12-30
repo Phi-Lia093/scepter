@@ -22,10 +22,6 @@
 #include "lib/printk.h"
 #include "lib/string.h"
 #include "mm/mm.h"
-#include "mm/swap.h"
-#include "mm/buddy.h"
-#include "mm/highmem.h"
-#include "mm/vma.h"
 #include "mm/slab.h"
 #include "driver/block/cache.h"
 #include "fs/fs.h"
@@ -53,106 +49,6 @@ extern char boot_stack_guard[];
 boot_info_t *g_boot_info = NULL;
 char boot_console[16] = "tty0";
 char boot_root_spec[128] = "";
-static int boot_devtest;
-static int boot_force_fpu_emu;
-static int boot_cputest;
-static int boot_dftest;
-static int boot_wptest;
-static int boot_swaptest;
-
-/* Focused swap smoke test: swapon a prepared file and swap one anonymous
- * page out, then fault it back and check its content. */
-static void swap_self_test(void)
-{
-    const char *path = "/swapfile";
-    task_struct_t *t = current;
-    const uint32_t va = 0x70000000u;
-    uint64_t phys, phys2;
-    uint32_t flags, slot = 0;
-    vma_t *vma;
-    void *map;
-    int ok = 1;
-
-    if (swap_enable(path) < 0) {
-        printk("[SWAPTEST] swapon %s FAILED\n", path);
-        return;
-    }
-    printk("[SWAPTEST] swapon OK: %u pages free=%u\n",
-           swap_total_pages(), swap_free_pages());
-
-    vma = vma_create(va, va + 4096, VM_READ | VM_WRITE, VMA_MMAP);
-    if (!vma) {
-        printk("[SWAPTEST] vma_create FAILED\n");
-        swap_disable(path);
-        return;
-    }
-    vma->vm_fd = -1;
-    vma_insert(t, vma);
-
-    phys = page_alloc_user_page();
-    map = kmap_page(phys);
-    if (!phys || !map) {
-        printk("[SWAPTEST] page alloc FAILED\n");
-        swap_disable(path);
-        return;
-    }
-    memset(map, 0x5A, 4096);
-    kunmap_page(map);
-    if (mmu_map_user(t, va, phys, 0x7u) < 0) {
-        printk("[SWAPTEST] mmu_map_user FAILED\n");
-        page_free_phys(phys);
-        swap_disable(path);
-        return;
-    }
-
-    printk("[SWAPTEST] evicting page...\n");
-    if (!swap_reclaim_one_page()) {
-        printk("[SWAPTEST] reclaim FAILED\n");
-        ok = 0;
-    } else if (!mmu_user_lookup(t, va, NULL, NULL) &&
-               mmu_user_get_swap(t, va, &slot)) {
-        printk("[SWAPTEST] page swapped to slot %u; used=%u\n",
-               slot, (uint32_t)swap_used_pages());
-        if (!swap_fault_in(va)) {
-            printk("[SWAPTEST] fault-in FAILED\n");
-            ok = 0;
-        } else if (mmu_user_lookup(t, va, &phys2, &flags)) {
-            map = kmap_page(phys2);
-            if (map) {
-                uint8_t *p = (uint8_t *)map;
-                for (uint32_t i = 0; i < 4096; i++) {
-                    if (p[i] != 0x5A) {
-                        ok = 0;
-                        break;
-                    }
-                }
-                kunmap_page(map);
-            } else {
-                ok = 0;
-            }
-            printk("[SWAPTEST] faulted back: content=%s\n",
-                   ok ? "OK" : "MISMATCH");
-        } else {
-            printk("[SWAPTEST] fault-in lookup FAILED\n");
-            ok = 0;
-        }
-    } else {
-        printk("[SWAPTEST] PTE not a swap entry\n");
-        ok = 0;
-    }
-
-    /* Clean up the test VMA/page and disable swap. */
-    if (mmu_user_lookup(t, va, &phys2, &flags))
-        mmu_free_user_pages(t, va, va + 4096);
-    vma_destroy(vma);
-    if (swap_used_pages() == 0) {
-        swap_disable(path);
-        printk("[SWAPTEST] result: %s\n", ok ? "PASS" : "FAIL");
-    } else {
-        printk("[SWAPTEST] used=%u at cleanup\n", (uint32_t)swap_used_pages());
-    }
-    (void)slot;
-}
 
 /* Pick console=... and root=... out of the boot command line.  Only the
  * console device name is needed by the kernel; userspace gets it via
@@ -183,40 +79,8 @@ static void parse_cmdline(const char *cmd)
             while (v < start + len && n < (int)sizeof(boot_root_spec) - 1)
                 boot_root_spec[n++] = *v++;
             boot_root_spec[n] = '\0';
-        } else if (len == 7 && strncmp(start, "devtest", 7) == 0) {
-            boot_devtest = 1;
-        } else if (len == 7 && strncmp(start, "fpu=emu", 7) == 0) {
-            boot_force_fpu_emu = 1;
-        } else if (len == 7 && strncmp(start, "cputest", 7) == 0) {
-            boot_cputest = 1;
-        } else if (len == 6 && strncmp(start, "dftest", 6) == 0) {
-            boot_dftest = 1;
-        } else if (len == 6 && strncmp(start, "wptest", 6) == 0) {
-            boot_wptest = 1;
-        } else if (len == 8 && strncmp(start, "swaptest", 8) == 0) {
-            boot_swaptest = 1;
         }
     }
-}
-
-static void dev_registry_test(void)
-{
-    char_ops_t cops = { 0 };
-    block_ops_t bops = { 0 };
-    int ok = 1;
-
-    for (int i = 0; i < 64; i++) {
-        if (register_char_device(128 + i, &cops) != 0)
-            ok = 0;
-    }
-    for (int i = 0; i < 64; i++) {
-        if (register_block_device(128 + i, &bops) != 0)
-            ok = 0;
-    }
-    if (!block_device_present(191))
-        ok = 0;
-    printk("[DEVTEST] dynamic block/char registration (%d extra each): %s\n",
-           64, ok ? "PASS" : "FAIL");
 }
 
 static int ascii_ci_equal(const char *a, const char *b)
@@ -456,27 +320,10 @@ void kernel_main(boot_info_t *boot)
         }
     }
 
-    if (boot_force_fpu_emu) {
-        cpu_force_fpu_emulation();
-        printk("[CPU] fpu=emu: hardware x87 disabled, using software emulation\n");
-    }
-
     /* x87/FXSR state is per task; a no-FPU machine stays integer-only. */
     fpu_init();
 
-    if (boot_cputest) {
-        bool ok = cpu_test_probe_fixup();
-        printk("[CPUTEST] probe exception fixup: %s\n",
-               ok ? "PASS" : "FAIL");
-        printk("[CPUTEST] invoking NMI handler via int $2\n");
-        __asm__ volatile("int $2");
-        printk("[CPUTEST] NMI handler returned\n");
-    }
     /* WP/SMAP tests run after mm_init() programs CR0.WP/CR4.SMAP. */
-    if (boot_dftest) {
-        printk("[DFTEST] triggering #DF task gate on dedicated stack\n");
-        __asm__ volatile("int $8");
-    }
 
     /* Boot protocol information from the stage-2 loader. */
     if (g_boot_info && g_boot_info->magic == BOOT_INFO_MAGIC &&
@@ -523,12 +370,7 @@ void kernel_main(boot_info_t *boot)
      * ------------------------------------------------------------------ */
     mm_init();
 
-    if (boot_wptest) {
-        bool ok = cpu_test_wp_write_fault();
-        printk("[WPTEST] write-through-readonly-kernel-alias: %s\n",
-               ok ? "PASS" : "FAIL");
-    }
-    /* SMAP is checked with a userland-issued probe (see syscall SYS_SMAPPROBE). */
+
 
     /* /dev/ttyS0: the serial console tty (COM1).  Registration uses kalloc,
      * so it must run after mm_init(). */
@@ -591,8 +433,6 @@ void kernel_main(boot_info_t *boot)
      * Block drivers + partition scan
      * ------------------------------------------------------------------ */
     block_init();
-    if (boot_devtest)
-        dev_registry_test();
 
     /* ------------------------------------------------------------------
      * Virtual filesystem
@@ -672,10 +512,6 @@ void kernel_main(boot_info_t *boot)
         }
     }
     
-    if (boot_swaptest) {
-        swap_self_test();
-    }
-
     /* ------------------------------------------------------------------
      * Spawn init process
      * ------------------------------------------------------------------ */
