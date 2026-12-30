@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "mm/layout.h"
 
 /* =========================================================================
  * Highmem temporary mappings
@@ -18,7 +19,7 @@
  * be released promptly and in LIFO order.
  * ========================================================================= */
 
-#define KMAP_SLOTS 16
+#define KMAP_SLOTS MM_FIXMAP_SLOTS
 #define KMAP_VIRT_BASE KERNEL_FIXMAP_BASE
 #define KMAP_VIRT_END  (KMAP_VIRT_BASE + KMAP_SLOTS * PAGE_SIZE)
 

@@ -236,6 +236,8 @@
  * read succeeded. */
 #define SYS_SMAPPROBE 450
 #define SYS_SMEPPROBE 451
+#define SYS_SWAPON  452
+#define SYS_SWAPOFF 453
 #define SYS_GET_THREAD_AREA 244
 
 /* ---- exit_group / set_tid_address (252..258) ---- */

@@ -22,6 +22,10 @@
 #include "lib/printk.h"
 #include "lib/string.h"
 #include "mm/mm.h"
+#include "mm/swap.h"
+#include "mm/buddy.h"
+#include "mm/highmem.h"
+#include "mm/vma.h"
 #include "mm/slab.h"
 #include "driver/block/cache.h"
 #include "fs/fs.h"
@@ -53,6 +57,101 @@ static int boot_force_fpu_emu;
 static int boot_cputest;
 static int boot_dftest;
 static int boot_wptest;
+static int boot_swaptest;
+
+/* Focused swap smoke test: swapon a prepared file and swap one anonymous
+ * page out, then fault it back and check its content. */
+static void swap_self_test(void)
+{
+    const char *path = "/swapfile";
+    task_struct_t *t = current;
+    const uint32_t va = 0x70000000u;
+    uint64_t phys, phys2;
+    uint32_t flags, slot = 0;
+    vma_t *vma;
+    void *map;
+    int ok = 1;
+
+    if (swap_enable(path) < 0) {
+        printk("[SWAPTEST] swapon %s FAILED\n", path);
+        return;
+    }
+    printk("[SWAPTEST] swapon OK: %u pages free=%u\n",
+           swap_total_pages(), swap_free_pages());
+
+    vma = vma_create(va, va + 4096, VM_READ | VM_WRITE, VMA_MMAP);
+    if (!vma) {
+        printk("[SWAPTEST] vma_create FAILED\n");
+        swap_disable(path);
+        return;
+    }
+    vma->vm_fd = -1;
+    vma_insert(t, vma);
+
+    phys = page_alloc_user_page();
+    map = kmap_page(phys);
+    if (!phys || !map) {
+        printk("[SWAPTEST] page alloc FAILED\n");
+        swap_disable(path);
+        return;
+    }
+    memset(map, 0x5A, 4096);
+    kunmap_page(map);
+    if (mmu_map_user(t, va, phys, 0x7u) < 0) {
+        printk("[SWAPTEST] mmu_map_user FAILED\n");
+        page_free_phys(phys);
+        swap_disable(path);
+        return;
+    }
+
+    printk("[SWAPTEST] evicting page...\n");
+    if (!swap_reclaim_one_page()) {
+        printk("[SWAPTEST] reclaim FAILED\n");
+        ok = 0;
+    } else if (!mmu_user_lookup(t, va, NULL, NULL) &&
+               mmu_user_get_swap(t, va, &slot)) {
+        printk("[SWAPTEST] page swapped to slot %u; used=%u\n",
+               slot, (uint32_t)swap_used_pages());
+        if (!swap_fault_in(va)) {
+            printk("[SWAPTEST] fault-in FAILED\n");
+            ok = 0;
+        } else if (mmu_user_lookup(t, va, &phys2, &flags)) {
+            map = kmap_page(phys2);
+            if (map) {
+                uint8_t *p = (uint8_t *)map;
+                for (uint32_t i = 0; i < 4096; i++) {
+                    if (p[i] != 0x5A) {
+                        ok = 0;
+                        break;
+                    }
+                }
+                kunmap_page(map);
+            } else {
+                ok = 0;
+            }
+            printk("[SWAPTEST] faulted back: content=%s\n",
+                   ok ? "OK" : "MISMATCH");
+        } else {
+            printk("[SWAPTEST] fault-in lookup FAILED\n");
+            ok = 0;
+        }
+    } else {
+        printk("[SWAPTEST] PTE not a swap entry\n");
+        ok = 0;
+    }
+
+    /* Clean up the test VMA/page and disable swap. */
+    if (mmu_user_lookup(t, va, &phys2, &flags))
+        mmu_free_user_pages(t, va, va + 4096);
+    vma_destroy(vma);
+    if (swap_used_pages() == 0) {
+        swap_disable(path);
+        printk("[SWAPTEST] result: %s\n", ok ? "PASS" : "FAIL");
+    } else {
+        printk("[SWAPTEST] used=%u at cleanup\n", (uint32_t)swap_used_pages());
+    }
+    (void)slot;
+}
 
 /* Pick console=... and root=... out of the boot command line.  Only the
  * console device name is needed by the kernel; userspace gets it via
@@ -93,6 +192,8 @@ static void parse_cmdline(const char *cmd)
             boot_dftest = 1;
         } else if (len == 6 && strncmp(start, "wptest", 6) == 0) {
             boot_wptest = 1;
+        } else if (len == 8 && strncmp(start, "swaptest", 8) == 0) {
+            boot_swaptest = 1;
         }
     }
 }
@@ -462,6 +563,10 @@ void kernel_main(boot_info_t *boot)
             hlt();
     }
     
+    if (boot_swaptest) {
+        swap_self_test();
+    }
+
     /* ------------------------------------------------------------------
      * Spawn init process
      * ------------------------------------------------------------------ */

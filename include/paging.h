@@ -44,6 +44,22 @@ void paging_finalize_kernel_mappings(uintptr_t direct_map_size);
 /* True when NX is enabled for PAE user pages. */
 int paging_nx_enabled(void);
 
+/* Swap PTE encoding: a non-present user PTE with bit 0 clear.  Bits 1-2
+ * (00 after the present bit is tested) are the software swap type, and the
+ * remaining bits hold the swap slot index.  The value is only ever tested
+ * through these helpers, so the layout is private to Scepter. */
+#define PTE_SWAP_TYPE_NONE 0u
+#define PTE_SWAP_TYPE_SWAP 1u
+#define PTE_SWAP_ENTRY(slot) ((uint32_t)(slot) << 4)
+#define PTE_SWAP_SLOT(pte)   ((uint32_t)((pte) >> 4))
+#define PTE_SWAP_IS_ENTRY(pte) (((pte) & 1u) == 0 && ((pte) & 0xEu) == 0x4u)
+
+/* Install a swap entry in a user PTE (replaces the present mapping). */
+int mmu_user_set_swap(struct task_struct *task, uintptr_t vaddr, uint32_t slot);
+/* Install a swap entry at kernel (direct map) level?  No: only user pages
+ * are evictable.  Read back the swap slot of a non-present user PTE. */
+int mmu_user_get_swap(struct task_struct *task, uintptr_t vaddr, uint32_t *slot);
+
 /* Find one mapped supervisor kernel page (4 KiB) whose PTE is writable and
  * return its virtual address.  Used by the CR0.WP boot test to synthesize a
  * read-only alias without disturbing real code. */

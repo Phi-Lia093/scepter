@@ -17,6 +17,7 @@
 #include "mm/vma.h"
 #include "mm/buddy.h"
 #include "mm/pagefault.h"
+#include "mm/swap.h"
 #include "paging.h"
 #include "mm/slab.h"
 #include "fs/fs.h"
@@ -309,21 +310,22 @@ static int sys_llseek(int fd, uint32_t off_hi, uint32_t off_lo,
  */
 static int sys_getcwd(char *user_buf, size_t size)
 {
-    /* Validate user buffer */
-    if (!valid_user_pointer(user_buf, size)) {
+    /* Build the path in a kernel buffer and copy it out with copy_to_user.
+     * fs_getcwd() writes with plain strcpy(), so passing the user pointer
+     * directly would be a supervisor write into user memory. */
+    if (!user_buf || size < 2 || size > MAX_PATH_LEN)
+        return -EINVAL;
+    if (!valid_user_pointer(user_buf, size))
         return -EFAULT;
-    }
-    
-    /* Get current working directory from kernel */
-    char *cwd = fs_getcwd(user_buf, size);
-    if (!cwd) {
+
+    char kbuf[MAX_PATH_LEN];
+    char *cwd = fs_getcwd(kbuf, size);
+    if (!cwd)
         return -ERANGE;
-    }
-    
-    /* fs_getcwd already wrote to user_buf; 0 signals success */
+    if (copy_to_user(user_buf, kbuf, strlen(kbuf) + 1) < 0)
+        return -EFAULT;
     return 0;
 }
-
 /* Copy a NUL-terminated path from userspace into a kernel buffer, returning
  * an errno rather than the legacy helper's -1. */
 static int copy_path_from_user_errno(const char *user_path, char *out,
@@ -3992,6 +3994,22 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_SMEPPROBE: {
             bool blocked = cpu_test_smep_user_exec((uint32_t)arg1);
             return blocked ? 1 : 0;
+        }
+
+        case SYS_SWAPON:
+        case SYS_SWAPOFF: {
+            char path[MAX_PATH_LEN];
+            int r = copy_path_from_user((const char *)arg1, path,
+                                        sizeof(path));
+            if (r < 0)
+                return r;
+            if (current->euid != 0)
+                return -EPERM;
+            {
+                int sr = (num == SYS_SWAPON) ? swap_enable(path)
+                                             : swap_disable(path);
+                return sr < 0 ? sr : 0;   /* functions return -errno */
+            }
         }
 
         default:

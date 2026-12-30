@@ -1,0 +1,155 @@
+# Memory Management
+
+This chapter was split out of [drivers.md](drivers.md). It covers the x86
+physical-memory model, virtual address split, allocators, highmem, DMA,
+swapping and the block-device page cache.
+
+Last updated: 2026-12-30.
+
+## 1. Runtime layout descriptor (single source of truth)
+
+The virtual address plan and physical discovery are described by one runtime
+struct (`include/mm/layout.h`, `struct mm_layout`), filled early in
+`mm_init()` by `mm_layout_init()` from the CPU's paging mode and the E820
+top:
+
+| Field | Meaning / derivation |
+| --- | --- |
+| `kernel_virt_base` | `KERNEL_VMA` (0xC0000000): 3 GiB user / 1 GiB kernel split |
+| `user_virt_limit`, `user_stack_top` | same as `kernel_virt_base` |
+| `user_text_default` | 0x08000000 (ELF load hint) |
+| `max_phys_pae` / `max_phys_nonpae` | hardware caps: 64 GiB (PAE), 4 GiB (32-bit PTE) |
+| `managed_end` | `min(E820 highest usable end, mode physical cap)` |
+| `direct_map_base` | physical base of the direct map (0) |
+| `direct_map_limit` | available window `kernel_virt_base - direct_map_base`; the live `mem_direct_map_size` is `min(managed_end, direct_map_limit)` |
+| `vmalloc_start` | `align_up(direct_map_base + direct_map_limit, paging granule)` |
+| `vmalloc_end` | `fixmap_start - 1` |
+| `fixmap_start` | top of the 32-bit space minus `fixmap_slots * PAGE_SIZE` |
+| `fixmap_end` | 0xFFFFFFFF |
+| `fixmap_slots` | kmap window size (16 pages) |
+| `dma_limit` | ISA DMA physical cap 16 MiB, used by buddy zone carving and metadata placement |
+| `dma_bounce_bytes` / `dma_bounce_pages` | bounce pool desired bytes / pages |
+| `max_order` | buddy `MAX_ORDER` (order 10 = 4 MiB max block) |
+
+The layout is computed at boot: the direct-map window is what remains of the
+3 GiB kernel half, vmalloc begins at the aligned end of that window, and
+fixmap sits at the top of the 32-bit address space. Named macros
+(`KERNEL_VMA`, `KERNEL_DIRECT_MAP_LIMIT`, `KERNEL_VMALLOC_BASE`,
+`KERNEL_FIXMAP_BASE`, `ISA_DMA_LIMIT`, `KMAP_SLOTS`, `MAX_ORDER`, ...) are
+compile-time defaults/aliases for the same values so hot paths and the boot
+page tables stay constant-folded.
+
+The buddy metadata is allocated dynamically from usable lowmem, preferring
+above `dma_limit` and never over the boot-protocol initramfs range. Metadata
+size is computed from the actual managed page count (`buddy_metadata_size`),
+and the 64 GiB PAE limit is checked against `max_phys_pae`.
+
+## 2. Physical memory and paging
+
+`mm/mminit.c` derives managed memory from the boot protocol E820 map. It
+reserves the complement of the usable regions (unlisted PCI/MMIO holes), E820
+reserved ranges and the initramfs handoff range, then hands the rest to the
+buddy allocator. `mem_detect_highest_end()` returns the top of usable RAM;
+`managed_end` is that value clamped by the paging-mode physical cap. The boot
+loader selects PAE (64-bit PTEs) from CPUID; 486 without PAE keeps the legacy
+two-level path and is limited to 4 GiB. The temporary boot identity map is
+dropped after the far jump.
+
+- **Address split:** kernel virtual base 0xC0000000 (3 GiB); user space below
+  it; user stack top at `KERNEL_VMA`; default user text at 0x08000000.
+- **Direct map:** covers physical RAM up to `min(managed_end, direct_map_limit)`
+  at `KERNEL_VMA + phys`. On Pentium+ CR4.PSE maps it with 2 MiB PAE pages or
+  4 MiB non-PAE pages above the first 16 MiB; the low 16 MiB and the tail stay
+  4 KiB. Kernel mappings are global (CR4.PGE). A kernel-stack guard page in a
+  huge direct-map page splits to 4 KiB on demand.
+- **Highmem:** physical RAM above the direct map is highmem. User pages and
+  COW prefer highmem; page tables, DMA buffers and kernel objects stay lowmem.
+- **NX:** on PAE CPUs with CPUID.80000001:EDX.NX, EFER.NXE is set and user
+  mappings that are not executable get PTE bit 63; ELF, mmap, stack, COW and
+  mprotect maintain it. Non-PAE has no NX.
+- **Kmap window:** `fixmap_start..fixmap_end` holds `fixmap_slots` 16 pages
+  (LIFO, interrupts disabled); `kmap_page()` returns the direct map for lowmem
+  and maps highmem pages into a slot. Blocking I/O uses a lowmem scratch page
+  and copies through the kmap window.
+
+## 3. Allocators
+
+- **Buddy:** `mm/buddy.c` has per-order free bitmaps, split/coalesce with the
+  buddy XOR relation, explicit DMA/lowmem/highmem zones (no cross-zone
+  coalescing), 16-bit per-page refcounts and block-order metadata.
+  `max_order` is 10 (4 MiB maximum single allocation). `page_alloc_user_page()`
+  prefers highmem; `page_alloc_flags()`/`page_alloc_dma()` cover lowmem/ISA DMA.
+- **Slab:** `mm/slab.c` provides small kernel objects over buddy pages.
+- **vmalloc/ioremap:** `mm/vmalloc.c` manages the vmalloc region
+  (`vmalloc_start..vmalloc_end`) for MMIO and kernel virtual mappings.
+  `ioremap()` maps physical pages; `iounmap()` unmaps them.
+- **ISA DMA bounce pool:** `mm/dma.c` carves `dma_bounce_pages` pages from the
+  DMA zone at `mm_init()` and shares them across DMA drivers. Floppy uses a
+  512-byte bounce slot; IDE/AHCI allocate own physically contiguous buffers.
+- **VMAs/page faults:** `mm/pagefault.c` handles demand allocation, COW,
+  write-protect, mlock and NX faults; `mm/vma.c` manages per-process regions.
+- **mlock:** `mlock`/`munlock` split VMAs, mark `VM_LOCKED` and fault pages
+  resident; `mlockall` supports `MCL_CURRENT`/`MCL_FUTURE`; `MAP_LOCKED`
+  populates on mmap. Fork clears locks/MCL_FUTURE; exec clears them. There is
+  no RLIMIT_MEMLOCK charging.
+
+## 4. Block-device page cache
+
+`driver/block/cache.c` is a 512-byte block LRU cache with dirty write-back.
+The number of cache entries is sized at boot from detected memory
+(`cache_init()`): about 0.5% of detected RAM in 512-byte entries, clamped to
+[128, 16384] entries (64 KiB..8 MiB). A 128 MiB machine therefore uses a
+1300-entry limit (~650 KiB) while larger machines scale up. Entries are
+allocated on demand (not preallocated), so an idle cache costs no pages.
+`cache_flush()` writes dirty entries; `cache_invalidate()` drops one entry.
+
+## 5. Swap
+
+`sys_swapon()` / `sys_swapoff()` (SYS_SWAPON 172 / SYS_SWAPOFF 173 in the
+x86 table) configure swap. Two backing types are supported:
+
+- **Partition-as-swap:** the argument is a device path (e.g. `/dev/hdb2`).
+  The swap signature (`SWAPSPACE2` at the end of the last page, Linux style)
+  is validated and the partition/block device is registered as the swap
+  store.
+- **File-as-swap:** the argument is a regular file path. The file must have
+  the swap signature; its blocks are used through the block-device cache.
+
+`mm/swap.c` implements one active swap area. A swap area must contain the
+`SWAPSPACE2` signature at the end of its last 4 KiB page (Linux-style). Each
+slot is a 4 KiB page stored through the block layer: partitions/devices use
+`bread`/`bwrite` at sector offsets, regular files use `fs_pread`/`fs_pwrite`
+(the same block cache). `swap_reclaim_one_page()` picks a private anonymous
+`VMA_MMAP` page with refcount 1, writes it to a free slot and replaces the
+PTE with a swap entry (non-present, type SWAP, slot index in bits 4..31);
+`swap_fault_in()` is called by the page-fault handler for non-present PTEs and
+restores the page (and frees the slot). `swapoff` refuses while slots are in
+use, otherwise releases the area. There is no swap cache or priority/eviction
+policy beyond the slot-bitmap allocator.
+
+## 6. Verification and limits
+
+- `mmtest` (kernel cmdline) runs order 0-10 split/coalesce, refcount, DMA,
+  highmem kmap nesting, above-4-GiB allocation/mapping, the 64 GiB metadata
+  size calculation, and randomized allocate/free with leak checks. It passed
+  on PAE at 128 MiB, 1/2/4/8 GiB and on 486 at 128 MiB/1 GiB; the 8 GiB run
+  allocated 7.5 MiB metadata dynamically.
+- `memstress` maps/touches 256 MiB and forks a 64 MiB COW region.
+- `mlocktest` verified mlock/munlock/unmapped ENOMEM/MAP_LOCKED/mlockall.
+- `swaptest` (kernel cmdline, runs after root mount): a prepared 1 MiB
+  `/swapfile` containing `SWAPSPACE2` was enabled through `swap_enable()`
+  (256 pages), a private anonymous page was evicted to slot 0 (used=1),
+  faulted back with content verified, and swap disabled cleanly. The same
+  path was verified with a Linux-swap primary partition `/dev/hdb1` on a
+  second disk (512 pages) — block swap enabled, page swapped/faulted back,
+  swapoff OK. Userland `swapon`/`swapoff` syscalls (452/453) wrap the same
+  functions.
+
+Known limits: no swap on non-anonymous/shared mappings; swap is single-area
+at a time; no swap cache; no memory reclaim shrinkers or tickless-style
+reclaim; initramfs is reserved, not unpacked/freed; no RLIMIT_AS/MEMLOCK
+charging; hardening items from the suggestions (gfp-style zone fallback, page
+owner tagging, allocation-site tracking, slab poisoning, compaction, NUMA,
+kmap debug tracking, memory hotplug) are not implemented yet. The `mm_layout`
+descriptor currently centralizes the region plan and named caps; the physical
+E820 metadata placement remains computed as before.

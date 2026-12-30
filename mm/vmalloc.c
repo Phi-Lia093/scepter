@@ -3,6 +3,7 @@
  * ============================================================================ */
 
 #include "mm/vmalloc.h"
+#include "mm/layout.h"
 #include "mm/mm.h"
 #include "mm/buddy.h"
 #include "paging.h"
@@ -14,11 +15,15 @@
  * Bitmap Management (Track allocated virtual pages)
  * ============================================================================ */
 
-/* Number of pages in vmalloc region: 128 MB / 4 KB = 32768 pages */
-#define VMALLOC_PAGES  (VMALLOC_SIZE / PAGE_SIZE)
+/* vmalloc window is derived from the runtime memory layout descriptor.  The
+ * static bitmap is sized for the worst-case window; the live page count uses
+ * the computed layout bounds. */
+#define VMALLOC_BASE_PAGE (mm_layout.vmalloc_start / PAGE_SIZE)
+#define VMALLOC_END_PAGE  (mm_layout.vmalloc_end / PAGE_SIZE)
+#define VMALLOC_PAGES     (VMALLOC_END_PAGE - VMALLOC_BASE_PAGE + 1u)
+#define VMALLOC_BITMAP_WORDS ((MM_VMALLOC_MAX_BYTES / PAGE_SIZE + 31u) / 32u)
 
-/* Bitmap: 32768 pages / 32 bits = 1024 uint32_t = 4 KB */
-static uint32_t vmalloc_bitmap[VMALLOC_PAGES / 32];
+static uint32_t vmalloc_bitmap[VMALLOC_BITMAP_WORDS];
 
 /* Statistics */
 static uint32_t vmalloc_used_page_count = 0;
@@ -80,7 +85,7 @@ static uintptr_t vmalloc_find_free(uint32_t num_pages)
             
             if (consecutive == num_pages) {
                 /* Found enough consecutive pages */
-                return VMALLOC_START + ((uintptr_t)start_page * PAGE_SIZE);
+                return VMALLOC_BASE_PAGE * PAGE_SIZE + ((uintptr_t)start_page * PAGE_SIZE);
             }
         } else {
             /* Used page, reset counter */
@@ -96,7 +101,7 @@ static uintptr_t vmalloc_find_free(uint32_t num_pages)
  */
 static void vmalloc_mark_used(uintptr_t virt_addr, uint32_t num_pages)
 {
-    uint32_t start_page = (virt_addr - VMALLOC_START) / PAGE_SIZE;
+    uint32_t start_page = (virt_addr / PAGE_SIZE) - VMALLOC_BASE_PAGE;
     
     for (uint32_t i = 0; i < num_pages; i++) {
         bitmap_set_bit(start_page + i);
@@ -110,7 +115,7 @@ static void vmalloc_mark_used(uintptr_t virt_addr, uint32_t num_pages)
  */
 static void vmalloc_mark_free(uintptr_t virt_addr, uint32_t num_pages)
 {
-    uint32_t start_page = (virt_addr - VMALLOC_START) / PAGE_SIZE;
+    uint32_t start_page = (virt_addr / PAGE_SIZE) - VMALLOC_BASE_PAGE;
     
     for (uint32_t i = 0; i < num_pages; i++) {
         bitmap_clear_bit(start_page + i);
@@ -173,8 +178,8 @@ void vmalloc_init(void)
     vmalloc_used_page_count = 0;
     
     printk("[VMALLOC] Region: 0x%08lx-0x%08lx (%u MB, %u pages)\n",
-           VMALLOC_START, VMALLOC_END, 
-           VMALLOC_SIZE / (1024 * 1024),
+           VMALLOC_BASE_PAGE * PAGE_SIZE, VMALLOC_END_PAGE * PAGE_SIZE + PAGE_SIZE - 1,
+           (VMALLOC_PAGES * PAGE_SIZE) / (1024 * 1024),
            VMALLOC_PAGES);
     printk("[VMALLOC] Initialized successfully\n");
 }

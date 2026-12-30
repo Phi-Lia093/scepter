@@ -128,75 +128,11 @@ IRQ dispatch table are described below in this document.
 
 ## 6. Memory management
 
-`mm/mminit.c` derives managed memory from the E820 map. It reserves the
-complement of the usable regions (including unlisted PCI/MMIO holes), E820
-reserved ranges and the hidden initramfs range, then hands the remainder to
-the buddy allocator. `mem_detect_highest_end()` extends the managed range to
-the top of usable RAM, not just to the direct-map ceiling. The boot loader
-selects PAE at CPUID detection; a 486 without PAE keeps the two-level path.
-Boot page tables initially map 1 GiB at 0xC0000000 (2 MiB of page tables for
-PAE, 1 MiB for legacy); the temporary identity map is dropped after the far
-jump.
+Physical memory, the runtime `mm_layout` address plan, the buddy/slab/vmalloc
+allocators, highmem, DMA bounce pools, the block-device cache sizing and the
+swap subsystem (`swapon`/`swapoff`, partition and file swap) are documented
+in [mem.md](mem.md).
 
-- **Address split:** kernel virtual base 0xC0000000 (3 GiB), user space up to
-  0xC0000000, user stack top at 0xC0000000; default user text at 0x08000000.
-- **Direct map:** up to 896 MiB of physical RAM (`KERNEL_DIRECT_MAP_LIMIT`).
-  The vmalloc region is reserved at 0xF8000000-0xFFBFFFFF and the fixmap
-  region starts at 0xFFC00000.
-- **PAE/highmem:** PAE is used when CPUID reports it (`paging_use_pae`); page
-  tables then use 64-bit entries and physical page addresses are 64-bit.
-  Non-PAE 486 systems keep 32-bit entries and are limited to physical RAM
-  below 4 GiB. Pages above the direct map are highmem. User pages and
-  page-fault/COW allocations prefer the highmem zone; page tables, DMA buffers
-  and kernel objects stay in lowmem.
-- **Kmap window:** `mm/highmem.c` provides a 16-slot fixmap window at
-  0xFFC00000. `kmap_page()` returns `PHYS_TO_VIRT()` for lowmem and otherwise
-  maps the page with interrupts disabled; mappings are LIFO and short-lived,
-  so blocking filesystem I/O is done through a lowmem scratch page before the
-  kmap copy. The window page table is preallocated during `mm_init()`.
-- **Real buddy allocator:** `mm/buddy.c` uses per-order free bitmaps,
-  split/coalesce with the buddy XOR relation, explicit DMA/lowmem/highmem
-  zones (no coalescing across zone boundaries), 16-bit per-page reference
-  counts and block-order metadata. `MAX_ORDER` is 10 (4 MiB maximum single
-  allocation). Allocations must be freed once as a block; the kernel stack,
-  task structure, user stacks, ELF loader, page fault handler and COW paths
-  were updated accordingly.
-- **Metadata:** the buddy bitmaps, order bytes and 16-bit refcounts are
-  dynamically allocated at boot from usable lowmem (preferably above the
-  16 MiB ISA DMA boundary, and never over the initramfs). Metadata is sized to
-  the actual page count; the kernel image itself stays small (about 3.6 MiB on
-  the tested build) and the DMA zone remains available. PAE supports the
-  64 GiB physical address limit; non-PAE CPUs cap at 4 GiB.
-- **Zones/flags:** `MEM_MAP` (pre-mapped direct-map lowmem), `MEM_PHY`
-  (physical lowmem for DMA/PTE use), `MEM_DMA` (physical below 16 MiB for ISA
-  DMA), and the highmem allocation path (`page_alloc_user_page()`).
-- **Allocators:** buddy page allocator, slab for small kernel objects,
-  `vmalloc`/`ioremap` for MMIO and vmalloc mappings, and per-process VMAs.
-  `mm/pagefault.c` handles lazy allocation, COW and write-protect faults.
-- **ISA DMA bounce pool:** 16 pages (64 KiB) are carved from the DMA zone at
-  `mm_init()` time and shared by DMA drivers. Floppy uses a 512-byte bounce
-  slot; IDE/AHCI allocate their own physically contiguous buffers.
-- **Verification:** the `mmtest` kernel command line runs order 0-10
-  split/coalesce checks, refcount, DMA, highmem kmap (including 8 nested
-  slots), above-4-GiB allocation/mapping, the computed 64 GiB metadata size,
-  and 8,000 randomized allocate/free operations with overlap and leak checks.
-  `memstress` in the userland test image maps/touches 256 MiB and forks a
-  64 MiB COW region. `mmtest` passed on PAE at 128 MiB, 1/2/4/8 GiB and on
-  486 at 128 MiB/1 GiB; the 8 GiB run allocated 7.5 MiB of metadata
-  dynamically and the 64 GiB span calculation reported about 52 MiB.
-  `memstress` passed on 486/1 GiB and PAE at 1/2 GiB. A focused userland test
-  (`mlocktest`) verified `mlock`/`munlock`, unmapped-range `ENOMEM`,
-  `MAP_LOCKED`, and `mlockall(MCL_CURRENT|MCL_FUTURE)`. The `devtest`
-  command line registers 64 extra block and 64 extra char devices and checks
-  root mount still succeeds; it passed.
-- **Memory locking:** `mlock`/`munlock` split VMAs at the requested boundaries,
-  mark `VM_LOCKED`, and `mlock` faults every page in the range. `mlockall`
-  supports `MCL_CURRENT` and `MCL_FUTURE`; future mappings and `MAP_LOCKED`
-  carry `VM_LOCKED`, and `MAP_LOCKED` populates its pages immediately. Fork
-  clears locks/`MCL_FUTURE` in the child and `exec` clears them in the
-  process. There is no swap/eviction and no RLIMIT_MEMLOCK charging.
-- **Memory limits:** no swap, no eviction. Initramfs is reserved in memory but
-  there is no unpacker yet.
 
 ## 7. Storage stack
 
@@ -371,7 +307,7 @@ sleep state or battery/thermal support.
 | CPU | 486+ detection (CPUID or AC probe), full basic/extended feature reporting, x87/MMX/SSE/SSE2 state and software x87 emulation, 3-slot TLS, GDT/TSS/IDT with #DF task gate, runtime PAE/legacy paging, NX/PSE/PGE, CR0.WP and SMEP/SMAP; see [cpu.md](cpu.md) | No 386 support, SMP, user threads, AVX/XSAVE support or MTRR write-combining; #AC remains detection-only |
 | Interrupts | PIC, local APIC, I/O APIC, ACPI MADT, MSI programming, PCI INTx/PIRQ, ISA IRQ/DMA ownership | No full AML `_PRT`, MSI-X or multi-CPU dispatch |
 | Timers | LAPIC timer (vector 0x70) / HPET timer 1 / PIT scheduler tick priority, PIT mode-2 latchable counter, RTC, HPET/TSC/PIT clocksource, clock_getres, interval timers; see [timer.md](timer.md) | No tickless idle, POSIX timer devices or SMP per-CPU tick distribution |
-| Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, mlock/mlockall | No swap; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB |
+| Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap with runtime layout, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, mlock/mlockall, RAM-sized block cache, swapon/swapoff (partition/file swap); see [mem.md](mem.md) | No reclaim shrinkers; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB |
 | Video | VGA text, stage-2 INT10 VBE, DISPI fallback, framebuffer console, `/dev/fb0` | No hardware-accelerated 2D/3D or multi-monitor |
 | Input | PS/2 keyboard/mouse, serial tty | No USB HID, touchpad or serial mouse |
 | Storage | IDE default (LBA48/LBA28, DMA/PIO), ATAPI CD (DMA, PIO fallback), AHCI unchanged, floppy A/B, MBR primary + extended/logical (scnd_id selectable), write-through cache | No SCSI, USB storage, GPT or other floppy formats |

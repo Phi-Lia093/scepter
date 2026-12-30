@@ -697,6 +697,50 @@ int mmu_user_lookup(struct task_struct *task, uintptr_t vaddr,
     }
 }
 
+int mmu_user_set_swap(struct task_struct *task, uintptr_t vaddr, uint32_t slot)
+{
+    uint64_t entry = PTE_SWAP_ENTRY(slot) | 0x4u; /* type=SWAP in bits 2-3 */
+
+    if (!task || !user_index_ok(vaddr))
+        return -1;
+    if (paging_use_pae) {
+        uint64_t *pte = user_pte64(task, vaddr);
+        if (!pte)
+            return -1;
+        *pte = entry;
+    } else {
+        uint32_t *pte = user_pte32(task, vaddr);
+        if (!pte)
+            return -1;
+        *pte = (uint32_t)entry;
+    }
+    invlpg(vaddr);
+    return 0;
+}
+
+int mmu_user_get_swap(struct task_struct *task, uintptr_t vaddr, uint32_t *slot)
+{
+    uint64_t v;
+
+    if (!task || !user_index_ok(vaddr) || !slot)
+        return 0;
+    if (paging_use_pae) {
+        uint64_t *pte = user_pte64(task, vaddr);
+        if (!pte)
+            return 0;
+        v = *pte;
+    } else {
+        uint32_t *pte = user_pte32(task, vaddr);
+        if (!pte)
+            return 0;
+        v = *pte;
+    }
+    if (!PTE_SWAP_IS_ENTRY((uint32_t)v))
+        return 0;
+    *slot = PTE_SWAP_SLOT(v);
+    return 1;
+}
+
 int mmu_user_update(struct task_struct *task, uintptr_t vaddr,
                     uint64_t phys, uint32_t flags)
 {

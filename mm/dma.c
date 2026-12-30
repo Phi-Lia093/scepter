@@ -13,6 +13,7 @@
  * ============================================================================ */
 
 #include "mm/dma.h"
+#include "mm/layout.h"
 #include "mm/buddy.h"
 #include "mm/mm.h"
 #include "mm/slab.h"
@@ -22,7 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define DMA_BOUNCE_PAGES 16
+#define DMA_BOUNCE_PAGES ((MM_DMA_BOUNCE_BYTES) / PAGE_SIZE)
 #define DMA_BOUNCE_SIZE  (DMA_BOUNCE_PAGES * PAGE_SIZE)
 
 static uint8_t *dma_pool;

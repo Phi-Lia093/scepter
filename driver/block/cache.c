@@ -1,6 +1,7 @@
 #include "driver/block/cache.h"
 #include "driver/driver.h"
 #include "mm/slab.h"
+#include "mm/mm.h"
 #include "lib/list.h"
 #include "lib/printk.h"
 #include <stdint.h>
@@ -28,6 +29,7 @@ typedef struct cache_entry {
 
 static LIST_HEAD(lru_list);
 static uint32_t num_entries = 0;
+static uint32_t cache_limit = CACHE_MAX_ENTRIES;
 static uint32_t stat_hits   = 0;
 static uint32_t stat_misses = 0;
 
@@ -95,14 +97,26 @@ static int evict_lru(void)
 
 void cache_init(void)
 {
+    uint64_t ram_mb;
+
     INIT_LIST_HEAD(&lru_list);
     num_entries = 0;
     stat_hits   = 0;
     stat_misses = 0;
 
-    printk("[CACHE] Initialized LRU cache: %d entries x %d bytes = %d KB\n",
-           CACHE_MAX_ENTRIES, CACHE_BLOCK_SIZE,
-           (CACHE_MAX_ENTRIES * CACHE_BLOCK_SIZE) / 1024);
+    /* Size the LRU cache from installed RAM: 0.5% of physical memory,
+     * clamped to [128, 16384] entries (64 KiB..8 MiB).  Entries are
+     * allocated on demand, so a large limit costs nothing until used. */
+    ram_mb = mem_total_kb / 1024u;
+    cache_limit = (uint32_t)((ram_mb * 1024u * 1024u) / 200u / CACHE_BLOCK_SIZE);
+    if (cache_limit < 128u)
+        cache_limit = 128u;
+    if (cache_limit > 16384u)
+        cache_limit = 16384u;
+
+    printk("[CACHE] Initialized LRU cache: max %u entries x %u bytes = %u KB "
+           "(RAM %u MB)\n", cache_limit, CACHE_BLOCK_SIZE,
+           (cache_limit * CACHE_BLOCK_SIZE) / 1024, (uint32_t)ram_mb);
 }
 
 int cache_lookup(int prim_id, int scnd_id, uint32_t offset, void *buf)
@@ -130,7 +144,7 @@ int cache_insert(int prim_id, int scnd_id, uint32_t offset, const void *data)
         return 0;
     }
 
-    if (num_entries >= CACHE_MAX_ENTRIES) {
+    if (num_entries >= cache_limit) {
         if (evict_lru() < 0)
             return -1;
     }

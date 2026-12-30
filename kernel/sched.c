@@ -488,6 +488,8 @@ void sched_init(void)
     INIT_LIST_HEAD(&kernel_task.children);
     INIT_LIST_HEAD(&kernel_task.sibling);
     INIT_LIST_HEAD(&kernel_task.files);
+    INIT_LIST_HEAD(&kernel_task.mm.vma_list);
+    init_task_mm(&kernel_task);
     init_waitqueue_head(&kernel_task.wait);
     
     kernel_task.next_fd = 3;

@@ -3,6 +3,7 @@
  * ============================================================================ */
 
 #include "mm/highmem.h"
+#include "mm/layout.h"
 #include "mm/mm.h"
 #include "paging.h"
 #include "cpu.h"

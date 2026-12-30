@@ -9,6 +9,7 @@
  * ============================================================================ */
 
 #include "mm/buddy.h"
+#include "mm/layout.h"
 #include "mm/slab.h"
 #include "mm/mm.h"
 #include "mm/vmalloc.h"
@@ -28,6 +29,43 @@ uint64_t mem_total_kb = 0;
 uintptr_t mem_first_free_phys = 0;
 uintptr_t mem_direct_map_size = 0;  /* Actual size of direct-mapped region */
 uint64_t mem_managed_end = 0;
+
+mm_layout_t mm_layout;
+
+void mm_layout_init(void)
+{
+    uintptr_t fixmap_size = (uintptr_t)MM_FIXMAP_SLOTS * MM_PAGE_SIZE;
+    uintptr_t align = PAGE_SIZE;
+    uintptr_t vstart;
+
+    mm_layout.kernel_virt_base = MM_KERNEL_VMA;
+    mm_layout.user_virt_limit = MM_KERNEL_VMA;
+    mm_layout.user_stack_top = MM_KERNEL_VMA;
+    mm_layout.user_text_default = MM_USER_TEXT_DEFAULT;
+    mm_layout.max_phys_pae = MM_PAE_PHYS_LIMIT;
+    mm_layout.max_phys_nonpae = MM_NONPAE_PHYS_LIMIT;
+    mm_layout.max_order = MM_MAX_ORDER;
+    mm_layout.fixmap_slots = MM_FIXMAP_SLOTS;
+    mm_layout.direct_map_base = 0;
+    /* Direct-map window: the part of the kernel half (0xC0000000..top)
+     * available for phys->virt, i.e. the first 896 MiB of the kernel half
+     * (0xC0000000-0xF7FFFFFF); the remaining 128 MiB is reserved for kernel
+     * dynamic mappings.  The live direct map is additionally clamped to
+     * discovered RAM in mm_init().
+     */
+    mm_layout.direct_map_limit = 0x38000000u;
+    mm_layout.fixmap_end = 0xFFFFFFFFu;
+    mm_layout.fixmap_start = (uintptr_t)(0xFFFF0000u);
+    vstart = mm_layout.kernel_virt_base + mm_layout.direct_map_limit;
+    vstart = (vstart + align - 1) & ~(uintptr_t)(align - 1);
+    mm_layout.vmalloc_start = vstart;
+    mm_layout.vmalloc_end = mm_layout.fixmap_start - 1u;
+    (void)fixmap_size;
+    mm_layout.dma_limit = MM_ISA_DMA_LIMIT;
+    mm_layout.dma_bounce_bytes = MM_DMA_BOUNCE_BYTES;
+    mm_layout.dma_bounce_pages = MM_DMA_BOUNCE_BYTES / MM_PAGE_SIZE;
+    mm_layout.managed_end = 0;
+}
 
 static int mm_cmdline_has(const char *needle)
 {
@@ -152,6 +190,7 @@ void mm_init(void)
     printk("[MM] Paging mode: %s\n",
            paging_use_pae ? "PAE (64-bit entries)"
                           : "legacy 2-level (32-bit entries)");
+    mm_layout_init();
     paging_enable_features();
 
     mem_total_kb = mem_detect_kb();
@@ -176,16 +215,16 @@ void mm_init(void)
     }
 
     /* Non-PAE page tables cannot address physical pages above 4 GiB. */
-    if (!paging_use_pae && mem_managed_end > 0x100000000ULL) {
-        mem_managed_end = 0x100000000ULL;
+    if (!paging_use_pae && mem_managed_end > mm_layout.max_phys_nonpae) {
+        mem_managed_end = mm_layout.max_phys_nonpae;
         printk("[MM] Non-PAE CPU: physical RAM above 4 GiB is not usable\n");
     }
 
     /* PAE max physical address is 64 GiB.  Keep the allocator span within
      * the metadata's page-index capacity as well. */
-    if (mem_managed_end > 0x1000000000ULL) {
-        printk("[MM] Physical RAM above 64 GiB (PAE limit) is ignored\n");
-        mem_managed_end = 0x1000000000ULL;
+    if (mem_managed_end > mm_layout.max_phys_pae) {
+        printk("[MM] Physical RAM above the PAE limit is ignored\n");
+        mem_managed_end = mm_layout.max_phys_pae;
     }
     {
         uint64_t max_end = (uint64_t)mem_first_free_phys +
@@ -209,8 +248,9 @@ void mm_init(void)
 
     /* The direct map is bounded by the 896 MiB direct-map window and by the
      * actual managed physical end. */
-    if (mem_managed_end > KERNEL_DIRECT_MAP_LIMIT)
-        mem_direct_map_size = KERNEL_DIRECT_MAP_LIMIT;
+    mm_layout.managed_end = mem_managed_end;
+    if (mem_managed_end > mm_layout.direct_map_limit)
+        mem_direct_map_size = mm_layout.direct_map_limit;
     else
         mem_direct_map_size = (uintptr_t)mem_managed_end;
     mem_direct_map_size &= ~(uintptr_t)0xFFF;
@@ -241,10 +281,11 @@ void mm_init(void)
     printk("[MM]   Kernel code:     0x%08lx-0x%08lx\n",
            (unsigned long)KERNEL_VMA, (unsigned long)((uintptr_t)kernel_end - 1));
     printk("[MM]   Vmalloc region:  0x%08lx-0x%08lx\n",
-           (unsigned long)KERNEL_VMALLOC_BASE, (unsigned long)KERNEL_VMALLOC_END);
+           (unsigned long)mm_layout.vmalloc_start,
+           (unsigned long)mm_layout.vmalloc_end);
     printk("[MM]   Fixmap kmap:     0x%08lx-0x%08lx\n",
-           (unsigned long)KERNEL_FIXMAP_BASE,
-           (unsigned long)(KERNEL_FIXMAP_BASE + 16 * PAGE_SIZE - 1));
+           (unsigned long)mm_layout.fixmap_start,
+           (unsigned long)mm_layout.fixmap_end);
 
     /* The buddy metadata is allocated dynamically from lowmem.  Keep it above
      * the 16 MiB ISA DMA boundary when possible, and never over the handoff
@@ -274,8 +315,8 @@ void mm_init(void)
         meta_end = has_initramfs ? initramfs_end : meta_min;
         if (meta_end > meta_max)
             meta_end = meta_max;
-        if (meta_min < 0x1000000ULL)
-            meta_min = 0x1000000ULL;
+        if (meta_min < mm_layout.dma_limit)
+            meta_min = mm_layout.dma_limit;
         if (meta_end > meta_min)
             meta_min = meta_end;
         if (mm_find_usable_range(meta_min, metadata_bytes, meta_max,

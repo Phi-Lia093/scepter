@@ -3,6 +3,7 @@
  * ============================================================================ */
 
 #include "mm/pagefault.h"
+#include "mm/swap.h"
 #include "mm/vma.h"
 #include "paging.h"
 #include "mm/buddy.h"
@@ -313,8 +314,10 @@ void page_fault_handler(uint32_t error_code, uint32_t fault_addr)
         return;
     }
     
-    /* If page is not present, allocate it */
+    /* If page is not present, fault a swap entry back in or allocate it */
     if (!(error_code & PF_PRESENT)) {
+        if (swap_fault_in(fault_addr))
+            return;
         if (allocate_page(task, fault_addr, vma) < 0) {
             printk("[PAGEFAULT] Out of memory\n");
             kill_current(fault_addr, error_code);
