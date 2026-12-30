@@ -100,18 +100,19 @@ media/installer work is deferred as requested.**
   stores primary and logical partitions dynamically per disk; `scnd_id`
   selects primary 1-4 or logical 5-255 and one partition block device per disk
   exposes all of them.
-- The boot volume is a small filesystem (`bootfs`, type 0xDA) with exactly two
-  files, `bcb` and `kernel.img` (8 MiB fixed-size kernel image).  It is
-  mountable as `bootvol`; existing files can be overwritten in place for
-  self-kernel-update, but creating/deleting files, creating directories and
-  any size change are denied.  The boot sequence uses one kernel image: no
+- The boot volume is a small filesystem (`bootfs`, type 0xDA) with fixed
+  files `bcb`, `kernel.img` (8 MiB fixed-size kernel image) and `initrd.img`
+  (4 MiB fixed-size initramfs extent, read/write in place).  It is mountable
+  as `bootvol`; existing files can be overwritten in place for self-update,
+  but creating/deleting files, creating directories and any size change are
+  denied.  The boot sequence uses one kernel image: no
   A/B slots or previous-good fallback; any validation/load error is a boot
   failure.  The BCB (v2) records kernel length/CRC, command line, root
   fallback and boot flags.
-- `tools/mkimage.py` builds the bootfs image and `tools/bootctl.py` installs
-  a new `kernel.img` (updating the BCB generation/CRC) or validates the boot
-  volume.  The hidden initramfs hand-off area is preserved but is not exposed
-  as a bootfs file.
+- `tools/mkimage.py` builds the bootfs image (including `initrd.img`) and
+  `tools/bootctl.py` installs a new `kernel.img`/`initrd.img`, reads or
+  writes the initrd copy (`--read-initrd`, `--write-initrd`), updating the
+  BCB generation/CRC, or validates the boot volume.
 - Deferred (as requested): USB mass storage, El Torito, floppy/CD install
   boot media, installer/rescue media, and a userland self-update command.
   FAT write support including FSInfo/timestamps/read-only attributes,

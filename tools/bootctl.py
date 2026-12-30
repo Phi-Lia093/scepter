@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Host-side Scepter boot manager for the boot volume filesystem.
 
-The boot volume (MBR type 0xDA) is a small filesystem with exactly two files,
-"bcb" and "kernel.img".  There is one kernel image and no A/B slot; a failed
-boot is a boot error.
+The boot volume (MBR type 0xDA) is a small filesystem with three fixed files:
+"bcb", "kernel.img" and "initrd.img".  There is one kernel image and no A/B
+slot; a failed boot is a boot error.
 
   show       print the bootfs files and the Boot Control Block
-  install    write KERNEL (and optional initramfs), update bcb and its
-             generation after validating the ELF header and CRC
+  install    write KERNEL (and optional initramfs into initrd.img), update bcb
+             and its generation after validating the ELF header and CRC
   validate   verify the bootfs, bcb CRC and kernel CRC
   set-flag   set the bcb boot_flags word (test helper)
 """
@@ -44,21 +44,22 @@ def _read_bcb(image: Path) -> bytearray:
 
 def _write_kernel(image: Path, kernel: bytes, initramfs: bytes) -> None:
     files = _bootfs_files(image)
-    if "kernel.img" not in files:
-        raise SystemExit("boot volume has no kernel.img file")
+    if "kernel.img" not in files or "initrd.img" not in files:
+        raise SystemExit("boot volume is missing kernel.img or initrd.img")
     start, capacity = files["kernel.img"]
     if len(kernel) > capacity:
         raise SystemExit(
             f"kernel is {len(kernel)} bytes; kernel.img capacity is {capacity}")
-    if initramfs and (mkimage.BOOTFS_INITRAMFS_SECTOR * mkimage.SECTOR +
-                      len(initramfs) > mkimage.PART1_SECTORS * mkimage.SECTOR):
-        raise SystemExit("initramfs does not fit in the boot volume")
+    istart, icapacity = files["initrd.img"]
+    if len(initramfs) > icapacity:
+        raise SystemExit(
+            f"initramfs is {len(initramfs)} bytes; initrd.img capacity is "
+            f"{icapacity}")
     with image.open("r+b") as f:
         f.seek((mkimage.PART1_START + start) * mkimage.SECTOR)
         f.write(kernel)
         if initramfs:
-            f.seek((mkimage.PART1_START +
-                    mkimage.BOOTFS_INITRAMFS_SECTOR) * mkimage.SECTOR)
+            f.seek((mkimage.PART1_START + istart) * mkimage.SECTOR)
             f.write(initramfs)
 
 
@@ -98,9 +99,19 @@ def install(args) -> None:
         initramfs_bytes = initramfs
     else:
         initramfs_bytes = b""
-    new_bcb = mkimage._build_control_block(
+    # The BCB initramfs offset points at the initrd.img extent (or 0 = none).
+    files = _bootfs_files(args.image)
+    istart, _icap = files["initrd.img"]
+    new_bcb = bytearray(mkimage._build_control_block(
         kernel, cmdline.encode("ascii"), initramfs_bytes, flags,
-        root_partition, generation + 1)
+        root_partition, generation + 1))
+    struct.pack_into("<I", new_bcb, mkimage.BCB_INITRAMFS_OFFSET,
+                     istart * mkimage.SECTOR if initramfs_bytes else 0)
+    # recompute the bcb CRC after patching the initramfs offset
+    struct.pack_into("<I", new_bcb, mkimage.BCB_CRC_OFFSET, 0)
+    struct.pack_into("<I", new_bcb, mkimage.BCB_CRC_OFFSET,
+                     zlib.crc32(new_bcb) & 0xFFFFFFFF)
+    new_bcb = bytes(new_bcb)
     mkimage.write_control_block(args.image, mkimage.PART1_START, new_bcb)
     # Validate the result before reporting success.
     if validate(args) != 0:
@@ -121,7 +132,7 @@ def validate(args) -> int:
     print("bootfs files: " + ", ".join(
         f"{name}@+0x{start * mkimage.SECTOR:x}({size} bytes)"
         for name, (start, size) in files.items()))
-    for required in ("bcb", "kernel.img"):
+    for required in ("bcb", "kernel.img", "initrd.img"):
         if required not in files:
             print(f"bootfs: missing {required}")
             ok = False
@@ -172,7 +183,12 @@ def main() -> int:
     ap.add_argument("--install", type=Path, default=None, metavar="KERNEL",
                     help="replace kernel.img with KERNEL and update bcb")
     ap.add_argument("--initramfs", type=Path, default=None,
-                    help="optional raw initramfs to store after kernel.img")
+                    help="optional raw initramfs to store in initrd.img")
+    ap.add_argument("--read-initrd", type=Path, default=None,
+                    help="copy the initrd.img extent content to this file")
+    ap.add_argument("--write-initrd", type=Path, default=None,
+                    help="write this raw initramfs into initrd.img (in place) "
+                         "and update the BCB initramfs fields")
     ap.add_argument("--cmdline", default=None,
                     help="new kernel command line (default: keep existing)")
     ap.add_argument("--validate", action="store_true",
@@ -183,6 +199,33 @@ def main() -> int:
 
     if args.install is not None:
         install(args)
+    if args.read_initrd is not None:
+        data = _read_boot_file(args.image, "initrd.img")
+        args.read_initrd.write_bytes(data)
+        print(f"read {len(data)} bytes from initrd.img")
+    if args.write_initrd is not None:
+        data = args.write_initrd.read_bytes()
+        files = _bootfs_files(args.image)
+        if "initrd.img" not in files:
+            raise SystemExit("boot volume has no initrd.img file")
+        istart, icap = files["initrd.img"]
+        if len(data) > icap:
+            raise SystemExit(
+                f"initramfs is {len(data)} bytes; initrd.img capacity is {icap}")
+        with args.image.open("r+b") as f:
+            f.seek((mkimage.PART1_START + istart) * mkimage.SECTOR)
+            f.write(data)
+        bcb = bytearray(_read_bcb(args.image))
+        struct.pack_into("<I", bcb, mkimage.BCB_INITRAMFS_OFFSET,
+                         istart * mkimage.SECTOR)
+        struct.pack_into("<I", bcb, mkimage.BCB_INITRAMFS_SIZE, len(data))
+        struct.pack_into("<I", bcb, mkimage.BCB_INITRAMFS_CRC,
+                         zlib.crc32(data) & 0xFFFFFFFF)
+        struct.pack_into("<I", bcb, mkimage.BCB_CRC_OFFSET, 0)
+        struct.pack_into("<I", bcb, mkimage.BCB_CRC_OFFSET,
+                         zlib.crc32(bcb) & 0xFFFFFFFF)
+        mkimage.write_control_block(args.image, mkimage.PART1_START, bytes(bcb))
+        print(f"wrote {len(data)} bytes to initrd.img")
     if args.set_flag is not None:
         mkimage.set_bcb_flags(args.image, mkimage.PART1_START, args.set_flag)
         print(f"boot_flags set to 0x{args.set_flag:x} in {args.image}")

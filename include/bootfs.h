@@ -7,30 +7,31 @@
  * Scepter boot volume filesystem ("bootvol")
  *
  * The boot volume is an MBR partition of type 0xDA.  Its first sector is this
- * superblock; it describes exactly two fixed files:
+ * superblock; it describes fixed-size files:
  *
  *   bcb         4 KiB Boot Control Block (see boot_control_block.h)
  *   kernel.img   8 MiB kernel image area (actual ELF length + CRC in the BCB)
+ *   initrd.img   4 MiB initramfs image area (gzip-cpio blob)
  *
- * The kernel can mount this filesystem to replace kernel.img and update the
- * bcb file.  Existing files can be overwritten within their fixed size, but
- * the filesystem denies file creation/deletion, directory creation and any
- * size change.  A hidden initramfs area (not exposed as a file) follows
- * kernel.img for the compatibility boot hand-off.
+ * The kernel can mount this filesystem to replace kernel.img, update the
+ * bcb file, and read/write initrd.img in place (for self-update).  Existing
+ * files can be overwritten within their fixed size, but the filesystem
+ * denies file creation/deletion, directory creation and any size change.
  * ========================================================================== */
 
 #define BOOTFS_MAGIC        0x31464253U   /* "SBF1" */
 #define BOOTFS_VERSION      1U
 #define BOOTFS_BLOCK_SIZE   512U
 #define BOOTFS_SUPER_SECTORS 1U
-#define BOOTFS_MAX_FILES    2U
+#define BOOTFS_MAX_FILES    3U
 #define BOOTFS_NAME_LEN     16U
 
 #define BOOTFS_BCB_SECTOR       8U        /* byte 0x1000 */
 #define BOOTFS_BCB_SIZE         4096U
 #define BOOTFS_KERNEL_SECTOR    16U       /* byte 0x2000 */
 #define BOOTFS_KERNEL_CAPACITY  (8U * 1024U * 1024U)
-#define BOOTFS_INITRAMFS_SECTOR 0x4080U   /* byte 0x810000 */
+#define BOOTFS_INITRAMFS_SECTOR 0x04080U  /* byte 0x810000, initrd.img extent */
+#define BOOTFS_INITRAMFS_CAPACITY (4U * 1024U * 1024U)
 #define BOOTFS_TOTAL_SECTORS    32768U    /* 16 MiB boot volume */
 
 typedef struct __attribute__((packed)) {

@@ -8,10 +8,12 @@
  * data segments.
  *
  * The boot volume is an MBR partition of type 0xDA created by
- * tools/mkimage.py.  It contains the bootfs superblock and exactly two
- * files: "bcb" (4 KiB Boot Control Block) and "kernel.img".  There is a
- * single kernel image and no A/B slot or fallback; any failure is a boot
- * error.  A hidden initramfs area may follow kernel.img for the boot hand-off.
+ * tools/mkimage.py.  It contains the bootfs superblock and three fixed
+ * files: "bcb" (4 KiB Boot Control Block), "kernel.img" and "initrd.img"
+ * (the gzip-cpio initramfs image extent).  There is a single kernel image
+ * and no A/B slot or fallback; any failure is a boot error.  The optional
+ * initramfs is loaded from its initrd.img extent using the BCB initramfs
+ * offset/size/CRC.
  *
  * Memory use (all below 1 MiB unless noted):
  *     0x04000  bootfs superblock (512 bytes)
@@ -1043,6 +1045,7 @@ static void __attribute__((noreturn)) bootfs_try_boot(boot_info_t *bi)
     boot_control_block_t *bcb = (boot_control_block_t *)SCRATCH_ADDR;
     bootfs_file_t *bcb_file = NULL;
     bootfs_file_t *kernel_file = NULL;
+    bootfs_file_t *initrd_file = NULL;
     u32 part_lba = 0, part_sectors = 0, part_num = 0;
     int i, part_found = 0;
     u32 saved, crc, ncmd;
@@ -1085,11 +1088,13 @@ static void __attribute__((noreturn)) bootfs_try_boot(boot_info_t *bi)
             bcb_file = f;
         else if (bootfs_name_eq(f->name, "kernel.img"))
             kernel_file = f;
+        else if (bootfs_name_eq(f->name, "initrd.img"))
+            initrd_file = f;
         else
             fatal("boot failure: unexpected boot volume file");
     }
     if (!bcb_file || !kernel_file)
-        fatal("boot failure: boot volume is missing bcb or kernel.img");
+        fatal("boot failure: boot volume is missing bcb, kernel.img or initrd.img");
     if (bcb_file->size < BOOT_CONTROL_BLOCK_SIZE)
         fatal("boot failure: bcb file is too small");
 
@@ -1145,7 +1150,7 @@ static void __attribute__((noreturn)) bootfs_try_boot(boot_info_t *bi)
     serial_puthex8((u8)bi->e820_count);
     serial_puts("\n");
 
-    serial_puts("stage2: boot volume valid (bcb + kernel.img), kernel size 0x");
+    serial_puts("stage2: boot volume valid (bcb + kernel.img + initrd.img), kernel size 0x");
     {
         char tmp[9];
         static const char hex[] = "0123456789abcdef";

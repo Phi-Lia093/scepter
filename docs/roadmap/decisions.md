@@ -46,8 +46,8 @@
    - Replace the FAT16 boot path with a raw Scepter boot volume and fixed Boot
      Control Block.
    - Phase 5.2 superseded the original A/B kernel slots: the boot volume is
-     now a `bootfs` filesystem with exactly two files, `bcb` and a single
-     `kernel.img`.  There is no slot/fallback policy; a failed validation or
+     now a `bootfs` filesystem with fixed files `bcb`, `kernel.img` and
+     `initrd.img`.  There is no slot/fallback policy; a failed validation or
      load is a boot error.
    - Keep the root filesystem separate from the boot volume. The root remains
      ext2 for now; later root/media filesystems are separate work.

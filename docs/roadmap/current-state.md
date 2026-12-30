@@ -267,7 +267,9 @@
   of bootvol restrictions and in-place bcb/kernel writes.  IDE remains the
   default disk; AHCI is unchanged.
 - The boot volume is now a `bootfs` filesystem (`include/bootfs.h`) with
-  exactly two files, `bcb` and a single fixed-size `kernel.img`.  The
+  fixed files `bcb`, `kernel.img` and `initrd.img` (the initramfs is the
+  regular in-place read/write `initrd.img` extent with a fixed 4 MiB
+  capacity).  The
   bootloader validates the bootfs superblock, BCB v2 CRC, kernel CRC and ELF,
   then boots; there are no A/B slots or retry/fallback images and an error is
   reported as a boot failure.  `bootvol` lets the kernel/userland mount the

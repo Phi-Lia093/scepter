@@ -9,10 +9,12 @@ Disk layout (MBR):
                           +0x0000  bootfs superblock (one 512-byte sector)
                           +0x1000  bcb file (4 KiB Boot Control Block)
                           +0x2000  kernel.img (8 MiB fixed-size file)
-                          +0x810000 hidden initramfs area (not a file)
+                          +0x810000 initrd.img file (4 MiB fixed capacity)
     partition 2         ext2 root filesystem
 
-The boot volume exposes exactly two files, "bcb" and "kernel.img".  There is
+The boot volume exposes exactly three files, "bcb", "kernel.img" and
+"initrd.img" (the last is a regular read/write extent for the gzip-cpio
+initramfs image).  There is
 a single kernel image and no A/B slot; a booting error is a boot failure.
 Stage 2 validates the bootfs superblock, the BCB CRC, the kernel CRC and then
 loads the ELF32 kernel.  There is no FAT16 boot path.
@@ -46,7 +48,7 @@ MAX_STAGE1_BYTES = 446                           # before the partition table
 BOOTFS_MAGIC = 0x31464253                       # "SBF1"
 BOOTFS_VERSION = 1
 BOOTFS_BLOCK_SIZE = SECTOR
-BOOTFS_MAX_FILES = 2
+BOOTFS_MAX_FILES = 3
 BOOTFS_NAME_LEN = 16
 BOOTFS_FILE_ENTRY_SIZE = 32
 BOOTFS_FILES_OFFSET = 32
@@ -55,6 +57,7 @@ BOOTFS_BCB_SIZE = 4096
 BOOTFS_KERNEL_SECTOR = 16
 BOOTFS_KERNEL_CAPACITY = 8 * 1024 * 1024
 BOOTFS_INITRAMFS_SECTOR = 0x4080                 # byte 0x810000
+BOOTFS_INITRAMFS_CAPACITY = 4 * 1024 * 1024
 BOOTFS_TOTAL_SECTORS = PART1_SECTORS
 
 # Boot Control Block v2 constants (include/boot_control_block.h).
@@ -225,9 +228,8 @@ def _build_boot_volume(kernel_bytes: bytes, cmdline: bytes,
             f"kernel is {len(kernel_bytes)} bytes; kernel.img is limited to "
             f"{BOOTFS_KERNEL_CAPACITY} bytes")
     initramfs_offset = BOOTFS_INITRAMFS_SECTOR * SECTOR
-    if initramfs_bytes and (initramfs_offset + len(initramfs_bytes) >
-                            PART1_SECTORS * SECTOR):
-        raise SystemExit("initramfs does not fit in the boot volume")
+    if len(initramfs_bytes) > BOOTFS_INITRAMFS_CAPACITY:
+        raise SystemExit("initramfs does not fit in the 4 MiB initrd.img file")
 
     raw = bytearray(PART1_SECTORS * SECTOR)
     super_block = bytearray(BOOTFS_BLOCK_SIZE)
@@ -236,7 +238,8 @@ def _build_boot_volume(kernel_bytes: bytes, cmdline: bytes,
                      BOOTFS_TOTAL_SECTORS, BOOTFS_MAX_FILES)
     for i, (name, start, size) in enumerate((
             ("bcb", BOOTFS_BCB_SECTOR, BOOTFS_BCB_SIZE),
-            ("kernel.img", BOOTFS_KERNEL_SECTOR, BOOTFS_KERNEL_CAPACITY))):
+            ("kernel.img", BOOTFS_KERNEL_SECTOR, BOOTFS_KERNEL_CAPACITY),
+            ("initrd.img", BOOTFS_INITRAMFS_SECTOR, BOOTFS_INITRAMFS_CAPACITY))):
         struct.pack_into(
             "<16s4I", super_block,
             BOOTFS_FILES_OFFSET + i * BOOTFS_FILE_ENTRY_SIZE,
@@ -313,7 +316,7 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
     print(f"  stage1         : {len(stage1_bytes)} bytes")
     print(f"  stage2         : {len(stage2_bytes)} bytes")
     print(f"  boot volume    : LBA {PART1_START}..{PART1_START + PART1_SECTORS - 1} "
-          f"(16 MiB bootfs: bcb + kernel.img, kernel = {len(kernel_bytes)} bytes)")
+          f"(16 MiB bootfs: bcb + kernel.img + initrd.img, kernel = {len(kernel_bytes)} bytes)")
     if cmdline:
         print(f"  boot cmdline   : {cmdline!r}")
     if initramfs_bytes:

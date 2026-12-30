@@ -1,9 +1,12 @@
 /* ============================================================================
  * Boot volume filesystem ("bootvol") - VFS integration
  *
- * The boot volume has exactly two fixed files, bcb and kernel.img.  Existing
- * files may be overwritten within their fixed size (self-kernel-update), but
- * the driver refuses creation, deletion, directories and any size change.
+ * The boot volume has fixed files bcb, kernel.img and initrd.img.  Existing
+ * files may be overwritten within their fixed size (self-update), but the
+ * driver refuses creation, deletion, directories and any size change.
+ * initrd.img is a regular in-place read/write file (the current gzip-cpio
+ * initramfs image); bcb and kernel.img are likewise overwritable only inside
+ * their fixed capacities.
  * ============================================================================ */
 
 #include "fs/bootvol.h"
@@ -24,6 +27,7 @@ typedef struct {
     bootfs_file_t files[BOOTFS_MAX_FILES];
     int bcb_idx;
     int kernel_idx;
+    int initrd_idx;
 } bootvol_fs_t;
 
 typedef struct {
@@ -78,7 +82,7 @@ static int bootvol_mount(int dev_id, int part_id, void **out)
     uint8_t sector[BOOTFS_BLOCK_SIZE];
     bootfs_super_t *sup = (bootfs_super_t *)sector;
     bootvol_fs_t *fs;
-    int bcb = -1, kernel = -1;
+    int bcb = -1, kernel = -1, initrd = -1;
 
     if (!out)
         return -1;
@@ -101,10 +105,12 @@ static int bootvol_mount(int dev_id, int part_id, void **out)
             bcb = i;
         else if (bootvol_name_eq(f->name, "kernel.img"))
             kernel = i;
+        else if (bootvol_name_eq(f->name, "initrd.img"))
+            initrd = i;
         else
             return -1;
     }
-    if (bcb < 0 || kernel < 0)
+    if (bcb < 0 || kernel < 0 || initrd < 0)
         return -1;
     if (sup->files[bcb].size < BOOT_CONTROL_BLOCK_SIZE)
         return -1;
@@ -118,6 +124,7 @@ static int bootvol_mount(int dev_id, int part_id, void **out)
     fs->total_sectors = sup->total_sectors;
     fs->bcb_idx = bcb;
     fs->kernel_idx = kernel;
+    fs->initrd_idx = initrd;
     for (int i = 0; i < (int)BOOTFS_MAX_FILES; i++)
         fs->files[i] = sup->files[i];
     *out = fs;
@@ -144,6 +151,8 @@ static int bootvol_lookup(bootvol_fs_t *fs, const char *path)
         return fs->bcb_idx;
     if (strcmp(path, "kernel.img") == 0)
         return fs->kernel_idx;
+    if (strcmp(path, "initrd.img") == 0)
+        return fs->initrd_idx;
     return -1;
 }
 
@@ -355,9 +364,18 @@ static int bootvol_vfs_readdir(void *file_private, dirent_t *dirent)
         return -1;
     if (file->dir_index >= BOOTFS_MAX_FILES)
         return 0;
-    int idx = (file->dir_index == 0) ? file->fs->bcb_idx
-                                     : file->fs->kernel_idx;
-    const char *name = (idx == file->fs->bcb_idx) ? "bcb" : "kernel.img";
+    int idx;
+    const char *name;
+    if (file->dir_index == 0) {
+        idx = file->fs->bcb_idx;
+        name = "bcb";
+    } else if (file->dir_index == 1) {
+        idx = file->fs->kernel_idx;
+        name = "kernel.img";
+    } else {
+        idx = file->fs->initrd_idx;
+        name = "initrd.img";
+    }
     memset(dirent, 0, sizeof(*dirent));
     strncpy(dirent->name, name, sizeof(dirent->name) - 1);
     dirent->type = DT_REG;

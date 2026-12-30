@@ -29,7 +29,7 @@ Milestone 1 is complete under its exit criteria:
 - Static and dynamic musl binaries run; `/lib/ld-musl-i386.so.1` and
   `libc.so` load from `/lib`; `dlopen`/`dlsym`/`dlclose` work.
 - The boot volume was later simplified (phase 5.2) to a `bootfs` filesystem
-  with exactly two files, `bcb` and a single `kernel.img`; there are no A/B
+  with fixed files `bcb`, `kernel.img` and `initrd.img`; there are no A/B
   slots or fallback images and a boot error is a boot failure.  `bootvol`
   lets the running system update kernel.img/bcb in place while denying
   creation, deletion and size changes.  `tools/bootctl.py` is the host-side

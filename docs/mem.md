@@ -130,7 +130,10 @@ policy beyond the slot-bitmap allocator.
 ## 6. Initramfs (initial root)
 
 The boot loader hands a gzip-compressed newc cpio archive to the kernel as the
-initramfs (`boot_info.initramfs_addr/size`). `lib/gzip.c` implements a small
+initramfs (`boot_info.initramfs_addr/size`).  On disk the archive is the
+`initrd.img` file of the boot volume (`bootfs`), a fixed 4 MiB extent exposed
+as a normal read/write file by the `bootvol` driver; the BCB records the
+active initramfs offset/size/CRC (see [drivers.md](drivers.md), bootvol). `lib/gzip.c` implements a small
 RFC1951/1952 gzip/DEFLATE decompressor (stored, fixed and dynamic Huffman
 blocks); the compressed format is dispatched through a small table so other
 codecs can be added later. `fs/initramfs.c` parses the newc cpio archive and

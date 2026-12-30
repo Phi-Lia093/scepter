@@ -14,7 +14,7 @@ The boot path is:
 1. `boot/stage1.S` loads stage 2 from the boot volume's MBR partition.
 2. `boot/stage2.c` reads the MBR, finds the `bootfs` partition (type `0xDA`),
    validates the bootfs superblock, BCB v2, `kernel.img` size/CRC and the ELF,
-   and optionally loads the hidden initramfs. A failure is fatal and prints
+   and optionally loads the initramfs from the `initrd.img` extent. A failure is fatal and prints
    `BOOT ERROR: boot failure: ...`; there are no A/B slots or previous-good
    images.
 3. Stage 2 collects memory information, selects a VBE mode and fills the
@@ -232,15 +232,18 @@ so `mount /dev/hda1 /mnt` mounts the bootfs volume as `bootvol`.
 | minix3 | read/write | Hard links, symlinks, metadata operations |
 | FAT12/16/32 | read/write | 8.3 + VFAT LFN, create/delete/rename, FSInfo, DOS timestamps, read-only attribute, chmod/utime; no exFAT |
 | ISO9660 | read-only | Basic PVD, multi-block directories; no Joliet/Rock Ridge/multi-extent |
-| bootvol (`bootfs`) | in-place write only | Exactly `bcb` and `kernel.img`; creation/deletion/mkdir/size changes denied |
+| bootvol (`bootfs`) | in-place write only | Fixed files `bcb`, `kernel.img`, `initrd.img`; `initrd.img` is read/write in place; creation/deletion/mkdir/size changes denied |
 | devfs | pseudo | Device nodes |
 | procfs | pseudo | `/proc/version`, `uptime`, `meminfo`, `cpuinfo`, `loadavg`, `stat`, `tasks`, `mounts` |
 | tmpfs | pseudo/read-write | In-memory files under `/tmp` |
 
 The boot volume is a separate `bootfs` (MBR type `0xDA`) partition with a
-superblock and fixed `bcb`/`kernel.img` extents. The kernel's `bootvol` driver
-mounts it (probeable, no label/UUID) and permits in-place writes for
-self-update; the hidden initramfs is not exposed as a file.
+superblock and fixed `bcb`, `kernel.img` and `initrd.img` extents. The
+kernel's `bootvol` driver mounts it (probeable, no label/UUID) and permits
+in-place writes for self-update; `initrd.img` is a normal bootfs file that
+can be opened, read and overwritten in place (its 4 MiB capacity is fixed
+and its content is the gzip-cpio initramfs image; the BCB's initramfs
+offset/size/CRC select the active image in that extent).
 
 ## 8. Video, console and input
 

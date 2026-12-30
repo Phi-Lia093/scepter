@@ -82,8 +82,9 @@ paused; `--no-build` boots the existing `scepter.img`.
 
 The kernel command line is stored in the `bcb` file of the boot volume
 filesystem.  `--cmdline` writes it; `--serial-console` is shorthand for
-`console=ttyS0`.  A raw initramfs can be stored in the boot volume's hidden
-area after `kernel.img` with `--initramfs`:
+`console=ttyS0`.  A raw initramfs can be stored in the boot volume's
+`initrd.img` file extent with `--initramfs` (it is readable/writable in place
+through `/mnt/initrd.img` when the volume is mounted as `bootvol`):
 
 ```text
 python tools/scepter.py run --cmdline "console=ttyS0"
@@ -139,7 +140,7 @@ volume and ext2 are written directly by the Python image builder.
 | --- | --- |
 | LBA 0 | MBR: stage 1 boot sector + partition table |
 | LBA 1..32 | stage 2 (raw, loaded by stage 1) |
-| partition 1, LBA 2048..34815 | boot volume, type `0xDA`, 16 MiB `bootfs`: `bcb` and `kernel.img` |
+| partition 1, LBA 2048..34815 | boot volume, type `0xDA`, 16 MiB `bootfs`: `bcb`, `kernel.img` and `initrd.img` |
 | partition 2, LBA 34816..end | ext2 root filesystem: `/init`, `/bin/*`, … |
 
 Boot sequence:
@@ -150,7 +151,7 @@ Boot sequence:
 3. Stage 2 (16-bit code, compiled with `clang -m16`) enables A20 and switches
    the data segments to flat 4 GiB "unreal mode" limits so 32-bit pointers can
    reach extended memory.  It reads the MBR, finds the `0xDA` boot volume,
-   reads the bootfs superblock and its two files (`bcb`, `kernel.img`),
+   reads the bootfs superblock and its three files (`bcb`, `kernel.img`, `initrd.img`),
    validates the BCB CRC, checks the kernel CRC32, loads the ELF32 segments,
    then loads and CRC-checks the optional initramfs.  There is one kernel
    image and no A/B fallback; any error is reported as a boot failure.
@@ -254,14 +255,15 @@ of the normal tree and the `arch_*` API prefix was removed (for example
 ## Notes
 
 * The boot loader is tied to this disk layout: an MBR with a type-`0xDA` 16 MiB
-  boot volume formatted as `bootfs` with exactly two files, `bcb` and
-  `kernel.img`.  There is a single kernel image and no A/B rollback; a
+  boot volume formatted as `bootfs` with fixed files `bcb`, `kernel.img` and
+  `initrd.img`.  There is a single kernel image and no A/B rollback; a
   validation or load error is a boot failure.  Stage 2 verifies the BCB and
   kernel CRCs and fills boot protocol v2.  The boot volume can be mounted as
-  `bootvol` and its two files updated in place, but creation, deletion and
-  size changes are denied.  The raw initramfs lives in a hidden boot-volume
-  area, is handed off in place and is reserved from the buddy allocator;
-  unpacking it as a root filesystem is later work.  The framebuffer fields
+  `bootvol` and its files updated in place, but creation, deletion and
+  size changes are denied.  The raw initramfs is the `initrd.img` bootfs
+  file (4 MiB fixed extent), readable and writable in place for self-update;
+  the bootloader hands it off to the kernel, which unpacks it as the initial
+  root.  The framebuffer fields
   remain reserved.
 * The ext2 writer produces a small, clean filesystem understood by both the
   kernel and normal host tools.  ext2 uses 4 KiB blocks, a single block group,
