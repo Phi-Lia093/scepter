@@ -40,9 +40,57 @@ static int       buddy_ready;
 /* Allocated at boot from directly-mapped lowmem (see mminit.c). */
 static uint8_t *page_meta;
 static uint16_t *page_refs;
+static uint8_t *page_owner;      /* packed owner tags (1 byte per page) */
 static uint32_t page_meta_bytes;
 static uint32_t page_refs_bytes;
 static uint32_t free_storage_bytes;
+static uint32_t page_owner_bytes;
+
+/* Allocation-site tracking (B2): small fixed table of return-address sites
+ * with count and total bytes.  Compiled in always (lightweight). */
+#define BUDDY_SITES 8
+typedef struct { const void *site; uint32_t allocs; uint64_t bytes; } buddy_site_t;
+static buddy_site_t buddy_sites[BUDDY_SITES];
+static uint32_t buddy_site_count;
+
+static void buddy_site_record(size_t size)
+{
+    const void *pc = __builtin_return_address(0);
+    for (uint32_t i = 0; i < buddy_site_count; i++) {
+        if (buddy_sites[i].site == pc) {
+            buddy_sites[i].allocs++;
+            buddy_sites[i].bytes += size;
+            return;
+        }
+    }
+    if (buddy_site_count < BUDDY_SITES) {
+        buddy_sites[buddy_site_count].site = pc;
+        buddy_sites[buddy_site_count].allocs = 1;
+        buddy_sites[buddy_site_count].bytes = size;
+        buddy_site_count++;
+    }
+}
+
+/* Shrinker list (B3): memory reclaim callbacks. */
+#define MAX_SHRINKERS 8
+static mm_shrinker_fn mm_shrinkers[MAX_SHRINKERS];
+static uint32_t mm_shrinker_count;
+
+void mm_register_shrinker(mm_shrinker_fn fn)
+{
+    if (fn && mm_shrinker_count < MAX_SHRINKERS)
+        mm_shrinkers[mm_shrinker_count++] = fn;
+}
+
+uint32_t mm_shrink(uint32_t need_pages)
+{
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < mm_shrinker_count; i++) {
+        if (mm_shrinkers[i])
+            total += mm_shrinkers[i](need_pages);
+    }
+    return total;
+}
 
 /* Per-order free bitmaps packed into one array.  For N pages the sum of
  * block counts over all orders is less than 2*N bits. */
@@ -202,9 +250,12 @@ static uintptr_t alloc_pages_order(int order, int dma_only)
     }
 
     page_meta[rel] = (uint8_t)(order + 1);
-    for (uint32_t i = 0; i < (1u << order); i++)
+    for (uint32_t i = 0; i < (1u << order); i++) {
         page_refs[rel + i] = 1;
+        page_owner[rel + i] = PAGE_OWNER_KERNEL;
+    }
     account_alloc(rel, order);
+    buddy_site_record((size_t)1u << (order + PAGE_SHIFT));
     return buddy_base_phys + ((uintptr_t)rel << PAGE_SHIFT);
 }
 
@@ -249,10 +300,23 @@ static void free_block_at(uint32_t rel, int order)
         printk("[BUDDY] free of page with zero refcount rel %u\n", rel);
         return;
     }
+    /* Double-free detection: if this block is already recorded free at the
+     * owner order, or its order bitmap says free, leave metadata intact. */
+    {
+        int z = zone_of_rel(rel);
+        uint32_t idx = rel >> order;
+        if (idx < order_blocks[order] && free_test(order, idx)) {
+            printk("[BUDDY] double free detected: rel %u order %d\n", rel, order);
+            return;
+        }
+        (void)z;
+    }
 
     page_meta[rel] = 0;
-    for (uint32_t i = 0; i < (1u << order); i++)
+    for (uint32_t i = 0; i < (1u << order); i++) {
         page_refs[rel + i] = 0;
+        page_owner[rel + i] = PAGE_OWNER_NONE;
+    }
 
     account_free(rel, order);
     add_free_block(order, rel >> order);
@@ -294,13 +358,19 @@ static void buddy_layout(uint32_t pages, uint32_t *refs_off,
     *bitmap_bytes = buddy_bitmap_bytes(pages);
 }
 
+static uint32_t buddy_owner_offset(uint32_t pages, uint32_t bitmap_off,
+                                   uint32_t bitmap_bytes)
+{
+    return (bitmap_off + bitmap_bytes + 7u) & ~7u;
+}
+
 uint32_t buddy_metadata_size(uintptr_t base_phys, uint64_t managed_end)
 {
     uint32_t pages = buddy_pages_for_range(base_phys, managed_end);
     uint32_t refs_off, refs_bytes, bitmap_off, bitmap_bytes;
 
     buddy_layout(pages, &refs_off, &refs_bytes, &bitmap_off, &bitmap_bytes);
-    return bitmap_off + bitmap_bytes;
+    return buddy_owner_offset(pages, bitmap_off, bitmap_bytes) + pages;
 }
 
 void buddy_init(uintptr_t base_phys, uint64_t managed_end,
@@ -365,7 +435,8 @@ void buddy_init(uintptr_t base_phys, uint64_t managed_end,
 
         buddy_layout(buddy_page_count, &refs_off, &refs_bytes,
                      &bitmap_off, &bitmap_bytes);
-        total = (uint64_t)bitmap_off + bitmap_bytes;
+        total = (uint64_t)buddy_owner_offset(buddy_page_count, bitmap_off, bitmap_bytes)
+                + buddy_page_count;
         if (!metadata_phys || (metadata_phys & (PAGE_SIZE - 1)) ||
             metadata_phys < base_phys ||
             (uint64_t)metadata_phys + total > (uint64_t)buddy_lowmem_end) {
@@ -378,12 +449,16 @@ void buddy_init(uintptr_t base_phys, uint64_t managed_end,
         page_meta = (uint8_t *)PHYS_TO_VIRT(metadata_phys);
         page_refs = (uint16_t *)((uint8_t *)page_meta + refs_off);
         free_bit_storage = (uint8_t *)page_meta + bitmap_off;
+        page_owner = (uint8_t *)page_meta +
+                     buddy_owner_offset(buddy_page_count, bitmap_off, bitmap_bytes);
         page_meta_bytes = buddy_page_count;
         page_refs_bytes = refs_bytes;
         free_storage_bytes = bitmap_bytes;
+        page_owner_bytes = buddy_page_count;
         memset(page_meta, 0, page_meta_bytes);
         memset(page_refs, 0, page_refs_bytes);
         memset(free_bit_storage, 0, free_storage_bytes);
+        memset(page_owner, PAGE_OWNER_NONE, page_owner_bytes);
     }
 
     buddy_free_page_count = 0;
@@ -530,6 +605,12 @@ void *page_alloc_flags(size_t size, uint32_t flags)
     }
 
     phys = alloc_pages_order(order, (flags & MEM_DMA) != 0);
+    if (!phys) {
+        irq_restore(irq);
+        buddy_compact();
+        irq = irq_save();
+        phys = alloc_pages_order(order, (flags & MEM_DMA) != 0);
+    }
     irq_restore(irq);
     if (!phys)
         return NULL;
@@ -556,7 +637,9 @@ uint64_t page_alloc_user_page(void)
     }
     page_meta[rel] = 1;
     page_refs[rel] = 1;
+    page_owner[rel] = PAGE_OWNER_USER;
     account_alloc(rel, 0);
+    buddy_site_record(PAGE_SIZE);
     phys = (uint64_t)buddy_base_phys + ((uint64_t)rel << PAGE_SHIFT);
     irq_restore(irq);
     return phys;
@@ -591,7 +674,9 @@ uint64_t page_alloc_user_page_above(uint64_t min_phys)
 
     page_meta[idx] = 1;
     page_refs[idx] = 1;
+    page_owner[idx] = PAGE_OWNER_USER;
     account_alloc(idx, 0);
+    buddy_site_record(PAGE_SIZE);
     phys = (uint64_t)buddy_base_phys + ((uint64_t)idx << PAGE_SHIFT);
     irq_restore(irq);
     return phys;
@@ -705,11 +790,162 @@ void page_ref_inc(uint64_t phys_addr)
     if (rel >= buddy_page_count)
         return;
     irq = irq_save();
-    if (page_refs[rel] != 0 && page_refs[rel] != 0xFFFF)
+    if (page_refs[rel] == 0xFFFF) {
+        printk("[BUDDY] refcount overflow at rel %u\n", rel);
+    } else if (page_refs[rel] == 0) {
+        printk("[BUDDY] refcount inc on zero-ref page rel %u\n", rel);
+    } else {
         page_refs[rel]++;
+    }
     irq_restore(irq);
 }
 
+void page_set_owner(uint64_t phys_addr, uint8_t owner)
+{
+    if (phys_addr < (uint64_t)buddy_base_phys ||
+        phys_addr >= buddy_end_phys)
+        return;
+    uint32_t rel = (uint32_t)((phys_addr - (uint64_t)buddy_base_phys) >> PAGE_SHIFT);
+    if (rel < buddy_page_count)
+        page_owner[rel] = owner;
+}
+
+uint8_t page_get_owner(uint64_t phys_addr)
+{
+    if (phys_addr < (uint64_t)buddy_base_phys ||
+        phys_addr >= buddy_end_phys)
+        return PAGE_OWNER_NONE;
+    uint32_t rel = (uint32_t)((phys_addr - (uint64_t)buddy_base_phys) >> PAGE_SHIFT);
+    if (rel >= buddy_page_count)
+        return PAGE_OWNER_NONE;
+    return page_owner[rel];
+}
+
+uint32_t buddy_zone_free(int zone)
+{
+    if (zone == 0) return buddy_free_dma_count;
+    if (zone == 1) return buddy_free_low_count;
+    return buddy_free_high_count;
+}
+
+uint32_t buddy_zone_total(int zone)
+{
+    if (zone == 0) return buddy_dma_pages_count;
+    if (zone == 1) return buddy_low_pages_count;
+    return buddy_page_count - buddy_low_pages_count;
+}
+
+uint32_t buddy_zone_watermark(int zone)
+{
+    (void)zone;
+    return 32;      /* low watermark: 32 pages (128 KiB) per zone */
+}
+
+/* gfp-style allocation with zone fallback (B1):
+ *   ALLOC_DMA -> DMA zone only
+ *   ALLOC_LOW -> lowmem/DMA (never highmem)
+ *   ALLOC_HIGH -> highmem first, then lowmem, then DMA
+ *   default -> lowmem then DMA
+ * ALLOC_ZERO zeroes the block; ALLOC_ATOMIC just skips reclaim (this
+ * allocator never sleeps anyway).  Returns physical address (0 fail). */
+uint64_t page_alloc_gfp(uint32_t order, uint32_t gfp_flags)
+{
+    unsigned long irq;
+    uint32_t rel;
+    uint64_t phys;
+
+    if (!buddy_ready || order > MAX_ORDER)
+        return 0;
+    irq = irq_save();
+    if (gfp_flags & ALLOC_DMA) {
+        if (alloc_from_zone((int)order, 0, &rel) < 0) {
+            irq_restore(irq);
+            return 0;
+        }
+    } else if (gfp_flags & ALLOC_HIGH) {
+        if (alloc_from_zone((int)order, 2, &rel) < 0 &&
+            alloc_from_zone((int)order, 1, &rel) < 0 &&
+            alloc_from_zone((int)order, 0, &rel) < 0) {
+            irq_restore(irq);
+            return 0;
+        }
+    } else {
+        if (alloc_from_zone((int)order, 1, &rel) < 0 &&
+            alloc_from_zone((int)order, 0, &rel) < 0) {
+            irq_restore(irq);
+            return 0;
+        }
+    }
+    page_meta[rel] = (uint8_t)(order + 1);
+    for (uint32_t i = 0; i < (1u << order); i++) {
+        page_refs[rel + i] = 1;
+        page_owner[rel + i] = (gfp_flags & ALLOC_HIGH) ? PAGE_OWNER_USER
+                                                       : PAGE_OWNER_KERNEL;
+    }
+    account_alloc(rel, order);
+    buddy_site_record((size_t)1u << (order + PAGE_SHIFT));
+    phys = (uint64_t)buddy_base_phys + ((uint64_t)rel << PAGE_SHIFT);
+    irq_restore(irq);
+    if (gfp_flags & ALLOC_ZERO) {
+        uint8_t *v = (uint8_t *)PHYS_TO_VIRT((uint32_t)phys);
+        for (uint32_t i = 0; i < ((1u << order) << PAGE_SHIFT); i++)
+            v[i] = 0;
+    }
+    return phys;
+}
+
+void buddy_dump_alloc_sites(void)
+{
+    for (uint32_t i = 0; i < buddy_site_count; i++)
+        printk("[BUDDY] site %p: %u allocs, %u KiB\n",
+               buddy_sites[i].site, buddy_sites[i].allocs,
+               (uint32_t)(buddy_sites[i].bytes / 1024u));
+}
+
+/* Lightweight compaction: attempt to reclaim a page via registered shrinkers
+ * and retry; returns pages reclaimed (0 if none). */
+uint32_t buddy_compact(void)
+{
+    uint32_t n = mm_shrink(1);
+    if (n == 0) {
+        /* try swapping one anonymous page out if swap is active */
+        extern int swap_is_active(void);
+        extern int swap_reclaim_one_page(void);
+        if (swap_is_active() && swap_reclaim_one_page())
+            n = 1;
+    }
+    return n;
+}
+/* Release a previously reserved physical range back to the allocator
+ * (e.g. the initramfs image after it has been unpacked). */
+void buddy_reserved_to_free(uint64_t start_phys, uint64_t end_phys)
+{
+    unsigned long flags;
+    uint64_t start, end;
+
+    if (!buddy_ready)
+        return;
+    if (start_phys < buddy_base_phys) start_phys = buddy_base_phys;
+    if (end_phys > buddy_end_phys) end_phys = buddy_end_phys;
+    start = (start_phys + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    end = end_phys & ~(uint64_t)(PAGE_SIZE - 1);
+    if (end <= start)
+        return;
+    flags = irq_save();
+    for (uint64_t a = start; a < end; a += PAGE_SIZE) {
+        uint32_t rel = (uint32_t)((a - buddy_base_phys) >> PAGE_SHIFT);
+        if (rel >= buddy_page_count)
+            continue;
+        if (!(page_meta[rel] & BUDDY_RESERVED))
+            continue;
+        page_meta[rel] &= (uint8_t)~BUDDY_RESERVED;
+        page_refs[rel] = 0;
+        page_owner[rel] = PAGE_OWNER_NONE;
+        account_free(rel, 0);
+        add_free_block(0, rel);
+    }
+    irq_restore(flags);
+}
 int page_is_managed(uint64_t phys_addr)
 {
     return phys_addr >= (uint64_t)buddy_base_phys &&

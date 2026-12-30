@@ -37,6 +37,7 @@
 #include "fs/bootvol.h"
 #include "fs/procfs.h"
 #include "fs/tmpfs.h"
+#include "fs/initramfs.h"
 #include "driver/acpi/acpi.h"
 #include "driver/video/video.h"
 #include "kernel/exec.h"
@@ -302,6 +303,47 @@ static int try_mount_root_candidate(int dev, int part, int match_spec)
     return 0;
 }
 
+/* Probe a device/partition and mount it at an arbitrary mount path (used to
+ * put the disk root under an initramfs root before chroot). */
+static int try_mount_at(int dev, int part, int match_spec, const char *mnt)
+{
+    fs_volume_info_t info;
+    if (fs_probe_volume(dev, part, &info) < 0)
+        return 0;
+    if (match_spec && !root_spec_matches(&info))
+        return 0;
+    if (fs_mount(dev, part, info.fstype, mnt) == 0) {
+        printk("[KERNEL] mounted dev %d part %d type %s label '%s' at %s\n",
+               dev, part, info.fstype, info.label, mnt);
+        return 1;
+    }
+    return 0;
+}
+
+/* Find and mount the disk root filesystem at `mnt` (root= and BCB fallback). */
+static int mount_root_at(const char *mnt)
+{
+    int ids[256];
+    int n = block_get_ids(ids, 256);
+    if (boot_root_spec[0]) {
+        int dev, part;
+        if (root_devname_target(boot_root_spec, &dev, &part)) {
+            if (try_mount_at(dev, part, 0, mnt))
+                return 1;
+        }
+    }
+    int root_part = 2;
+    if (g_boot_info && g_boot_info->root_partition >= 1 &&
+        g_boot_info->root_partition <= 255)
+        root_part = (int)g_boot_info->root_partition;
+    for (int i = 0; i < n; i++) {
+        if (root_is_partition_dev(ids[i]) &&
+            try_mount_at(ids[i], root_part, 0, mnt))
+            return 1;
+    }
+    return 0;
+}
+
 static int mount_root_filesystem(void)
 {
     int ids[256];
@@ -363,6 +405,22 @@ static int mount_root_filesystem(void)
     }
     printk("[KERNEL] failed to mount root filesystem (partition %d)\n",
            root_part);
+    return 0;
+}
+
+/* Return 1 if `needle` appears in the NUL-terminated `haystack` text. */
+static int cfg_contains(const char *hay, const char *needle)
+{
+    size_t n = strlen(needle);
+    if (n == 0)
+        return 1;
+    for (; *hay; hay++) {
+        size_t i;
+        for (i = 0; i < n && hay[i] == needle[i]; i++)
+            ;
+        if (i == n)
+            return 1;
+    }
     return 0;
 }
 
@@ -548,6 +606,7 @@ void kernel_main(boot_info_t *boot)
     bootvol_init(); /* register the boot volume filesystem */
     procfs_init();  /* register procfs type (init mounts it at /proc) */
     tmpfs_init();   /* register tmpfs type (init mounts it at /tmp) */
+    initramfs_init(); /* register gzip-cpio initramfs type */
 
     printk("[KERNEL] Initialization complete (v2-syscalls)\n\n");
 
@@ -557,10 +616,60 @@ void kernel_main(boot_info_t *boot)
     /* Root is selected by `root=UUID=...` / `root=LABEL=...` from the boot
      * command line, by `root=/dev/...`, or by the BCB root_partition
      * fallback.  Filesystem identity is probed, so ext2/FAT/ISO all work. */
-    if (!mount_root_filesystem()) {
-        sti();
-        while (1)
-            hlt();
+    {
+        int have_initramfs = g_boot_info &&
+            g_boot_info->magic == BOOT_INFO_MAGIC &&
+            g_boot_info->version >= 2 && g_boot_info->initramfs_size;
+
+        if (have_initramfs) {
+            if (fs_mount(0, 0, "initramfs", "/") == 0) {
+                printk("[KERNEL] initramfs mounted as initial root /\n");
+                /* Pseudo filesystems in the initramfs root and mirrored under
+                 * the disk root mount so the chrooted disk /init can reach
+                 * its console and /proc, /tmp. */
+                fs_mount(0, 0, "devfs", "/dev");
+                fs_mount(0, 0, "procfs", "/proc");
+                fs_mount(0, 0, "tmpfs", "/tmp");
+                fs_mount(0, 0, "devfs", "/mnt/dev");
+                fs_mount(0, 0, "procfs", "/mnt/proc");
+                fs_mount(0, 0, "tmpfs", "/mnt/tmp");
+                if (mount_root_at("/mnt") == 0)
+                    printk("[KERNEL] no disk root found for /mnt (initramfs-only boot)\n");
+                {
+                    char cfg[MAX_PATH_LEN];
+                    int chroot_to_disk = fs_is_mounted("/mnt");
+                    int fd = fs_open("/etc/initramfs.conf", O_RDONLY, 0);
+                    if (fd >= 0) {
+                        int n = fs_read(fd, cfg, sizeof(cfg) - 1);
+                        fs_close(fd);
+                        if (n > 0) {
+                            cfg[n] = '\0';
+                            if (cfg_contains(cfg, "chroot=no") ||
+                                cfg_contains(cfg, "chroot=none"))
+                                chroot_to_disk = 0;
+                            else if (cfg_contains(cfg, "chroot=yes") ||
+                                     cfg_contains(cfg, "chroot=/mnt"))
+                                chroot_to_disk = fs_is_mounted("/mnt");
+                        }
+                    }
+                    /* The initramfs /init performs the chroot to /mnt after
+                     * reading /etc/initramfs.conf in userland. */
+                    (void)chroot_to_disk;
+                    printk("[KERNEL] initial root: initramfs; disk root at /mnt\n");
+                }
+            } else {
+                printk("[KERNEL] initramfs mount failed, falling back to disk root\n");
+                have_initramfs = 0;
+            }
+        }
+
+        if (!have_initramfs) {
+            if (!mount_root_filesystem()) {
+                sti();
+                while (1)
+                    hlt();
+            }
+        }
     }
     
     if (boot_swaptest) {

@@ -230,6 +230,117 @@ def image(cmdline: str = "", initramfs: str | None = None,
 # run
 # --------------------------------------------------------------------------
 
+def build_initramfs(out: Path) -> Path:
+    """Compile userland/initramfs_init (if present) and build a gzip cpio
+    initramfs from build/musl-root."""
+    root = BUILD / "musl-root"
+    if not root.is_dir():
+        root = MUSL_BUILD / "sysroot"
+    init_bin = None
+    src = ROOT / "userland" / "initramfs_init.c"
+    if src.exists():
+        sysroot = MUSL_BUILD / "sysroot"
+        obj = BUILD / "initramfs_init.o"
+        exe = BUILD / "initramfs_init"
+        clang = _require(find_clang(), "clang", "Install LLVM or set SCEPTER_CLANG.")
+        inc = str(sysroot / "usr" / "include")
+        libdir = str(sysroot / "usr" / "lib")
+        subprocess.run([str(clang), "--target=i386-linux-musl", "-march=i486",
+                        "-O2", "-fno-pic", "-fno-pie", "-isystem", inc,
+                        "-c", str(src), "-o", str(obj)], check=True)
+        subprocess.run([str(clang), "--target=i386-linux-musl", "-march=i486",
+                        "-nostdlib", "-no-pie", "-Wl,-e,_start",
+                        "-Wl,--dynamic-linker,/lib/ld-musl-i386.so.1",
+                        str(sysroot / "usr" / "lib" / "crt1.o"),
+                        str(sysroot / "usr" / "lib" / "crti.o"), str(obj),
+                        "-L", libdir, "-lc", "-lcompiler_rt",
+                        str(sysroot / "usr" / "lib" / "crtn.o"), "-o", str(exe)],
+                       check=True)
+        init_bin = exe
+    cmd = [sys.executable, str(ROOT / "tools" / "mkinitramfs.py"),
+           "--root", str(root), "--output", str(out)]
+    if init_bin:
+        cmd += ["--init", str(init_bin)]
+    subprocess.run(cmd, check=True)
+    return out
+
+
+def make_swap_disk(path: Path) -> Path:
+    """Create a small disk image with an MBR Linux-swap partition (type 0x82)
+    carrying the SWAPSPACE2 signature at the end of its last page."""
+    size = 8 * 1024 * 1024
+    buf = bytearray(size)
+    part_start, part_count = 2048, 4096
+    off = 446
+    buf[off + 4] = 0x82
+    buf[off + 8:off + 12] = part_start.to_bytes(4, "little")
+    buf[off + 12:off + 16] = part_count.to_bytes(4, "little")
+    buf[510], buf[511] = 0x55, 0xAA
+    sig = b"SWAPSPACE2"
+    end = (part_start + part_count) * 512
+    buf[end - len(sig):end] = sig
+    path.write_bytes(bytes(buf))
+    return path
+
+
+def matrix(timeout: float | None = 25.0, no_build: bool = False) -> int:
+    """Run the maximum-feature 128 MiB matrix: initramfs root with disk-root
+    chroot, swap partition attached, over the supported CPU models."""
+    if not no_build:
+        build()
+    if not KERNEL.exists():
+        raise SystemExit("error: kernel missing (run build first)")
+    initrd = build_initramfs(BUILD / "initramfs.cpio.gz")
+    swap_disk = make_swap_disk(BUILD / "swapdisk.img")
+    qemu = _require(find_qemu(), "qemu-system-i386",
+                    "Install QEMU or set SCEPTER_QEMU=/path/to/qemu-system-i386.")
+    # Build a disk root whose /etc/rc exercises swap before poweroff.
+    mroot = BUILD / "matrix-root"
+    if mroot.exists():
+        shutil.rmtree(mroot)
+    shutil.copytree(BUILD / "musl-root", mroot)
+    (mroot / "etc").mkdir(exist_ok=True)
+    (mroot / "etc" / "rc").write_text(
+        "echo MATRIX-START\n"
+        "swapon /dev/hdb1\n"
+        "echo SWAP-ON $?\n"
+        "swapoff /dev/hdb1\n"
+        "echo SWAP-OFF $?\n"
+        "echo MATRIX-DONE\n"
+        "poweroff\n")
+    models = ["486", "pentium", "pentium3", "qemu32", "max"]
+    results = {}
+    for model in models:
+        log = BUILD / f"matrix-{model}.log"
+        log.unlink(missing_ok=True)
+        img = BUILD / f"matrix-{model}.img"
+        subprocess.run([sys.executable, str(ROOT / "tools" / "mkimage.py"),
+                        "--kernel", str(KERNEL),
+                        "--crt-root", str(mroot),
+                        "--stage1", str(BUILD / "boot" / "stage1.bin"),
+                        "--stage2", str(BUILD / "boot" / "stage2.bin"),
+                        "--output", str(img), "--cmdline", "console=ttyS0",
+                        "--initramfs", str(initrd)], check=True,
+                       stdout=subprocess.DEVNULL)
+        cmd = [str(qemu), "-m", "128", "-cpu", model,
+               "-drive", f"file={img},format=raw,if=ide,index=0",
+               "-drive", f"file={swap_disk},format=raw,if=ide,index=1",
+               "-boot", "c", "-display", "none",
+               "-serial", f"file:{log}", "-monitor", "none", "-no-reboot"]
+        proc = subprocess.Popen(cmd)
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        text = log.read_text(errors="ignore") if log.exists() else ""
+        ok = ("MATRIX-DONE" in text) and ("Kernel panic" not in text)
+        results[model] = ok
+        print(f"[matrix] {model:10s} -> {'PASS' if results[model] else 'FAIL'}"
+              f" ({log})")
+    return 0 if all(results.values()) else 1
+
+
 def run(headless: bool, timeout: float | None, gdb: bool, no_build: bool,
         cmdline: str = "", initramfs: str | None = None,
         force_chs: bool = False, force_e820: bool = False,
@@ -393,6 +504,11 @@ def main() -> int:
     p_run.add_argument("--serial-console", action="store_true",
                        help="set cmdline 'console=ttyS0' (shell on the serial port; "
                             "output goes to build/serial.log)")
+    p_matrix = sub.add_parser("matrix", help="run the 128 MiB maximum-feature CPU matrix")
+    p_matrix.add_argument("--timeout", type=float, default=25.0,
+                          help="per-CPU timeout in seconds")
+    p_matrix.add_argument("--no-build", action="store_true",
+                          help="use the existing kernel without rebuilding")
     sub.add_parser("clean", help="remove build/, boot/kernel.elf and scepter.img")
     sub.add_parser("all", help="build + image (same as no command)")
     p_image = sub.add_parser("image", help="build scepter.img from the current build")
@@ -429,6 +545,9 @@ def main() -> int:
                        getattr(args, "force_chs", False),
                        getattr(args, "force_e820", False),
                        getattr(args, "fresh", False))
+        elif cmd == "matrix":
+            return matrix(getattr(args, "timeout", 25.0),
+                          getattr(args, "no_build", False))
         elif cmd == "clean":
             clean()
     except subprocess.CalledProcessError as exc:

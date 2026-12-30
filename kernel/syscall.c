@@ -3997,7 +3997,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         }
 
         case SYS_SWAPON:
-        case SYS_SWAPOFF: {
+        case SYS_SWAPOFF:
+        case SYS_SWAPON_ALIAS:
+        case SYS_SWAPOFF_ALIAS: {
             char path[MAX_PATH_LEN];
             int r = copy_path_from_user((const char *)arg1, path,
                                         sizeof(path));
@@ -4006,8 +4008,8 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             if (current->euid != 0)
                 return -EPERM;
             {
-                int sr = (num == SYS_SWAPON) ? swap_enable(path)
-                                             : swap_disable(path);
+                int sr = (num == SYS_SWAPON || num == SYS_SWAPON_ALIAS)
+                             ? swap_enable(path) : swap_disable(path);
                 return sr < 0 ? sr : 0;   /* functions return -errno */
             }
         }

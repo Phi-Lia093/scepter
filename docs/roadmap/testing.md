@@ -103,6 +103,14 @@ path; `dftest` reached the dedicated-stack #DF handler.  An 8 GiB `max`-CPU
 the 64 GiB metadata calculation.  The build also runs the no-x87/SIMD
 disassembly check.
 
+Initramfs/matrix checks (2026-12-30): `python tools/scepter.py matrix` boots
+the 128 MiB maximum-feature matrix on `486`, `pentium`, `pentium3`, `qemu32`
+and `max` with a gzip-cpio initramfs mounted as `/`, the disk root chrooted
+from it, and an 8 MiB swap partition on `/dev/hdb1` enabled/disabled by the
+disk root; all five models PASS. `mmtest` at 8 GiB passes with the new owner
+array and metadata sizing; the file-swap and block-swap self-tests PASS;
+normal boot reaches the shell.
+
 CR0.WP/SMEP/SMAP checks (2026-12-29): `wptest` confirmed a supervisor write to
 a read-only kernel alias faults with CR0.WP set (486 and `max`); `smapuser`
 reported `rc=3` (AC=0 user read blocked, AC=1 window allowed); `smepuser`

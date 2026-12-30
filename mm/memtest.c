@@ -392,7 +392,7 @@ int buddy_selftest(void)
 
     printk("\n[MMTEST] buddy/highmem self-test starting (free=%u high=%u)\n",
            baseline, buddy_free_highmem_pages());
-    if (meta64 == 0 || meta64 > 64u * 1024u * 1024u) {
+    if (meta64 == 0 || meta64 > 128u * 1024u * 1024u) {
         printk("[MMTEST] FAIL: 64 GiB metadata calculation is %u bytes\n",
                meta64);
         return -1;

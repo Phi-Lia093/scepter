@@ -2,6 +2,7 @@
 #include "driver/driver.h"
 #include "mm/slab.h"
 #include "mm/mm.h"
+#include "mm/buddy.h"
 #include "lib/list.h"
 #include "lib/printk.h"
 #include <stdint.h>
@@ -95,6 +96,26 @@ static int evict_lru(void)
  * Public API
  * ========================================================================= */
 
+/* Reclaim callback: drop clean cache entries to satisfy memory pressure.
+ * Returns number of entries evicted (pages potentially freed). */
+static uint32_t cache_shrinker(uint32_t need_pages)
+{
+    uint32_t evicted = 0;
+    (void)need_pages;
+
+    while (!list_empty(&lru_list)) {
+        cache_entry_t *victim = list_last_entry(&lru_list, cache_entry_t, node);
+        if (victim->dirty)
+            break;
+        list_del(&victim->node);
+        kfree(victim->data);
+        kfree(victim);
+        if (num_entries)
+            num_entries--;
+        evicted++;
+    }
+    return evicted;
+}
 void cache_init(void)
 {
     uint64_t ram_mb;
@@ -117,6 +138,7 @@ void cache_init(void)
     printk("[CACHE] Initialized LRU cache: max %u entries x %u bytes = %u KB "
            "(RAM %u MB)\n", cache_limit, CACHE_BLOCK_SIZE,
            (cache_limit * CACHE_BLOCK_SIZE) / 1024, (uint32_t)ram_mb);
+    mm_register_shrinker(cache_shrinker);
 }
 
 int cache_lookup(int prim_id, int scnd_id, uint32_t offset, void *buf)

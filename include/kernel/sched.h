@@ -63,6 +63,8 @@ typedef struct mm_struct {
     uintptr_t mmap_base;        /* Start of mmap region (0x40000000) */
     uintptr_t mmap_end;         /* End of mmap region (0xBF000000) */
     uint32_t mlock_future;      /* MCL_FUTURE: new mappings are VM_LOCKED */
+    uint64_t total_vm;          /* total mapped bytes (RLIMIT_AS accounting) */
+    uint64_t locked_vm;         /* bytes charged to RLIMIT_MEMLOCK */
 } mm_struct_t;
 
 /* =========================================================================

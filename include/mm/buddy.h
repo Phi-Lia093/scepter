@@ -81,6 +81,37 @@ void     page_ref_dec_or_free(uint64_t phys_addr);
 /* ISA DMA controllers can only address the first 16 MiB of physical RAM. */
 #define ISA_DMA_LIMIT 0x01000000U
 
+/* gfp-style intent flags (B1).  ALLOC_DMA restricts to ISA DMA; ALLOC_LOW
+ * restricts to the direct-mapped lowmem; ALLOC_HIGH allows the highmem zone
+ * first with fallback to lowmem; ALLOC_ATOMIC forbids sleeping/reclaim. */
+#define ALLOC_DMA    0x0001u
+#define ALLOC_LOW    0x0002u
+#define ALLOC_HIGH   0x0004u
+#define ALLOC_ZERO   0x0008u
+#define ALLOC_ATOMIC 0x0010u
+
+/* Page owner tags (B2): packed per-page byte in buddy metadata. */
+#define PAGE_OWNER_NONE   0
+#define PAGE_OWNER_KERNEL 1
+#define PAGE_OWNER_USER   2
+#define PAGE_OWNER_PGTABLE 3
+#define PAGE_OWNER_DMA    4
+#define PAGE_OWNER_SLAB   5
+
+/* Per-zone watermark query (B3).  Returns the low watermark in pages for the
+ * zone (0=DMA, 1=lowmem, 2=highmem). */
+uint32_t buddy_zone_free(int zone);
+uint32_t buddy_zone_total(int zone);
+uint32_t buddy_zone_watermark(int zone);
+
+/* Allocate with gfp-style flags; falls back highmem->lowmem (and lowmem->DMA
+ * unless ALLOC_LOW/ALLOC_DMA is set).  Returns physical address. */
+uint64_t page_alloc_gfp(uint32_t order, uint32_t gfp_flags);
+
+/* Page owner tagging. */
+void page_set_owner(uint64_t phys_addr, uint8_t owner);
+uint8_t page_get_owner(uint64_t phys_addr);
+
 /* =========================================================================
  * Allocation and Deallocation
  * ========================================================================= */
@@ -144,5 +175,21 @@ uint32_t buddy_free_highmem_pages(void);
 
 /* Internal allocator self-test used by the "mmtest" kernel command line. */
 int buddy_selftest(void);
+
+/* Release a reserved range (initramfs) back to the free pool. */
+void buddy_reserved_to_free(uint64_t start_phys, uint64_t end_phys);
+
+/* Debug/instrumentation: dump allocation-site counters (top sites). */
+void buddy_dump_alloc_sites(void);
+
+/* Try to satisfy an order allocation by compacting/reclaiming one page: this
+ * is a lightweight compaction hook that reports how many pages were
+ * reclaimed/migrated (0 if none). */
+uint32_t buddy_compact(void);
+
+/* Register a memory-reclaim shrinker callback; returns pages freed. */
+typedef uint32_t (*mm_shrinker_fn)(uint32_t need_pages);
+void mm_register_shrinker(mm_shrinker_fn fn);
+uint32_t mm_shrink(uint32_t need_pages);
 
 #endif /* BUDDY_H */

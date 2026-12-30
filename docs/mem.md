@@ -127,7 +127,37 @@ restores the page (and frees the slot). `swapoff` refuses while slots are in
 use, otherwise releases the area. There is no swap cache or priority/eviction
 policy beyond the slot-bitmap allocator.
 
-## 6. Verification and limits
+## 6. Initramfs (initial root)
+
+The boot loader hands a gzip-compressed newc cpio archive to the kernel as the
+initramfs (`boot_info.initramfs_addr/size`). `lib/gzip.c` implements a small
+RFC1951/1952 gzip/DEFLATE decompressor (stored, fixed and dynamic Huffman
+blocks); the compressed format is dispatched through a small table so other
+codecs can be added later. `fs/initramfs.c` parses the newc cpio archive and
+extracts it into an in-memory tmpfs-backed root registered as `initramfs`.
+
+Boot order with an initramfs:
+
+1. `initramfs` is mounted at `/` as the initial root (provides `/init`,
+   `/bin/sh`, `/bin/mount`, `/bin/umount`, musl loader/libc, `/etc/...`).
+2. The disk root is probed and mounted at `/mnt`; devfs/procfs/tmpfs are
+   mounted at `/dev`, `/proc`, `/tmp` and mirrored at `/mnt/dev`, `/mnt/proc`,
+   `/mnt/tmp`.
+3. The kernel spawns the initramfs `/init` (`userland/initramfs_init.c`). It
+   reads `/etc/initramfs.conf` (`chroot=yes|no|/mnt`; default: chroot to `/mnt`
+   when `/mnt/init` exists), chroots into the disk root, and execs its
+   `/init`. With `chroot=no` (or no disk root) it starts a shell in the
+   initramfs instead.
+4. After unpacking, the physical initramfs image range is released back to
+   the buddy allocator (`buddy_reserved_to_free`).
+
+Without an initramfs the disk root is mounted at `/` exactly as before.
+`tools/mkinitramfs.py` builds a gzip-cpio image from `build/musl-root`;
+`python tools/scepter.py matrix` builds it, creates an 8 MiB swap-partition
+disk (`/dev/hdb1`, type 0x82, `SWAPSPACE2` signature), and boots the 128 MiB
+maximum-feature matrix for `486`, `pentium`, `pentium3`, `qemu32` and `max`
+(initramfs root → disk chroot → `swapon`/`swapoff` from the disk root).
+## 7. Verification and limits
 
 - `mmtest` (kernel cmdline) runs order 0-10 split/coalesce, refcount, DMA,
   highmem kmap nesting, above-4-GiB allocation/mapping, the 64 GiB metadata
@@ -145,11 +175,24 @@ policy beyond the slot-bitmap allocator.
   swapoff OK. Userland `swapon`/`swapoff` syscalls (452/453) wrap the same
   functions.
 
+Implemented audit items (2026-12-30): gfp-style `page_alloc_gfp()` with
+`ALLOC_DMA/LOW/HIGH/ATOMIC/ZERO` zone fallback; per-page owner tagging
+(`page_set_owner`/`page_get_owner`, packed owner array in buddy metadata);
+allocation-site counters (`buddy_dump_alloc_sites`); double-free/zero-ref/
+refcount-overflow detection in the buddy free/ref paths; per-zone free/total
+counters and a low watermark (`buddy_zone_watermark`, 32 pages);
+a shrinker list (`mm_register_shrinker`/`mm_shrink`) with the block cache
+registered as a clean-entry shrinker; `buddy_compact()` falls back to shrinkers
+or swap reclaim when an allocation fails; kmap caller/depth tracking with a
+slot dump on exhaustion; RLIMIT_AS enforced in mmap and RLIMIT_MEMLOCK
+accounting in mlock/munlock/mlockall; the initramfs image range is released
+back to the buddy allocator after unpack.  `mmtest` also dump allocation
+sites (`buddy_dump_alloc_sites`) when run with mmtest.
+
 Known limits: no swap on non-anonymous/shared mappings; swap is single-area
-at a time; no swap cache; no memory reclaim shrinkers or tickless-style
-reclaim; initramfs is reserved, not unpacked/freed; no RLIMIT_AS/MEMLOCK
-charging; hardening items from the suggestions (gfp-style zone fallback, page
-owner tagging, allocation-site tracking, slab poisoning, compaction, NUMA,
-kmap debug tracking, memory hotplug) are not implemented yet. The `mm_layout`
-descriptor currently centralizes the region plan and named caps; the physical
-E820 metadata placement remains computed as before.
+at a time; no swap cache; no migration-based high-order compaction (only
+reclaim retry); no slab poisoning/redzones or NUMA/hotplug; initramfs images
+are gzip-only (decompression is dispatched through a small table so other
+codecs can be added). The `mm_layout` descriptor currently centralizes the
+region plan and named caps; the physical E820 metadata placement remains
+computed as before.

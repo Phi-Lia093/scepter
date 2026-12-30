@@ -320,6 +320,18 @@ following are non-blocking and remain as follow-up work:
   El Torito, installer/rescue media or userland self-update command yet.
   AHCI is left unchanged and is not the default test/boot disk.
 - There are no Linux sockets, no threads/futex and no SMP.
+
+Initramfs and memory audit (2026-12-30): a gzip-compressed cpio initramfs is
+mounted as the initial root (`/`), providing /init, /bin/sh, /bin/mount and
+musl libs; the disk root is mounted at /mnt and the initramfs /init chroots
+into it according to /etc/initramfs.conf. The memory audit items were
+implemented: gfp-style zone fallback, page-owner tags, allocation-site
+counters, buddy double-free/refcount debug checks, per-zone watermarks, a
+shrinker list (block cache), reclaim retry compaction, kmap debug tracking,
+RLIMIT_AS/RLIMIT_MEMLOCK charging, and initramfs range freeing. `python
+tools/scepter.py matrix` runs the 128 MiB maximum-feature matrix (initramfs
+root, disk chroot, swap) across 486/pentium/pentium3/qemu32/max; swapoff
+syscall numbers are Linux 87/115 (452/453 kept as aliases).
 - The QEMU matrix smoke tests cover the four CPUs at 128 MiB, plus
   `486,-fpu` at 512 MiB and 1 GiB, the `isapc` TSC/PIT clocksource fallbacks,
   storage runs with FAT12 floppy drives A and B, FAT16/FAT32 disks, an

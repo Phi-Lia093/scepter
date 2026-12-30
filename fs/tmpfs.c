@@ -231,7 +231,7 @@ static int tmpfs_mount(int dev_id, int part_id, void **fs_private)
     return 0;
 }
 
-static int tmpfs_unmount(void *fs_private)
+int tmpfs_unmount_public(void *fs_private)
 {
     tree_free((tmpfs_node_t *)fs_private);
     return 0;
@@ -567,9 +567,17 @@ static int tmpfs_poll(void *file_private)
     return 1;   /* tmpfs files are always ready */
 }
 
-static fs_ops_t tmpfs_ops = {
+int tmpfs_create_root(void **root_out)
+{
+    tmpfs_node_t *root = node_alloc("", DT_DIR);
+    if (!root) return -1;
+    *root_out = root;
+    return 0;
+}
+
+fs_ops_t tmpfs_ops = {
     .mount    = tmpfs_mount,
-    .unmount  = tmpfs_unmount,
+    .unmount  = tmpfs_unmount_public,
     .open     = tmpfs_open,
     .close    = tmpfs_close,
     .read     = tmpfs_read,
@@ -591,6 +599,97 @@ static fs_ops_t tmpfs_ops = {
     .futime   = tmpfs_futime,
     .poll     = tmpfs_poll,
 };
+
+/* =========================================================================
+ * initramfs population helpers (used by fs/initramfs.c)
+ *
+ * Create directories/files in a mounted tmpfs instance without disturbing the
+ * normal VFS limits.  The fs_private pointer is the ramfs root created by
+ * tmpfs_mount().  Paths are relative to that root.
+ * ========================================================================= */
+
+int ramfs_mkdir_p(void *fs_private, const char *path)
+{
+    tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
+    const char *p = path;
+    char comp[64];
+    tmpfs_node_t *cur = root;
+
+    while (*p == '/') p++;
+    while (*p) {
+        const char *start = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 0) { p++; continue; }
+        if (len >= sizeof(comp)) return -1;
+        memcpy(comp, start, len);
+        comp[len] = '\0';
+        tmpfs_node_t *child = lookup_child(cur, comp);
+        if (!child) {
+            child = node_alloc(comp, DT_DIR);
+            if (!child) return -1;
+            child->parent = cur;
+            list_add_tail(&child->list, &cur->children);
+        } else if (child->type != DT_DIR) {
+            return -1;
+        }
+        cur = child;
+        while (*p == '/') p++;
+    }
+    return 0;
+}
+
+int ramfs_add_file(void *fs_private, const char *path, const void *data,
+                   size_t size, uint32_t mode)
+{
+    tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
+    char leaf[64];
+    tmpfs_node_t *parent, *n;
+
+    if (size > 0x7FFFFFFFu)
+        return -1;
+    parent = lookup_parent(root, path, leaf);
+    if (!parent) return -1;
+    n = lookup_child(parent, leaf);
+    if (n && n->type != DT_REG) return -1;
+    if (!n) {
+        n = node_alloc(leaf, DT_REG);
+        if (!n) return -1;
+        n->parent = parent;
+        list_add_tail(&n->list, &parent->children);
+    }
+    if (size > 0) {
+        if (node_reserve(n, (uint32_t)size) < 0) return -1;
+        memcpy(n->data, data, size);
+    }
+    n->size = (uint32_t)size;
+    n->mtime = now_secs();
+    n->atime = n->mtime;
+    (void)mode;
+    return 0;
+}
+
+int ramfs_add_dir(void *fs_private, const char *path)
+{
+    tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
+    char leaf[64];
+    tmpfs_node_t *parent, *n;
+
+    if (lookup(root, path)) return 0;
+    parent = lookup_parent(root, path, leaf);
+    if (!parent) return -1;
+    n = lookup_child(parent, leaf);
+    if (n) return n->type == DT_DIR ? 0 : -1;
+    n = node_alloc(leaf, DT_DIR);
+    if (!n) return -1;
+    n->parent = parent;
+    list_add_tail(&n->list, &parent->children);
+    return 0;
+}
+fs_ops_t *tmpfs_public_ops(void)
+{
+    return &tmpfs_ops;
+}
 
 void tmpfs_init(void)
 {

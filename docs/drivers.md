@@ -131,7 +131,7 @@ IRQ dispatch table are described below in this document.
 Physical memory, the runtime `mm_layout` address plan, the buddy/slab/vmalloc
 allocators, highmem, DMA bounce pools, the block-device cache sizing and the
 swap subsystem (`swapon`/`swapoff`, partition and file swap) are documented
-in [mem.md](mem.md).
+in [mem.md](mem.md), including the gzip-cpio **initramfs** initial root and its chroot to the disk root (see [mem.md section 6](mem.md#6-initramfs-initial-root)).
 
 
 ## 7. Storage stack

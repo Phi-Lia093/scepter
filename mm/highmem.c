@@ -11,6 +11,8 @@
 #include <stdint.h>
 
 static unsigned long kmap_saved_flags[KMAP_SLOTS];
+static const void *kmap_callers[KMAP_SLOTS];
+static uint64_t kmap_callphys[KMAP_SLOTS];
 static int kmap_depth;
 
 void highmem_init(void)
@@ -36,8 +38,12 @@ void *kmap_page(uint64_t phys)
 
     flags = irq_save();
     if (kmap_depth >= KMAP_SLOTS) {
+        printk("[HIGHMEM] kmap slots exhausted (depth %d)\n", kmap_depth);
+        for (int i = 0; i < KMAP_SLOTS; i++)
+            printk("[HIGHMEM] slot %d: caller %p phys %08x%08x\n", i,
+                   kmap_callers[i], (uint32_t)(kmap_callphys[i] >> 32),
+                   (uint32_t)kmap_callphys[i]);
         irq_restore(flags);
-        printk("[HIGHMEM] kmap slots exhausted\n");
         return NULL;
     }
     virt = KMAP_VIRT_BASE + (uintptr_t)kmap_depth * PAGE_SIZE;
@@ -48,6 +54,8 @@ void *kmap_page(uint64_t phys)
         return NULL;
     }
     kmap_saved_flags[kmap_depth] = flags;
+    kmap_callers[kmap_depth] = __builtin_return_address(0);
+    kmap_callphys[kmap_depth] = page;
     kmap_depth++;
     return (void *)(virt + off);
 }
