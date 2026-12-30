@@ -224,6 +224,16 @@ supports one, and the first matching filesystem is mounted at `/`. Userland
 `mount` and the mount syscall pass `auto`/empty type to the same probe path,
 so `mount /dev/hda1 /mnt` mounts the bootfs volume as `bootvol`.
 
+Mount paths follow the calling process's chroot/cwd view: `mount` stores the
+resolved global path (e.g. after `chroot("/mnt")`, mounting `"/boot"` registers
+`"/mnt/boot"`), and `fs_is_mounted`/`fs_unmount` resolve their argument the same
+way.  `fs_unmount` refuses (`-1`/`EINVAL`) to unmount the chroot root itself or
+any mount that contains it (the disk root at `/mnt`, or `/`), so the live root
+cannot be torn down by `umount /` or `umount /mnt`.  `/proc/mounts` lists only
+mounts at or below the caller's chroot root, rebased to that view (after
+`chroot("/mnt")` it shows `/`, `/dev`, `/proc`, `/tmp`, ... rather than the
+initramfs's global `/mnt/...` paths).
+
 ### 7.7 Filesystems
 
 | Driver | Access | Notes |

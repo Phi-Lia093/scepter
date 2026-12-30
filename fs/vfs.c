@@ -463,15 +463,24 @@ int fs_probe_volume(int device_id, int partition_id,
     return -1;
 }
 
-int fs_is_mounted(const char *mount_path)
+/* Internal: find exact mount slot by its canonical (global) path. */
+static mount_point_t *mount_table_find(const char *global_path)
 {
-    if (!mount_path) return 0;
+    if (!global_path) return NULL;
     for (int i = 0; i < MAX_MOUNT_POINTS; i++) {
         if (mount_table[i].in_use &&
-            strcmp(mount_table[i].mount_path, mount_path) == 0)
-            return 1;
+            strcmp(mount_table[i].mount_path, global_path) == 0)
+            return &mount_table[i];
     }
-    return 0;
+    return NULL;
+}
+
+int fs_is_mounted(const char *mount_path)
+{
+    char abs[MAX_PATH_LEN];
+    if (!mount_path) return 0;
+    if (resolve_path(mount_path, abs, sizeof(abs)) != 0) return 0;
+    return mount_table_find(abs) != NULL;
 }
 
 /* =========================================================================
@@ -481,10 +490,18 @@ int fs_is_mounted(const char *mount_path)
 int fs_mount(int device_id, int partition_id,
              const char *fs_type, const char *mount_path)
 {
+    char abs[MAX_PATH_LEN];
     if (!fs_type || !mount_path) return -1;
 
+    /* Mount paths are stored in the kernel's global namespace.  Convert the
+     * caller's path through its chroot/cwd first so a mount inside a chroot
+     * (e.g. "/boot" after chroot("/mnt")) lands at the right global path
+     * ("/mnt/boot") and lookups via resolve_mount see it. */
+    if (resolve_path(mount_path, abs, sizeof(abs)) != 0)
+        return -1;
+
     /* A filesystem is already mounted here (e.g. init respawn). */
-    if (fs_is_mounted(mount_path)) return -1;
+    if (mount_table_find(abs)) return -1;
 
     int fs_id = find_fs_driver(fs_type);
     if (fs_id < 0) {
@@ -507,7 +524,7 @@ int fs_mount(int device_id, int partition_id,
         }
     }
 
-    strcpy(mount_table[slot].mount_path, mount_path);
+    strcpy(mount_table[slot].mount_path, abs);
     mount_table[slot].fs_id        = fs_id;
     mount_table[slot].device_id    = device_id;
     mount_table[slot].partition_id = partition_id;
@@ -515,17 +532,41 @@ int fs_mount(int device_id, int partition_id,
     mount_table[slot].in_use       = 1;
 
     printk("[VFS] Mounted %s (dev %d, part %d) at %s\n",
-           fs_type, device_id, partition_id, mount_path);
+           fs_type, device_id, partition_id, abs);
     return 0;
 }
 
 int fs_unmount(const char *mount_path)
 {
+    char abs[MAX_PATH_LEN];
+    const char *root;
+
     if (!mount_path) return -1;
+    if (resolve_path(mount_path, abs, sizeof(abs)) != 0)
+        return -1;
+
+    /* Never unmount the caller's chroot root or any mount that contains it
+     * (e.g. the disk root mounted at /mnt after chroot("/mnt"), or the
+     * initramfs at /).  Tearing those down would destroy the live root. */
+    root = current->root;
+    if (root[0] == '\0') root = "/";
+    {
+        size_t abslen = strlen(abs);
+        /* abs is the chroot root itself or an ancestor of it: the chroot
+         * root starts with abs followed by '/' or NUL. */
+        int protects_root =
+            (strncmp(abs, root, abslen) == 0 &&
+             (root[abslen] == '\0' || root[abslen] == '/')) ||
+            strcmp(abs, "/") == 0;
+        if (protects_root) {
+            printk("[VFS] refusing to unmount root/ancestor %s\n", abs);
+            return -1;
+        }
+    }
 
     for (int i = 0; i < MAX_MOUNT_POINTS; i++) {
         if (mount_table[i].in_use &&
-            strcmp(mount_table[i].mount_path, mount_path) == 0)
+            strcmp(mount_table[i].mount_path, abs) == 0)
         {
             int fs_id = mount_table[i].fs_id;
             if (fs_drivers[fs_id].ops.unmount)
@@ -533,7 +574,7 @@ int fs_unmount(const char *mount_path)
 
             mount_table[i].in_use     = 0;
             mount_table[i].fs_private = NULL;
-            printk("[VFS] Unmounted %s\n", mount_path);
+            printk("[VFS] Unmounted %s\n", abs);
             return 0;
         }
     }
@@ -852,9 +893,20 @@ int vfs_get_mount(int index, vfs_mount_info_t *info)
 
     static const char *hd[] = { "hda", "hdb", "hdc", "hdd" };
 
+    const char *root = current->root;
+    size_t rootlen;
+    if (root[0] == '\0') root = "/";
+    rootlen = strlen(root);
     for (int i = 0; i < MAX_MOUNT_POINTS; i++) {
         if (!mount_table[i].in_use)
             continue;
+        /* Only mounts at or below the caller's chroot root are visible. */
+        if (rootlen > 1) {
+            if (strncmp(mount_table[i].mount_path, root, rootlen) != 0 ||
+                (mount_table[i].mount_path[rootlen] != '\0' &&
+                 mount_table[i].mount_path[rootlen] != '/'))
+                continue;
+        }
         if (index-- > 0)
             continue;
 
@@ -879,7 +931,16 @@ int vfs_get_mount(int index, vfs_mount_info_t *info)
             strcpy(info->m_device, "none");
         }
 
-        strcpy(info->m_path, mount_table[i].mount_path);
+        if (rootlen > 1) {
+            const char *rel = mount_table[i].mount_path + rootlen;
+            if (*rel == '\0')
+                strcpy(info->m_path, "/");
+            else
+                strncpy(info->m_path, rel, MAX_PATH_LEN - 1);
+            info->m_path[MAX_PATH_LEN - 1] = '\0';
+        } else {
+            strcpy(info->m_path, mount_table[i].mount_path);
+        }
         strcpy(info->m_fstype,
                fs_drivers[mount_table[i].fs_id].fs_name);
         return 1;
