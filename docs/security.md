@@ -126,25 +126,68 @@ harnesses keep working.  To require console login, run `/bin/login` from
   password → Login incorrect and reprompt.
 * Existing `tests/user/serial_shell_test.py` still passes.
 
-## Known gaps / future work
+## Second hardening pass (2026-12-31, later)
 
-* Symlinks are not resolved anywhere (lstat-like semantics); O_NOFOLLOW is
-  therefore trivially satisfied.  Safe symlink resolution needs component-wise
-  walking with X checks and loop limits.
-* Path checks happen on a stat before the driver re-resolves the path
-  (TOCTOU under concurrency); exec setuid metadata is from the pre-open stat.
-  A single-threaded kernel and no async user preemption reduce, but do not
-  eliminate, the window.
-* Mount flags (`nosuid`, `noexec`, `nodev`, `ro`) are ignored.
-* tmpfs/initramfs does not store per-inode mode/uid/gid (reports 0777/0666,
-  uid 0); FAT ignores DAC.  Only ext2/minix3 are fully covered.
-* No capability framework; all privilege is euid/fsuid==0.
-* `setgroups` limited to 16 groups; no `ptrace`, `seccomp`, `no_new_privs`,
-  namespaces; `prctl` only handles name get/set.
-* Some legacy syscalls/errno mappings remain rough (documented in the audit:
-  e.g. sys_read/sys_write errno collapse, getcwd return value, F_DUPFD
-  negative, ENAMETOOLONG truncation).
-* `RLIMIT_NPROC` is not enforced; NPROC/fork-bomb limiting and ELF eager
-  allocation caps remain open.
-* unprivileged `nice(-20)` / `sched_setparam` priority raising is still
-  allowed (should require CAP_SYS_NICE/RLIMIT_NICE).
+### Symbolic links and O_NOFOLLOW
+
+`vfs_resolve_links()` resolves symlinks component-wise after lexical
+normalisation: intermediate links are always followed, the final component is
+followed for open/stat/access/chdir/chmod/chown/utime and NOT followed for
+lstat-style operations (readlink, unlink, rmdir, mknod, mkdir, link source,
+rename, symlink destination).  Absolute targets are anchored at the process
+chroot through `resolve_path()`, relative targets at the link's directory,
+and a 40-link limit returns `-ELOOP`.  `O_NOFOLLOW` is translated to an
+internal flag and makes `open` of a final symlink fail with `ELOOP`
+(musl's `getspnam_r` TCB lookup works; symlink attack on `/etc/shadow`
+via `/permtest/shadowlink` is denied for uid 1000 while the same link is
+readable by root; chmod through a symlink to a root-owned file is denied).
+Verified: `ln -s` links resolve for cat/su, dangling links -> ENOENT, loops
+-> error without hanging.
+
+### Mount flags
+
+`mount_table[]` stores Linux `MS_*` flags; `sys_mount` passes its flags to
+`fs_mount_ex()`.  Enforced: `MS_RDONLY` (write/create open, truncate,
+parent-checked mutations), `MS_NOEXEC` (exec open), `MS_NODEV` (opening char/
+block device nodes), `MS_NOSUID` (exec skips setuid/setgid).  Default
+internal mounts have flags 0.
+
+### no_new_privs, scheduling, RLIMIT_NPROC, ELF caps
+
+* `prctl(PR_SET_NO_NEW_PRIVS)` (38) / `PR_GET_NO_NEW_PRIVS` (39) and
+  `PR_SET_DUMPABLE`/`PR_GET_DUMPABLE` (3/4).  no_new_privs is inherited across
+  fork and makes exec ignore setuid/setgid bits.
+* `nice()` and `sched_setparam()` refuse to *raise* priority for
+  non-root (no CAP_SYS_NICE); lowering priority still allowed.
+* `fork()` enforces `RLIMIT_NPROC` against the number of processes owned by
+  the caller's real UID (returns EAGAIN).
+* ELF loading rejects images whose total mapped size exceeds 48 MiB or the
+  task's RLIMIT_AS, and requires execute permission on the PT_INTERP
+  interpreter (`fs_open_exec`).
+* errno fixes: `getcwd` returns the length including NUL; `read`/`write`
+  validate the fd first (EBADF) and propagate negative errno instead of
+  collapsing to -1/EIO; `F_DUPFD` rejects negative minimum fd with EINVAL.
+
+### tmpfs / initramfs ownership and mode
+
+tmpfs nodes store `mode`, `uid`, `gid`; creation uses the caller's
+fsuid/fsgid and the mode/umask (no more fixed 0777/0666), and
+chmod/fchmod/chown/fchown are implemented.  initramfs extraction keeps the
+cpio mode including setuid/setgid/sticky (0xFFF) and sets owners; ramfs files
+honour the supplied mode (fixes /init and /lib interpreter execute bits).
+
+### Still open (not implemented, by design/scope)
+
+* No capability framework (`CAP_*`), no `ptrace`, `process_vm_*`, `seccomp`,
+  namespaces, `PR_SET_PDEATHSIG`, or `PR_SET_DUMPABLE`-controlled /proc.
+  All privileged checks remain `euid/fsuid == 0`.
+* Path-based checks still stat before the driver re-resolves the path, so a
+  theoretical TOCTOU window exists; the kernel is single-CPU and does not
+  preempt user syscalls, which makes it hard to exercise, but it is not
+  formally eliminated (inode-handle based VFS would be required).
+* FAT/ISO9660 have no DAC storage; FAT files report synthetic 0644/0755
+  root-owned modes (mount options uid=/gid=/umask= not implemented).
+* Some legacy syscall errno mappings remain rough (e.g. `readv`/`writev`
+  count >16 truncation, `sys_lseek` mapping) and `RLIMIT_NPROC` counts only
+  by real UID.
+* `prctl` still lacks full option coverage; `/proc/tasks` is world-readable.

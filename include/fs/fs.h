@@ -31,6 +31,7 @@ struct fs_volume_info;
 #define O_TRUNC      0x0800   /* truncate file on open */
 #define O_NONBLOCK   0x1000   /* don't block on reads/writes when no data */
 #define O_CLOEXEC    0x2000   /* close-on-exec (stored per-fd, not on file) */
+#define O_NOFOLLOW   0x4000   /* do not follow a final symlink */
 
 /* Standard file descriptors (reserved) */
 #define STDIN_FD   0
@@ -283,6 +284,11 @@ int fs_probe_volume(int device_id, int partition_id,
 
 int fs_mount(int device_id, int partition_id, const char *fs_type,
              const char *mount_path);
+/* Same, with Linux MS_* flags (ro/nosuid/nodev/noexec are enforced). */
+int fs_mount_ex(int device_id, int partition_id, const char *fs_type,
+                const char *mount_path, unsigned long flags);
+/* MS_* flags of the mount containing path (0 if unknown). */
+int fs_mount_flags_for(const char *path);
 int fs_unmount(const char *mount_path);
 
 /** Returns 1 if a filesystem is mounted at the given path, else 0. */

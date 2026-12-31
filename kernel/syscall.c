@@ -100,6 +100,8 @@ static int sys_write(int fd, const char *user_buf, size_t count)
 {
     char kernel_buf[4096];
     
+    if (!fs_fd_valid(fd))
+        return -EBADF;
     /* Validate buffer */
     if (!valid_user_pointer(user_buf, count)) {
         return -EFAULT;
@@ -122,7 +124,8 @@ static int sys_write(int fd, const char *user_buf, size_t count)
         /* Write to VFS */
         int n = fs_write(fd, kernel_buf, chunk);
         if (n < 0) {
-            return total_written > 0 ? (int)total_written : -EIO;
+            return total_written > 0 ? (int)total_written
+                                     : (n < -1 ? n : -EIO);
         }
         
         total_written += n;
@@ -147,6 +150,8 @@ static int sys_read(int fd, char *user_buf, size_t count)
 {
     char kernel_buf[4096];
     
+    if (!fs_fd_valid(fd))
+        return -EBADF;
     /* Validate buffer */
     if (!valid_user_pointer(user_buf, count)) {
         return -EFAULT;
@@ -163,7 +168,7 @@ static int sys_read(int fd, char *user_buf, size_t count)
         /* Read from VFS */
         int n = fs_read(fd, kernel_buf, chunk);
         if (n < 0) {
-            return total_read > 0 ? (int)total_read : n;
+            return total_read > 0 ? (int)total_read : (n < -1 ? n : -EIO);
         }
         if (n == 0) {
             break;  /* EOF */
@@ -323,7 +328,7 @@ static int sys_getcwd(char *user_buf, size_t size)
         return -ERANGE;
     if (copy_to_user(user_buf, kbuf, strlen(kbuf) + 1) < 0)
         return -EFAULT;
-    return 0;
+    return (int)strlen(kbuf) + 1;   /* Linux getcwd returns length incl. NUL */
 }
 /* Copy a NUL-terminated path from userspace into a kernel buffer, returning
  * an errno rather than the legacy helper's -1. */
@@ -1105,6 +1110,8 @@ static int sys_fcntl(int fd, int cmd, uint32_t arg)
 
     switch (cmd) {
         case F_DUPFD: {
+            if ((int)arg < 0)
+                return -EINVAL;
             int r = fs_dup_min(fd, (int)arg, 0);
             if (r < 0)
                 return r;
@@ -1787,7 +1794,7 @@ static int sys_mount(const char *user_source, const char *user_target,
                      const char *user_fstype, unsigned long flags,
                      const void *data)
 {
-    (void)flags; (void)data;
+    (void)data;
 
     /* Only root may mount. */
     if (current->euid != 0)
@@ -1855,7 +1862,7 @@ static int sys_mount(const char *user_source, const char *user_target,
         fstype[sizeof(fstype) - 1] = '\0';
     }
 
-    if (fs_mount(dev_id, minor, fstype, target) < 0)
+    if (fs_mount_ex(dev_id, minor, fstype, target, flags) < 0)
         return -EINVAL;
     return 0;
 }
@@ -2543,6 +2550,8 @@ int sys_sched_setparam(int pid, void *user_param)
         return -EFAULT;
     if (p.sched_priority < -20) p.sched_priority = -20;
     if (p.sched_priority > 19)  p.sched_priority = 19;
+    if (current->euid != 0 && p.sched_priority < task->priority)
+        return -EPERM;      /* no CAP_SYS_NICE: cannot raise priority */
     task->priority = p.sched_priority;
     return 0;
 }
@@ -2694,6 +2703,18 @@ int sys_prctl(int option, uint32_t arg2, uint32_t arg3,
                 return -EFAULT;
             return 0;
         }
+        case 3:   /* PR_GET_DUMPABLE */
+            return current->dumpable ? 1 : 0;
+        case 4:   /* PR_SET_DUMPABLE */
+            current->dumpable = (arg2 == 0) ? 0 : 1;
+            return 0;
+        case 38:  /* PR_SET_NO_NEW_PRIVS */
+            if (arg2 != 1 || arg3 || arg4 || arg5)
+                return -EINVAL;
+            current->no_new_privs = 1;
+            return 0;
+        case 39:  /* PR_GET_NO_NEW_PRIVS */
+            return current->no_new_privs ? 1 : 0;
         default:
             return -EINVAL;
     }

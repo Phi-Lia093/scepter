@@ -114,6 +114,8 @@ typedef struct task_struct {
     uint32_t      groups[16];    /* supplementary group list         */
     uint32_t      umask;         /* file creation mask               */
     uint32_t      personality;   /* execution domain (PER_LINUX=0)   */
+    uint8_t       no_new_privs;  /* PR_SET_NO_NEW_PRIVS: no setuid on exec */
+    uint8_t       dumpable;      /* PR_SET_DUMPABLE (informational)  */
     uint32_t      rlimit_cur[RLIM_NLIMITS];   /* soft limits         */
     uint32_t      rlimit_max[RLIM_NLIMITS];   /* hard limits         */
     uintptr_t cleartid;      /* set_tid_address pointer (0=none) */

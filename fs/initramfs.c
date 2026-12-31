@@ -120,7 +120,7 @@ static int cpio_extract(void *root, const uint8_t *buf, size_t len)
                     return -1;
             }
             if (ramfs_add_file(root, rel, buf + data_off, filesize,
-                               mode & 0x1FFu) < 0)
+                               mode & 0xFFFu) < 0)
                 return -1;
             files++;
         }

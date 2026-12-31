@@ -30,6 +30,9 @@ typedef struct tmpfs_node {
     uint64_t   mtime;       /* seconds since boot (approx) */
     uint8_t   *data;        /* regular file contents */
     uint32_t   capacity;    /* allocated bytes for data */
+    uint32_t   mode;        /* permission bits incl setuid/setgid/sticky */
+    uint32_t   uid;
+    uint32_t   gid;
 
     int        refcount;    /* 1 (directory link) + open handles */
 
@@ -65,6 +68,9 @@ static tmpfs_node_t *node_alloc(const char *name, uint8_t type)
     strncpy(n->name, name, sizeof(n->name) - 1);
     n->name[sizeof(n->name) - 1] = '\0';
     n->type      = type;
+    n->mode      = (type == DT_DIR) ? 0755 : 0644;
+    n->uid       = 0;
+    n->gid       = 0;
     n->inode     = tmpfs_next_inode++;
     n->refcount  = 1;
     INIT_LIST_HEAD(&n->children);
@@ -267,6 +273,9 @@ static int tmpfs_open(void *fs_private, const char *path, int flags,
         if (!parent) return -1;
         n = node_alloc(leaf, DT_REG);
         if (!n) return -1;
+        n->mode   = mode & 07777;
+        n->uid    = current->fsuid;
+        n->gid    = current->fsgid;
         n->parent = parent;
         n->mtime  = now_secs();
         list_add_tail(&n->list, &parent->children);
@@ -407,7 +416,6 @@ static int tmpfs_readdir(void *file_private, dirent_t *dirent)
 
 static int tmpfs_mkdir(void *fs_private, const char *path, uint32_t mode)
 {
-    (void)mode;
     tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
 
     if (lookup(root, path))
@@ -419,6 +427,9 @@ static int tmpfs_mkdir(void *fs_private, const char *path, uint32_t mode)
 
     tmpfs_node_t *n = node_alloc(leaf, DT_DIR);
     if (!n) return -1;
+    n->mode   = mode & 07777;
+    n->uid    = current->fsuid;
+    n->gid    = current->fsgid;
     n->parent = parent;
     n->mtime  = now_secs();
     list_add_tail(&n->list, &parent->children);
@@ -486,9 +497,9 @@ static void node_stat(tmpfs_node_t *n, stat_t *st)
     st->ctime = n->mtime;
     st->atime = n->atime;
     st->mtime = n->mtime;
-    st->mode  = (n->type == DT_DIR) ? 0777 : 0666;
-    st->uid   = 0;
-    st->gid   = 0;
+    st->mode  = n->mode;
+    st->uid   = n->uid;
+    st->gid   = n->gid;
 }
 
 static int tmpfs_stat(void *fs_private, const char *path, stat_t *st)
@@ -518,13 +529,37 @@ static int tmpfs_fstat(void *file_private, stat_t *st)
 
 static int tmpfs_chmod(void *fs_private, const char *path, uint32_t mode)
 {
-    (void)fs_private; (void)path; (void)mode;
-    return 0;   /* no permission enforcement in tmpfs */
+    tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
+    tmpfs_node_t *n = lookup(root, path);
+    if (!n) return -1;
+    n->mode = mode & 07777;
+    return 0;
 }
 
 static int tmpfs_fchmod(void *file_private, uint32_t mode)
 {
-    (void)file_private; (void)mode;
+    tmpfs_file_t *f = (tmpfs_file_t *)file_private;
+    if (!f || !f->node) return -1;
+    f->node->mode = mode & 07777;
+    return 0;
+}
+
+static int tmpfs_chown(void *fs_private, const char *path, int uid, int gid)
+{
+    tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
+    tmpfs_node_t *n = lookup(root, path);
+    if (!n) return -1;
+    if (uid >= 0) n->uid = (uint32_t)uid;
+    if (gid >= 0) n->gid = (uint32_t)gid;
+    return 0;
+}
+
+static int tmpfs_fchown(void *file_private, int uid, int gid)
+{
+    tmpfs_file_t *f = (tmpfs_file_t *)file_private;
+    if (!f || !f->node) return -1;
+    if (uid >= 0) f->node->uid = (uint32_t)uid;
+    if (gid >= 0) f->node->gid = (uint32_t)gid;
     return 0;
 }
 
@@ -594,6 +629,8 @@ fs_ops_t tmpfs_ops = {
     .fstat    = tmpfs_fstat,
     .chmod    = tmpfs_chmod,
     .fchmod   = tmpfs_fchmod,
+    .chown    = tmpfs_chown,
+    .fchown   = tmpfs_fchown,
     .mknod    = tmpfs_mknod,
     .utime    = tmpfs_utime,
     .futime   = tmpfs_futime,
@@ -665,7 +702,9 @@ int ramfs_add_file(void *fs_private, const char *path, const void *data,
     n->size = (uint32_t)size;
     n->mtime = now_secs();
     n->atime = n->mtime;
-    (void)mode;
+    n->mode = mode & 07777;
+    n->uid = 0;
+    n->gid = 0;
     return 0;
 }
 
@@ -682,6 +721,7 @@ int ramfs_add_dir(void *fs_private, const char *path)
     if (n) return n->type == DT_DIR ? 0 : -1;
     n = node_alloc(leaf, DT_DIR);
     if (!n) return -1;
+    n->mode = 0755;
     n->parent = parent;
     list_add_tail(&n->list, &parent->children);
     return 0;

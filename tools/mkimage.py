@@ -298,7 +298,7 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
         "etc/sudoers": 0o440,
     }
     for rel, data in _read_tree(crt_root):
-        mode = SPECIAL_MODES.get(rel, 0o755 if (rel == "init" or rel.startswith("bin/")) else 0o644)
+        mode = SPECIAL_MODES.get(rel, 0o755 if (rel == "init" or rel.startswith("bin/") or rel.startswith("lib/")) else 0o644)
         ext2.add_file(rel, data, mode)
     ext2_bytes = ext2.finalize()
     assert len(ext2_bytes) == root_size

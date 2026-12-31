@@ -205,6 +205,20 @@ static int elf_load_common(struct task_struct *task, int fd,
 
     /* Map every region once: each page is allocated and mapped a single
      * time even when two segments share a page (segment boundary pages). */
+    /* Bound total image size: eager allocation must respect RLIMIT_AS and a
+     * sane per-image cap (prevents an unprivileged OOM via giant p_memsz). */
+    {
+        uint64_t total = 0;
+        for (uint32_t r = 0; r < nregions; r++)
+            total += (uint64_t)(regions[r].hi - regions[r].lo);
+        if (total > (48ULL << 20) ||
+            (task->rlimit_cur[RLIMIT_AS] != RLIM_INFINITY &&
+             total + task->mm.total_vm > task->rlimit_cur[RLIMIT_AS])) {
+            kfree(regions);
+            return -ENOMEM;
+        }
+    }
+
     uintptr_t min_vaddr = UINTPTR_MAX;
     uintptr_t max_end   = 0;
     vma_t *last_vma = NULL;
@@ -519,7 +533,8 @@ static int load_elf(struct task_struct *task, int fd, uint32_t file_size,
         if (interp[0] != '/')
             return -ENOEXEC;
 
-        int ifd = fs_open(interp, O_RDONLY, 0);
+        stat_t ist;
+        int ifd = fs_open_exec(interp, &ist);
         if (ifd < 0)
             return -ENOENT;
 

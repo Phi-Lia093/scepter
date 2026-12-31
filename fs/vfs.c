@@ -19,6 +19,7 @@ typedef struct {
     int       partition_id;
     void     *fs_private;
     int       in_use;
+    unsigned long flags;   /* Linux MS_* mount flags (ro/nosuid/nodev/noexec) */
 } mount_point_t;
 
 typedef struct {
@@ -412,6 +413,113 @@ static mount_point_t *resolve_mount(const char *abs_path,
     return mp;
 }
 
+#define VFS_MS_RDONLY 1UL
+#define VFS_MS_NOSUID 2UL
+#define VFS_MS_NODEV  4UL
+#define VFS_MS_NOEXEC 8UL
+
+/* Linux MS_* mount flags for a resolved absolute path. */
+static unsigned long vfs_msflags_abs(const char *abs)
+{
+    const char *rel;
+    mount_point_t *mp = resolve_mount(abs, &rel);
+    return mp ? mp->flags : 0;
+}
+
+int fs_mount_flags_for(const char *path)
+{
+    char abs[MAX_PATH_LEN];
+    if (!path || resolve_path(path, abs, sizeof(abs)) != 0)
+        return 0;
+    return (int)vfs_msflags_abs(abs);
+}
+
+/* Resolve symbolic links in an already-normalised absolute path.
+ * follow_final: follow a symlink in the last component (stat/open style) or
+ * stop at it (lstat/unlink/readlink style).  Intermediate symlinks are
+ * always followed.  Absolute link targets are anchored at the process
+ * chroot via resolve_path(); a 40-link limit returns -ELOOP. */
+static int vfs_stat_abs(const char *abs, stat_t *st);
+static int vfs_resolve_links(char *abs, size_t sz, int follow_final)
+{
+    for (int depth = 0; depth < 40; depth++) {
+        char cur[MAX_PATH_LEN];
+        size_t clen = strlen(abs);
+        if (clen >= sizeof(cur)) return -ENAMETOOLONG;
+        memcpy(cur, abs, clen + 1);
+        int replaced = 0;
+        size_t pos = 1;
+        while (pos <= clen) {
+            size_t next = pos;
+            while (next < clen && cur[next] != '/') next++;
+            if (next > pos) {
+                char prefix[MAX_PATH_LEN];
+                if (next >= sizeof(prefix)) return -ENAMETOOLONG;
+                memcpy(prefix, cur, next);
+                prefix[next] = '\0';
+                stat_t st;
+                if (vfs_stat_abs(prefix, &st) < 0)
+                    break;                  /* nonexistent component */
+                if (st.type == DT_SYMLINK) {
+                    int is_final = (next == clen);
+                    if (is_final && !follow_final)
+                        return 0;
+                    const char *rel;
+                    mount_point_t *mp = resolve_mount(prefix, &rel);
+                    if (!mp || !fs_drivers[mp->fs_id].ops.readlink)
+                        return -ELOOP;
+                    char target[MAX_PATH_LEN];
+                    int n = fs_drivers[mp->fs_id].ops.readlink(
+                        mp->fs_private, rel, target, sizeof(target) - 1);
+                    if (n < 0) return -ELOOP;
+                    if ((size_t)n >= sizeof(target)) n = sizeof(target) - 1;
+                    target[n] = '\0';
+                    if (n == 0) return -ENOENT;
+
+                    char joined[MAX_PATH_LEN * 2];
+                    size_t jl = 0;
+                    const char *base;
+                    char dirbuf[MAX_PATH_LEN];
+                    if (target[0] == '/') {
+                        base = "";
+                    } else {
+                        /* dirname(prefix) */
+                        char *sl = strrchr(prefix, '/');
+                        if (!sl || sl == prefix) {
+                            strcpy(dirbuf, "/");
+                        } else {
+                            size_t dl = (size_t)(sl - prefix);
+                            if (dl >= sizeof(dirbuf)) return -ENAMETOOLONG;
+                            memcpy(dirbuf, prefix, dl);
+                            dirbuf[dl] = '\0';
+                        }
+                        base = dirbuf;
+                    }
+                    size_t bl = strlen(base), tl = (size_t)n;
+                    size_t sl2 = clen - next;   /* suffix starting at '/' or 0 */
+                    if (bl + tl + sl2 + 4 >= sizeof(joined))
+                        return -ENAMETOOLONG;
+                    if (bl) { memcpy(joined, base, bl); jl = bl; }
+                    if (jl == 0 || joined[jl - 1] != '/') joined[jl++] = '/';
+                    memcpy(joined + jl, target, tl); jl += tl;
+                    if (sl2) { memcpy(joined + jl, cur + next, sl2); jl += sl2; }
+                    joined[jl] = '\0';
+                    if (resolve_path(joined, abs, sz) != 0)
+                        return -ENAMETOOLONG;
+                    replaced = 1;
+                    break;
+                }
+            }
+            if (next >= clen) break;
+            pos = next + 1;
+        }
+        if (!replaced)
+            return 0;
+    }
+    return -ELOOP;
+}
+
+
 /* =========================================================================
  * POSIX discretionary access control
  *
@@ -452,6 +560,7 @@ static int vfs_stat_abs(const char *abs, stat_t *st)
         return -1;
     return fs_drivers[fs_id].ops.stat(mp->fs_private, rel, st);
 }
+
 
 /* mask: bit 0 = execute/search, bit 1 = write, bit 2 = read. */
 static int vfs_perm_check(const stat_t *st, int mask)
@@ -540,6 +649,8 @@ static int vfs_check_parent(const char *abs, int mask, const stat_t *victim)
     stat_t pst;
     if (vfs_split_parent(abs, parent, sizeof(parent), leaf, sizeof(leaf)) < 0)
         return -EACCES;
+    if (vfs_msflags_abs(abs) & VFS_MS_RDONLY)
+        return -EROFS;
     if (vfs_stat_abs(parent, &pst) < 0)
         return -ENOENT;
     if (pst.type != DT_DIR)
@@ -649,8 +760,9 @@ int fs_is_mounted(const char *mount_path)
  * Mount Management
  * ========================================================================= */
 
-int fs_mount(int device_id, int partition_id,
-             const char *fs_type, const char *mount_path)
+int fs_mount_ex(int device_id, int partition_id,
+                const char *fs_type, const char *mount_path,
+                unsigned long flags)
 {
     char abs[MAX_PATH_LEN];
     if (!fs_type || !mount_path) return -1;
@@ -692,10 +804,17 @@ int fs_mount(int device_id, int partition_id,
     mount_table[slot].partition_id = partition_id;
     mount_table[slot].fs_private   = fs_private;
     mount_table[slot].in_use       = 1;
+    mount_table[slot].flags        = flags;
 
     printk("[VFS] Mounted %s (dev %d, part %d) at %s\n",
            fs_type, device_id, partition_id, abs);
     return 0;
+}
+
+int fs_mount(int device_id, int partition_id,
+             const char *fs_type, const char *mount_path)
+{
+    return fs_mount_ex(device_id, partition_id, fs_type, mount_path, 0);
 }
 
 int fs_unmount(const char *mount_path)
@@ -764,6 +883,10 @@ static int fs_open_impl(const char *path, int flags, uint32_t mode,
 
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    {
+        int lr = vfs_resolve_links(abs, sizeof(abs), !(flags & O_NOFOLLOW));
+        if (lr < 0) return lr;
+    }
 
     const char *rel_path;
     mount_point_t *mp = resolve_mount(abs, &rel_path);
@@ -777,9 +900,12 @@ static int fs_open_impl(const char *path, int flags, uint32_t mode,
             return sr;
     }
     int existed = (vfs_stat_abs(abs, &ost) == 0);
+    unsigned long mfl = mp->flags;
 
     /* ---- POSIX file permission check ---------------------------------- */
     if (is_exec) {
+        if (mfl & VFS_MS_NOEXEC)
+            return -EACCES;
         /* execve: regular file + execute permission (not read permission). */
         if (!existed)
             return -ENOENT;
@@ -804,10 +930,17 @@ static int fs_open_impl(const char *path, int flags, uint32_t mode,
             need |= 2;
         if (ost.type == DT_DIR && acc != O_RDONLY)
             return -EISDIR;
+        if ((mfl & VFS_MS_NODEV) &&
+            (ost.type == DT_CHRDEV || ost.type == DT_BLKDEV))
+            return -EACCES;
+        if ((need & 2) && (mfl & VFS_MS_RDONLY))
+            return -EROFS;
         int pr = vfs_perm_check(&ost, need);
         if (pr < 0)
             return pr;
     } else if (flags & O_CREAT) {
+        if (mfl & VFS_MS_RDONLY)
+            return -EROFS;
         /* Creating a file requires write+search on the parent directory. */
         int pr = vfs_check_parent(abs, 2 | 1, NULL);
         if (pr < 0)
@@ -1057,6 +1190,8 @@ int fs_truncate(int fd, uint32_t length)
     open_file_t *file = fde->file;
     if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
         return -EINVAL;
+    if (file->path[0] && (vfs_msflags_abs(file->path) & VFS_MS_RDONLY))
+        return -EROFS;
     if ((file->flags & O_RDWR) == O_RDONLY) return -1;
 
     if (fs_drivers[file->fs_id].ops.truncate)
@@ -1190,6 +1325,7 @@ int fs_mkdir(const char *path, uint32_t mode)
     char abs[MAX_PATH_LEN];
     stat_t st;
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 0); if (lr < 0) return lr; }
 
     const char *rel;
     mount_point_t *mp = resolve_mount(abs, &rel);
@@ -1214,6 +1350,7 @@ int fs_rmdir(const char *path)
 
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 0); if (lr < 0) return lr; }
 
     const char *rel;
     mount_point_t *mp = resolve_mount(abs, &rel);
@@ -1238,6 +1375,7 @@ int fs_unlink(const char *path)
 
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 0); if (lr < 0) return lr; }
 
     const char *rel;
     mount_point_t *mp = resolve_mount(abs, &rel);
@@ -1262,7 +1400,9 @@ int fs_rename(const char *old_path, const char *new_path)
 
     char abs_old[MAX_PATH_LEN], abs_new[MAX_PATH_LEN];
     if (resolve_path(old_path, abs_old, sizeof(abs_old)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs_old, sizeof(abs_old), 0); if (lr < 0) return lr; }
     if (resolve_path(new_path, abs_new, sizeof(abs_new)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs_new, sizeof(abs_new), 0); if (lr < 0) return lr; }
 
     /* Both paths must be on the same filesystem */
     const char *rel_old = NULL , *rel_new = NULL;
@@ -1295,6 +1435,7 @@ int fs_stat(const char *path, stat_t *st)
 
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 1); if (lr < 0) return lr; }
 
     const char *rel;
     mount_point_t *mp = resolve_mount(abs, &rel);
@@ -1350,6 +1491,7 @@ int fs_access_perm(const char *path, int mask)
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0)
         return -ENOENT;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 1); if (lr < 0) return lr; }
     if (vfs_stat_abs(abs, &st) < 0)
         return -ENOENT;
     if (mask & 1) {
@@ -1370,6 +1512,7 @@ int fs_chdir(const char *path)
 
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 1); if (lr < 0) return lr; }
 
     {
         int sr = vfs_check_search(abs);
@@ -1708,7 +1851,9 @@ int fs_link(const char *old_path, const char *new_path)
     if (!old_path || !new_path) return -1;
     char abs_old[MAX_PATH_LEN], abs_new[MAX_PATH_LEN];
     if (resolve_path(old_path, abs_old, sizeof(abs_old)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs_old, sizeof(abs_old), 0); if (lr < 0) return lr; }
     if (resolve_path(new_path, abs_new, sizeof(abs_new)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs_new, sizeof(abs_new), 0); if (lr < 0) return lr; }
 
     const char *rel_old, *rel_new;
     mount_point_t *mp_old = resolve_mount(abs_old, &rel_old);
@@ -1741,6 +1886,7 @@ int fs_symlink(const char *target, const char *new_path)
     if (!target || !new_path) return -1;
     char abs_new[MAX_PATH_LEN];
     if (resolve_path(new_path, abs_new, sizeof(abs_new)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs_new, sizeof(abs_new), 0); if (lr < 0) return lr; }
 
     const char *rel_new;
     mount_point_t *mp = resolve_mount(abs_new, &rel_new);
@@ -1766,6 +1912,7 @@ int fs_readlink(const char *path, char *buf, size_t bufsize)
     if (!path || !buf) return -1;
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 0); if (lr < 0) return lr; }
 
     const char *rel;
     mount_point_t *mp = resolve_mount(abs, &rel);
@@ -1781,6 +1928,7 @@ int fs_chmod(const char *path, uint32_t mode)
     if (!path) return -1;
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 1); if (lr < 0) return lr; }
 
     const char *rel;
     mount_point_t *mp = resolve_mount(abs, &rel);
@@ -1840,6 +1988,7 @@ int fs_mknod(const char *path, uint32_t mode, uint32_t dev)
     if (!path) return -1;
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 0); if (lr < 0) return lr; }
 
     const char *rel;
     mount_point_t *mp = resolve_mount(abs, &rel);
@@ -1870,6 +2019,7 @@ int fs_utime(const char *path, uint64_t atime, uint64_t mtime)
     if (!path) return -1;
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 1); if (lr < 0) return lr; }
 
     const char *rel;
     mount_point_t *mp = resolve_mount(abs, &rel);
@@ -1915,6 +2065,7 @@ int fs_chown(const char *path, int uid, int gid)
     if (!path) return -1;
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 1); if (lr < 0) return lr; }
 
     const char *rel;
     mount_point_t *mp = resolve_mount(abs, &rel);

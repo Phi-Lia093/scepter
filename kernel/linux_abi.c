@@ -43,6 +43,8 @@ int linux_open_flags_to_kernel(int flags)
         kflags |= O_DIRECTORY;
     if (flags & LINUX_O_CLOEXEC)
         kflags |= O_CLOEXEC;
+    if (flags & LINUX_O_NOFOLLOW)
+        kflags |= O_NOFOLLOW;
 
     /* Flag semantics that the VFS cannot currently provide.  Reject rather
      * than silently changing the program's requested behavior.  O_TMPFILE

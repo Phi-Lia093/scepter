@@ -205,3 +205,13 @@ path search checks.  Added su/sudo/login + /etc/passwd, group, shadow ($6$),
 sudoers (tools/mkusers.py) and setuid modes in mkimage.  tests/user/permtest
 (25 checks) PASS on serial console; su/sudo/login manual flows verified;
 serial_shell_test still passes.  See docs/security.md.
+
+
+Second security pass (2026-12-31): symlink resolution + O_NOFOLLOW (symlink
+to /etc/shadow denied for uid 1000; dangling/loop handled; chmod via symlink
+denied), mount MS_RDONLY/NOSUID/NODEV/NOEXEC, no_new_privs + dumpable prctl,
+nice/sched priority restriction, RLIMIT_NPROC, ELF size/AS caps + interpreter
+X check, getcwd/read/write/F_DUPFD errno fixes, tmpfs/initramfs per-inode
+mode/uid/gid + chmod/chown, mkimage lib/ execute bits.  permtest 25/25 still
+passes after boot+image fixes (ramfs mode handling for /init and /lib was
+required); su/sudo/login still verified earlier in the session.

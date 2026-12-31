@@ -816,6 +816,10 @@ int sys_nice(int inc)
         prio = -20;
     if (prio > 19)
         prio = 19;
+    /* Unprivileged processes may only lower their priority (raise nice),
+     * never gain a higher scheduling priority (no CAP_SYS_NICE). */
+    if (task->euid != 0 && prio < task->priority)
+        return -EPERM;
     task->priority = prio;
     return prio;
 }

@@ -190,6 +190,19 @@ static void fork_cleanup_failed(task_struct_t *child)
 static int fork_common(registers_t *regs, uint32_t child_stack)
 {
     task_struct_t *parent = current;
+
+    /* RLIMIT_NPROC: cap the number of processes for this real UID. */
+    if (parent->rlimit_cur[RLIMIT_NPROC] != RLIM_INFINITY) {
+        unsigned long n = 0;
+        list_head_t *pos, *tl = task_list_head();
+        list_for_each(pos, tl) {
+            task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+            if (t->pid != 0 && t->uid == parent->uid)
+                n++;
+        }
+        if (n >= parent->rlimit_cur[RLIMIT_NPROC])
+            return -EAGAIN;
+    }
     
     /* Allocate new task structure */
     task_struct_t *child = alloc_task();
@@ -220,6 +233,8 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
     memcpy(child->groups, parent->groups, sizeof(child->groups));
     child->umask = parent->umask;
     child->personality = parent->personality;
+    child->no_new_privs = parent->no_new_privs;
+    child->dumpable = parent->dumpable;
     memcpy(child->rlimit_cur, parent->rlimit_cur, sizeof(child->rlimit_cur));
     memcpy(child->rlimit_max, parent->rlimit_max, sizeof(child->rlimit_max));
     child->cleartid = 0;
@@ -890,11 +905,12 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     /* Apply setuid/setgid exec semantics now that every fallible loader step
      * has succeeded.  Saved IDs are reset to the new effective IDs on every
      * exec (POSIX); a non-setuid exec leaves euid/egid unchanged. */
-    if (exec_st.mode & 04000) {
+    int exec_mflags = fs_mount_flags_for(kernel_path);
+    if (!task->no_new_privs && !(exec_mflags & 2) && (exec_st.mode & 04000)) {
         task->euid = exec_st.uid;
         task->fsuid = exec_st.uid;
     }
-    if (exec_st.mode & 02000) {
+    if (!task->no_new_privs && !(exec_mflags & 2) && (exec_st.mode & 02000)) {
         task->egid = exec_st.gid;
         task->fsgid = exec_st.gid;
     }

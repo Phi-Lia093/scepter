@@ -42,6 +42,7 @@
 #define EDOM            33
 #define ERANGE          34
 #define ENAMETOOLONG    36
+#define ELOOP           40
 #define ENOSYS          38
 #define ENOTEMPTY       39
 
