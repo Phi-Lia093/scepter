@@ -185,3 +185,11 @@ shell, arrow history).  Interactive serial test `tests/user/serial_shell_test.py
 passes (prompt/echo/history/Ctrl-C/still alive).  Known limits: serial tty
 counts follow detected UARTs (max 4); PS/2 key repeat and VT-scoped input
 buffering are not implemented (keyboard input goes to the active VT).
+
+Cursor/ANSI/termios (2026-12-31): graphics-console software cursor now blinks
+(500 ms half-period, ticked from timer_tick); VGA cursor enable; DECTCEM
+`sC?25h/l`; extended ANSI (ED/EL/IL/DL/ICH/DCH/SU/SD/DECSTBM/DECSC-DECRC/SGR
+90-107/reverse/DSR/DA/RIS); termios ioctls TCFLSH/TCSBRK/TCXONC/IXON software
+flow control/TIOCINQ/FIONREAD/TIOCOUTQ/TIOCSWINSZ+SIGWINCH/modem-line
+TIOCM*/TIOCGSOFTCAR/TIOCSSOFTCAR/TIOCGSID.  Screendumps verified the cursor
+toggles (384-byte cell diff every 500 ms); serial shell test still passes.

@@ -37,7 +37,7 @@ typedef enum {
 } tty_state_t;
 
 typedef struct {
-    uint16_t *cells;      /* cols*rows cells: (fg << 12) | (bg << 8) | char */
+    uint16_t *cells;      /* cols*rows VGA cells: char | (attribute << 8), attr = fg | bg<<4 */
     uint8_t  col, row;
     int      cols, rows;
     tty_color_t fg, bg;
@@ -46,6 +46,13 @@ typedef struct {
     int      param_count;
     int      current_param;
     uint8_t  bold;
+    uint8_t  reverse;       /* SGR 7: swap fg/bg on output */
+    uint8_t  out_stopped;   /* IXON: output paused by VSTOP (^S) */
+    uint8_t  cursor_visible;/* DECTCEM (CSI ?25 h/l) */
+    uint8_t  saved_valid;
+    uint8_t  saved_col, saved_row, saved_fg, saved_bg;
+    int      top_margin, bottom_margin;   /* scroll region (inclusive, 0-based) */
+    int      priv;          /* CSI started with '?' */
     struct kernel_termios termios;
     char     line_buf[TTY_LINE_MAX];
     int      line_len, line_pos, line_ready;
@@ -113,6 +120,8 @@ static void vt_resize(vt_t *v, int cols, int rows)
     v->cells = cells;
     v->cols = cols;
     v->rows = rows;
+    v->top_margin = 0;
+    v->bottom_margin = rows - 1;
     if (v->col >= cols) v->col = 0;
     if (v->row >= rows) v->row = rows - 1;
 }
@@ -121,6 +130,9 @@ static void vt_write_cell(vt_t *v, int col, int row, char c, uint8_t fg, uint8_t
 {
     if (col < 0 || row < 0 || col >= v->cols || row >= v->rows || !v->cells)
         return;
+    if (v->reverse) {
+        uint8_t t = fg; fg = bg; bg = t;
+    }
     /* Low byte = character, high byte = VGA attribute: bits 0-3 foreground,
      * bits 4-7 background (matches the hardware text buffer and gfxcon). */
     v->cells[row * v->cols + col] =
@@ -131,8 +143,12 @@ static void vt_write_cell(vt_t *v, int col, int row, char c, uint8_t fg, uint8_t
 
 static void vt_update_cursor(vt_t *v)
 {
-    if (v == &vts[active_vt] && tty_be_ready)
-        tty_be.set_cursor(v->col, v->row);
+    if (v == &vts[active_vt] && tty_be_ready) {
+        if (tty_be.cursor_enable)
+            tty_be.cursor_enable(v->cursor_visible);
+        if (v->cursor_visible)
+            tty_be.set_cursor(v->col, v->row);
+    }
 }
 
 static void vt_clear_hw(vt_t *v)
@@ -177,57 +193,274 @@ static void vt_newline(vt_t *v)
     }
 }
 
+/* Queue bytes into the VT's input side (terminal replies to DSR/DA). */
+static void vt_reply(vt_t *v, const char *s)
+{
+    while (*s) {
+        if (v->raw_len < TTY_LINE_MAX)
+            v->raw_buf[v->raw_len++] = *s;
+        s++;
+    }
+}
+
+static int param_or(const vt_t *v, int i, int def)
+{
+    if (i < v->param_count && v->params[i] > 0)
+        return v->params[i];
+    return def;
+}
+
+static uint16_t vt_blank_cell(vt_t *v)
+{
+    uint8_t fg = (uint8_t)v->fg, bg = (uint8_t)v->bg;
+    if (v->reverse) { uint8_t t = fg; fg = bg; bg = t; }
+    return (uint16_t)(' ' | (uint16_t)((fg & 0x0F) | ((bg & 0x0F) << 4)) << 8);
+}
+
+static void vt_scroll_up(vt_t *v, int top, int bottom, int count)
+{
+    if (count <= 0 || !v->cells)
+        return;
+    if (count > bottom - top + 1)
+        count = bottom - top + 1;
+    for (int r = top; r + count <= bottom; r++)
+        memcpy(&v->cells[r * v->cols], &v->cells[(r + count) * v->cols],
+               (size_t)v->cols * sizeof(uint16_t));
+    for (int r = bottom - count + 1; r <= bottom; r++)
+        for (int c = 0; c < v->cols; c++)
+            v->cells[r * v->cols + c] = vt_blank_cell(v);
+    if (tty_be_ready && v == &vts[active_vt]) {
+        tty_be.clear();
+        for (int r = 0; r < v->rows; r++)
+            for (int c = 0; c < v->cols; c++) {
+                uint16_t cell = v->cells[r * v->cols + c];
+                uint8_t attr = (uint8_t)(cell >> 8);
+                tty_be.write_cell(c, r, (char)(cell & 0xFF), attr & 0x0F, (attr >> 4) & 0x0F);
+            }
+    }
+}
+
+static void vt_scroll_down(vt_t *v, int top, int bottom, int count)
+{
+    if (count <= 0 || !v->cells)
+        return;
+    if (count > bottom - top + 1)
+        count = bottom - top + 1;
+    for (int r = bottom; r - count >= top; r--)
+        memcpy(&v->cells[r * v->cols], &v->cells[(r - count) * v->cols],
+               (size_t)v->cols * sizeof(uint16_t));
+    for (int r = top; r < top + count; r++)
+        for (int c = 0; c < v->cols; c++)
+            v->cells[r * v->cols + c] = vt_blank_cell(v);
+}
+
+static void vt_erase_cell(vt_t *v, int col, int row, int count)
+{
+    for (int i = 0; i < count && col + i < v->cols; i++) {
+        uint8_t fg = (uint8_t)v->fg, bg = (uint8_t)v->bg;
+        vt_write_cell(v, col + i, row, ' ', fg, bg);
+    }
+}
+
 static void vt_execute_csi(vt_t *v, char command)
 {
     int n, m;
     switch (command) {
-    case 'A':
-        n = (v->param_count > 0 && v->params[0] > 0) ? v->params[0] : 1;
-        v->row = v->row >= n ? (uint8_t)(v->row - n) : 0;
+    case 'A':   /* CUU cursor up */
+        n = param_or(v, 0, 1);
+        for (int i = 0; i < n && v->row > 0; i++) v->row--;
         break;
-    case 'B':
-        n = (v->param_count > 0 && v->params[0] > 0) ? v->params[0] : 1;
-        v->row = (uint8_t)((v->row + n < v->rows) ? v->row + n : v->rows - 1);
+    case 'B':   /* CUD cursor down */
+        n = param_or(v, 0, 1);
+        for (int i = 0; i < n && v->row < v->rows - 1; i++) v->row++;
         break;
-    case 'C':
-        n = (v->param_count > 0 && v->params[0] > 0) ? v->params[0] : 1;
-        v->col = (uint8_t)((v->col + n < v->cols) ? v->col + n : v->cols - 1);
+    case 'C':   /* CUF cursor forward */
+        v->col = (uint8_t)((v->col + param_or(v, 0, 1) < v->cols) ? v->col + param_or(v, 0, 1) : v->cols - 1);
         break;
-    case 'D':
-        n = (v->param_count > 0 && v->params[0] > 0) ? v->params[0] : 1;
+    case 'D':   /* CUB cursor back */
+        n = param_or(v, 0, 1);
         v->col = v->col >= n ? (uint8_t)(v->col - n) : 0;
         break;
-    case 'H':
+    case 'E':   /* CNL next line */
+        n = param_or(v, 0, 1);
+        v->row = (uint8_t)((v->row + n < v->rows) ? v->row + n : v->rows - 1);
+        v->col = 0;
+        break;
+    case 'F':   /* CPL prev line */
+        n = param_or(v, 0, 1);
+        v->row = v->row >= n ? (uint8_t)(v->row - n) : 0;
+        v->col = 0;
+        break;
+    case 'G':   /* CHA column */
+        n = param_or(v, 0, 1) - 1;
+        v->col = (uint8_t)(n < v->cols ? n : v->cols - 1);
+        break;
+    case 'd':   /* VPA row */
+        n = param_or(v, 0, 1) - 1;
+        v->row = (uint8_t)(n < v->rows ? n : v->rows - 1);
+        break;
+    case 'H':   /* CUP */
     case 'f':
-        n = (v->param_count > 0 && v->params[0] > 0) ? v->params[0] - 1 : 0;
-        m = (v->param_count > 1 && v->params[1] > 0) ? v->params[1] - 1 : 0;
+        n = param_or(v, 0, 1) - 1;
+        m = param_or(v, 1, 1) - 1;
         if (n >= v->rows) n = v->rows - 1;
         if (m >= v->cols) m = v->cols - 1;
-        v->col = (uint8_t)m;
         v->row = (uint8_t)n;
-        v->state = TTY_STATE_NORMAL;
-        vt_update_cursor(v);
-        return;
-    case 'J':
-        n = (v->param_count > 0) ? v->params[0] : 0;
-        if (n == 2) { vt_clear(v); return; }
+        v->col = (uint8_t)m;
         break;
-    case 'K':
-        for (int col = v->col; col < v->cols; col++)
-            vt_write_cell(v, col, v->row, ' ', v->fg, v->bg);
+    case 'J':   /* ED */
+        n = v->param_count > 0 ? v->params[0] : 0;
+        if (n == 0) {
+            vt_erase_cell(v, v->col, v->row, v->cols - v->col);
+            for (int r = v->row + 1; r < v->rows; r++)
+                vt_erase_cell(v, 0, r, v->cols);
+        } else if (n == 1) {
+            for (int r = 0; r < v->row; r++)
+                vt_erase_cell(v, 0, r, v->cols);
+            vt_erase_cell(v, 0, v->row, v->col + 1);
+        } else if (n == 2 || n == 3) {
+            vt_clear(v);
+        }
         break;
-    case 'm':
+    case 'K':   /* EL */
+        n = v->param_count > 0 ? v->params[0] : 0;
+        if (n == 0) vt_erase_cell(v, v->col, v->row, v->cols - v->col);
+        else if (n == 1) vt_erase_cell(v, 0, v->row, v->col + 1);
+        else if (n == 2) vt_erase_cell(v, 0, v->row, v->cols);
+        break;
+    case 'L':   /* IL insert lines at cursor */
+        n = param_or(v, 0, 1);
+        vt_scroll_down(v, v->row, v->bottom_margin, n);
+        vt_scroll_up(v, v->top_margin, v->top_margin, 0);
+        break;
+    case 'M':   /* DL delete lines at cursor */
+        n = param_or(v, 0, 1);
+        vt_scroll_up(v, v->row, v->bottom_margin, n);
+        break;
+    case 'P':   /* DCH delete characters */
+        n = param_or(v, 0, 1);
+        if (v->cells) {
+            for (int c = v->col; c < v->cols; c++) {
+                if (c + n < v->cols)
+                    v->cells[v->row * v->cols + c] = v->cells[v->row * v->cols + c + n];
+                else
+                    v->cells[v->row * v->cols + c] = vt_blank_cell(v);
+            }
+        }
+        break;
+    case '@':   /* ICH insert characters */
+        n = param_or(v, 0, 1);
+        if (v->cells) {
+            for (int c = v->cols - 1; c >= v->col; c--) {
+                if (c - n >= v->col)
+                    v->cells[v->row * v->cols + c] = v->cells[v->row * v->cols + c - n];
+                else
+                    v->cells[v->row * v->cols + c] = vt_blank_cell(v);
+            }
+        }
+        break;
+    case 'X':   /* ECH erase chars */
+        n = param_or(v, 0, 1);
+        vt_erase_cell(v, v->col, v->row, n);
+        break;
+    case 'S':   /* SU scroll up */
+        vt_scroll_up(v, v->top_margin, v->bottom_margin, param_or(v, 0, 1));
+        break;
+    case 'T':   /* SD scroll down */
+        vt_scroll_down(v, v->top_margin, v->bottom_margin, param_or(v, 0, 1));
+        break;
+    case 'r':   /* DECSTBM set scroll region */
+        n = param_or(v, 0, 1) - 1;
+        m = param_or(v, 1, v->rows) - 1;
+        if (n < 0) n = 0;
+        if (m >= v->rows) m = v->rows - 1;
+        if (n < m) {
+            v->top_margin = n;
+            v->bottom_margin = m;
+            v->row = 0;
+            v->col = 0;
+        }
+        break;
+    case 's':   /* SCOSC save cursor */
+        v->saved_col = v->col; v->saved_row = v->row;
+        v->saved_fg = (uint8_t)v->fg; v->saved_bg = (uint8_t)v->bg;
+        v->saved_valid = 1;
+        break;
+    case 'u':   /* SCORC restore cursor */
+        if (v->saved_valid) {
+            v->col = v->saved_col; v->row = v->saved_row;
+            v->fg = (tty_color_t)v->saved_fg; v->bg = (tty_color_t)v->saved_bg;
+        }
+        break;
+    case 'n':   /* DSR */
+        n = v->param_count > 0 ? v->params[0] : 0;
+        if (n == 5) {
+            vt_reply(v, "\033[0n");
+        } else if (n == 6) {
+            char buf[32];
+            int len = 0;
+            buf[len++] = '\033'; buf[len++] = '[';
+            int rr = v->row + 1, cc = v->col + 1;
+            char tmp[8]; int t;
+            t = 0; do { tmp[t++] = (char)('0' + rr % 10); rr /= 10; } while (rr);
+            while (t) buf[len++] = tmp[--t];
+            buf[len++] = ';';
+            t = 0; do { tmp[t++] = (char)('0' + cc % 10); cc /= 10; } while (cc);
+            while (t) buf[len++] = tmp[--t];
+            buf[len++] = 'n'; buf[len] = 0;
+            vt_reply(v, buf);
+        }
+        break;
+    case 'c':   /* DA - primary device attributes: VT100 with ANSI colours */
+        if (v->param_count == 0 || v->params[0] == 0)
+            vt_reply(v, "\033[?1;2c");
+        break;
+    case 'h':   /* SM set mode */
+    case 'l':   /* RM reset mode */
+        if (v->priv) {
+            for (int i = 0; i < v->param_count; i++) {
+                int mode = v->params[i];
+                if (mode == 25) {                 /* DECTCEM show/hide cursor */
+                    v->cursor_visible = (command == 'h');
+                } else if (mode == 1049 || mode == 47 || mode == 1047) {
+                    if (command == 'h') { vt_clear(v); }
+                } else if (mode == 7) {
+                    /* DECAWM auto-wrap: not tracked separately; always on */
+                }
+            }
+        }
+        break;
+    case 'm':   /* SGR */
+        if (v->param_count == 0) {
+            v->params[0] = 0; v->param_count = 1;
+        }
         for (int i = 0; i < v->param_count; i++) {
             int param = v->params[i];
             static const uint8_t ansi_to_vga[] = {0,4,2,6,1,5,3,7};
             if (param == 0) {
-                v->fg = TTY_WHITE; v->bg = TTY_BLACK; v->bold = 0;
+                v->fg = TTY_WHITE; v->bg = TTY_BLACK; v->bold = 0; v->reverse = 0;
             } else if (param == 1) {
                 v->bold = 1;
+            } else if (param == 2) {
+                v->bold = 0;          /* faint: treat as normal intensity */
+            } else if (param == 7) {
+                v->reverse = 1;
+            } else if (param == 22) {
+                v->bold = 0;
+            } else if (param == 27) {
+                v->reverse = 0;
+            } else if (param == 39) {
+                v->fg = TTY_WHITE;
+            } else if (param == 49) {
+                v->bg = TTY_BLACK;
             } else if (param >= 30 && param <= 37) {
                 v->fg = (tty_color_t)(ansi_to_vga[param - 30] + (v->bold ? 8 : 0));
             } else if (param >= 40 && param <= 47) {
                 v->bg = (tty_color_t)ansi_to_vga[param - 40];
+            } else if (param >= 90 && param <= 97) {
+                v->fg = (tty_color_t)(ansi_to_vga[param - 90] + 8);
+            } else if (param >= 100 && param <= 107) {
+                v->bg = (tty_color_t)(ansi_to_vga[param - 100] + 0);
             }
         }
         break;
@@ -267,13 +500,53 @@ static void vt_putchar(vt_t *v, char c)
         }
         break;
     case TTY_STATE_ESC:
-        if (c == '[') {
+        v->state = TTY_STATE_NORMAL;
+        switch (c) {
+        case '[':
             v->state = TTY_STATE_CSI;
             v->param_count = 0;
             v->current_param = 0;
+            v->priv = 0;
             for (int i = 0; i < 8; i++) v->params[i] = 0;
-        } else {
-            v->state = TTY_STATE_NORMAL;
+            break;
+        case '7':   /* DECSC save cursor */
+            v->saved_col = v->col; v->saved_row = v->row;
+            v->saved_fg = (uint8_t)v->fg; v->saved_bg = (uint8_t)v->bg;
+            v->saved_valid = 1;
+            break;
+        case '8':   /* DECRC restore cursor */
+            if (v->saved_valid) {
+                v->col = v->saved_col; v->row = v->saved_row;
+                v->fg = (tty_color_t)v->saved_fg; v->bg = (tty_color_t)v->saved_bg;
+            }
+            break;
+        case 'M':   /* RI reverse index: move up, scroll down at top */
+            if (v->row == v->top_margin)
+                vt_scroll_down(v, v->top_margin, v->bottom_margin, 1);
+            else if (v->row > 0)
+                v->row--;
+            break;
+        case 'D':   /* IND index */
+            if (v->row == v->bottom_margin)
+                vt_scroll_up(v, v->top_margin, v->bottom_margin, 1);
+            else if (v->row < v->rows - 1)
+                v->row++;
+            break;
+        case 'E':   /* NEL next line */
+            v->col = 0;
+            if (v->row == v->bottom_margin)
+                vt_scroll_up(v, v->top_margin, v->bottom_margin, 1);
+            else if (v->row < v->rows - 1)
+                v->row++;
+            break;
+        case 'c':   /* RIS full reset */
+            vt_clear(v);
+            v->fg = TTY_WHITE; v->bg = TTY_BLACK; v->bold = 0; v->reverse = 0;
+            v->top_margin = 0; v->bottom_margin = v->rows - 1;
+            v->cursor_visible = 1;
+            break;
+        default:
+            break;
         }
         break;
     case TTY_STATE_CSI:
@@ -283,6 +556,8 @@ static void vt_putchar(vt_t *v, char c)
             if (v->param_count < 8)
                 v->params[v->param_count++] = v->current_param;
             v->current_param = 0;
+        } else if (c == '?' && v->param_count == 0 && v->priv == 0) {
+            v->priv = 1;
         } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
             if (v->param_count < 8)
                 v->params[v->param_count++] = v->current_param;
@@ -411,6 +686,18 @@ static void vt_process_byte(vt_t *v, int c)
 {
     uint32_t lflag = v->termios.c_lflag;
     uint32_t iflag = v->termios.c_iflag;
+
+    /* IXON software output flow control: ^S stops output, ^Q restarts. */
+    if ((iflag & IXON) && v->termios.c_cc[VSTOP] && c == v->termios.c_cc[VSTOP]) {
+        v->out_stopped = 1;
+        return;
+    }
+    if ((iflag & IXON) && v->termios.c_cc[VSTART] && c == v->termios.c_cc[VSTART]) {
+        v->out_stopped = 0;
+        return;
+    }
+    if (v->out_stopped && !(iflag & IXON))
+        v->out_stopped = 0;
 
     if (lflag & ISIG) {
         if (c == v->termios.c_cc[VINTR] || c == v->termios.c_cc[VQUIT] ||
@@ -590,6 +877,8 @@ static int tty_write_cb(int scnd_id, char c)
         send_signal_group(current->pgid, SIGTTOU);
         return -EINTR;
     }
+    if (v->out_stopped)
+        return 0;   /* IXON: output paused until VSTART (^Q) */
     if ((v->termios.c_oflag & OPOST) && (v->termios.c_oflag & ONLCR) && c == '\n') {
         vt_putchar(v, '\r');
         vt_putchar(v, '\n');
@@ -671,6 +960,97 @@ static int tty_ioctl_cb(int prim_id, int scnd_id, unsigned int command, uint32_t
         return 0;
     case VT_GETCOUNT:
         return vt_count;
+    case TCFLSH: {
+        /* flush input/output queues */
+        if (arg == TCIFLUSH || arg == TCIOFLUSH) {
+            v->line_len = v->line_pos = v->line_ready = 0;
+            v->raw_len = v->raw_pos = 0;
+        }
+        if (arg == TCOFLUSH || arg == TCIOFLUSH) {
+            v->out_stopped = 0;
+        }
+        return 0;
+    }
+    case TCSBRK:    /* tcdrain / break: nothing to drain (synchronous write) */
+        return 0;
+    case TCXONC:    /* tcflow: software/hardware output and input control */
+        if (arg == TCOOFF) { v->out_stopped = 1; return 0; }
+        if (arg == TCOON)  { v->out_stopped = 0; return 0; }
+        if (arg == TCIOFF || arg == TCION) {
+            /* ring the input flow-control character */
+            unsigned ch = (arg == TCIOFF) ? v->termios.c_cc[VSTOP]
+                                          : v->termios.c_cc[VSTART];
+            if (ch && !(v->termios.c_iflag & IXON)) {
+                /* without IXON the peer ignores it; accepted as no-op */
+            }
+            return 0;
+        }
+        return -EINVAL;
+    case TIOCINQ: /* == FIONREAD */ {
+        int avail = 0;
+        if (v->line_ready) avail = v->line_len - v->line_pos;
+        else if (v->raw_pos < v->raw_len) avail = v->raw_len - v->raw_pos;
+        if (copy_to_user((void *)arg, &avail, sizeof(avail)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    case TIOCOUTQ:
+        return 0;
+    case TIOCSWINSZ: {
+        struct kernel_winsize ws;
+        if (copy_from_user(&ws, (void *)arg, sizeof(ws)) < 0)
+            return -EFAULT;
+        if (ws.ws_row == 0 || ws.ws_col == 0)
+            return -EINVAL;
+        vt_resize(v, ws.ws_col, ws.ws_row);
+        if (v == &vts[active_vt] && tty_be_ready) {
+            tty_be.clear();
+            for (int r = 0; r < v->rows; r++)
+                for (int c = 0; c < v->cols; c++) {
+                    uint16_t cell = v->cells ? v->cells[r * v->cols + c] : (uint16_t)(' ' | (0x07 << 8));
+                    uint8_t attr = (uint8_t)(cell >> 8);
+                    tty_be.write_cell(c, r, (char)(cell & 0xFF), attr & 0x0F, (attr >> 4) & 0x0F);
+                }
+        }
+        if (v->foreground_pgid > 0)
+            send_signal_group(v->foreground_pgid, SIGWINCH);
+        return 0;
+    }
+    case TIOCMGET: {
+        int bits = TIOCM_DTR | TIOCM_RTS | TIOCM_CTS | TIOCM_CAR | TIOCM_DSR;
+        if (copy_to_user((void *)arg, &bits, sizeof(bits)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    case TIOCMSET:
+    case TIOCMBIS:
+    case TIOCMBIC: {
+        int bits;
+        if (copy_from_user(&bits, (void *)arg, sizeof(bits)) < 0)
+            return -EFAULT;
+        /* No real modem control lines on the virtual console: accept and
+         * ignore (keep CLOCAL semantics). */
+        return 0;
+    }
+    case TIOCGSOFTCAR: {
+        int soft = (v->termios.c_cflag & CLOCAL) ? 1 : 0;
+        if (copy_to_user((void *)arg, &soft, sizeof(soft)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    case TIOCSSOFTCAR: {
+        int soft;
+        if (copy_from_user(&soft, (void *)arg, sizeof(soft)) < 0)
+            return -EFAULT;
+        if (soft) v->termios.c_cflag |= CLOCAL; else v->termios.c_cflag &= ~CLOCAL;
+        return 0;
+    }
+    case TIOCGSID: {
+        int sid = v->session;
+        if (copy_to_user((void *)arg, &sid, sizeof(sid)) < 0)
+            return -EFAULT;
+        return 0;
+    }
     default:
         return -ENOTTY;
     }
@@ -734,6 +1114,9 @@ void tty_init(void)
         v->bg = TTY_BLACK;
         v->state = TTY_STATE_NORMAL;
         v->termios = default_termios;
+        v->cursor_visible = 1;
+        v->top_margin = 0;
+        v->bottom_margin = 0;
         v->in_use = 1;
     }
     if (!tty_be_ready) {

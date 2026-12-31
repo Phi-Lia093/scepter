@@ -27,6 +27,7 @@ typedef struct {
     void (*write_cell)(int col, int row, char c,
                        uint8_t fg, uint8_t bg);      /* draw one cell        */
     void (*set_cursor)(int col, int row);            /* position the cursor  */
+    void (*cursor_enable)(int on);                   /* optional: show/hide  */
 } tty_backend_t;
 
 /* Attach an output backend (replaces any previous one).  Grid dimensions are

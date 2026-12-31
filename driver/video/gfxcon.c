@@ -39,6 +39,8 @@ static struct {
     int cur_col;        /* cursor column (in cells) */
     int cur_row;        /* cursor row (in cells)    */
     int cursor_on;
+    int cursor_enabled; /* software cursor allowed (DECTCEM) */
+    int blink_hidden;   /* blink phase: cursor temporarily hidden */
 } gfxcon;
 
 /* Render one cell; the software cursor (inverted colours) is drawn when the
@@ -49,7 +51,8 @@ static void gfxcon_render_cell(int col, int row)
     int x0 = col * FONT_W;
     int y0 = row * FONT_H;
     const uint8_t *glyph = font8x16[cell->ch & 0x7F];
-    int show_cursor = gfxcon.cursor_on && gfxcon.cur_col == col &&
+    int show_cursor = gfxcon.cursor_on && gfxcon.cursor_enabled &&
+                      !gfxcon.blink_hidden && gfxcon.cur_col == col &&
                       gfxcon.cur_row == row;
 
     uint32_t fg = gfxcon_palette[cell->fg & 0x0F];
@@ -146,6 +149,30 @@ static void gfxcon_redraw_cursor(void)
     gfxcon_backend_set_cursor(gfxcon.cur_col, gfxcon.cur_row);
 }
 
+/* Optional cursor enable callback: disables the software cursor (erase it
+ * by re-rendering the cell with cursor_on = 0). */
+static void gfxcon_backend_cursor_enable(int on)
+{
+    gfxcon.cursor_enabled = on ? 1 : 0;
+    if (on)
+        gfxcon.blink_hidden = 0;
+    gfxcon_render_cell(gfxcon.cur_col, gfxcon.cur_row);
+}
+
+/* Blink tick (called from the scheduler timer at 100 Hz): toggle the
+ * software cursor every 5 ticks (500 ms) when no text update is drawing it. */
+void gfxcon_cursor_tick(void)
+{
+    static int phase = 0;
+    if (!gfxcon.fb || !gfxcon.cursor_on || !gfxcon.cursor_enabled)
+        return;
+    phase++;
+    if ((phase % 50) == 0) {   /* 50 ticks at 100 Hz = 500 ms half-period */
+        gfxcon.blink_hidden = !gfxcon.blink_hidden;
+        gfxcon_render_cell(gfxcon.cur_col, gfxcon.cur_row);
+    }
+}
+
 
 /* -------------------------------------------------------------------------
  * Public API
@@ -161,6 +188,8 @@ void gfxcon_init(const fb_info_t *fb)
 
     gfxcon_backend_clear();
     gfxcon.cursor_on = 1;
+    gfxcon.cursor_enabled = 1;
+    gfxcon.blink_hidden = 0;
     gfxcon_render_cell(0, 0);
 }
 
@@ -220,6 +249,7 @@ void gfxcon_fill_tty_backend(tty_backend_t *be)
     be->scroll = gfxcon_backend_scroll;
     be->write_cell = gfxcon_backend_write_cell;
     be->set_cursor = gfxcon_backend_set_cursor;
+    be->cursor_enable = gfxcon_backend_cursor_enable;
 }
 
 void gfxcon_import_textbuf(const uint16_t *buf, int w, int h,

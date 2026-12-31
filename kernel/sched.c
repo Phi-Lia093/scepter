@@ -209,6 +209,10 @@ void timer_tick(int in_user)
 
     /* Poll COM1 for /dev/ttyS0 input and wake serial-console readers. */
     serial_tty_tick();
+    {
+        extern void gfxcon_cursor_tick(void);
+        gfxcon_cursor_tick();
+    }
 
     /* ITIMER_REAL: counts for every task, every tick. */
     list_for_each(pos, &task_list) {

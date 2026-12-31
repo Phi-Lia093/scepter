@@ -41,6 +41,15 @@ void vga_set_cursor(int col, int row)
     vga_row = (uint8_t)row;
 }
 
+/* Enable or disable the hardware text cursor (CRTC cursor start/end). */
+void vga_cursor_enable(int on)
+{
+    outb(VGA_CTRL_REG, 0x0A);
+    outb(VGA_DATA_REG, on ? 0x0D : 0x20);   /* 0x20 = cursor disabled */
+    outb(VGA_CTRL_REG, 0x0B);
+    outb(VGA_DATA_REG, on ? 0x0E : 0x00);
+}
+
 void vga_get_cursor(uint8_t *col, uint8_t *row)
 {
     outb(VGA_CTRL_REG, VGA_CURSOR_HI);
@@ -118,6 +127,7 @@ void vga_fill_tty_backend(tty_backend_t *be)
     be->scroll = vga_text_scroll;
     be->write_cell = vga_text_write_cell;
     be->set_cursor = vga_set_cursor;
+    be->cursor_enable = vga_cursor_enable;
 }
 
 /* =========================================================================

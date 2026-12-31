@@ -35,6 +35,19 @@ serial, PS/2 keyboard/mouse and other character devices; referenced from
   TIOCSCTTY/TIOCNOTTY, TIOCSPGRP/TIOCGPGRP.  The init process opens
   `/dev/tty1` by default (or `/dev/<console>` when `console=ttyS0` etc. is
   given), so the startup shell runs on tty1.
+  ANSI/VT100 output support: cursor movement (CUU/CUD/CUF/CUB/CNL/CPL/CHA/VPA/
+  CUP/HVP), erase (ED 0-3, EL 0-2, ECH), insert/delete lines and characters
+  (IL/DL/ICH/DCH), scroll up/down (SU/SD), scroll region (DECSTBM, plus
+  IND/RI/NEL), save/restore cursor (DECSC/DECRC, CSI s/u), SGR (reset, bold,
+  faint, reverse, normal intensity, default colours, 30-37/40-47,
+  90-97/100-107), DECTCEM cursor show/hide (`CSI ?25 h/l`), DSR/DA replies
+  (`CSI 5n/6n/c`), and RIS reset.  The software cursor on the graphics console
+  blinks with a 500 ms half-period from the timer tick; the VGA text hardware
+  cursor is toggled via CRTC cursor start/end.
+  POSIX termios ioctls also include TCSBRK, TCXONC (IXON ^S/^Q output flow
+  control via VSTART/VSTOP), TCFLSH, TIOCINQ/FIONREAD, TIOCOUTQ, TIOCSWINSZ
+  (resize + SIGWINCH), TIOCMGET/TIOCMSET/TIOCMBIS/TIOCMBIC (modem lines:
+  no-op success), TIOCGSOFTCAR/TIOCSSOFTCAR (CLOCAL), TIOCGSID.
   `driver/char/serial_tty.c` provides one line discipline per detected UART:
   `/dev/ttyS0`..`/dev/ttySN` (char devices 17..), each with its own termios,
   input buffers, session and foreground pgrp; input is polled from the
@@ -68,3 +81,9 @@ TCP chardev: it checks the `$` prompt is flushed and visible, echo of a
 command, Up-arrow history recall (`ESC [ A`), and that Ctrl-C aborts the edit
 line while keeping the shell alive (it runs with ISIG/ICANON/ECHO disabled in
 the shell's own raw mode, children restore the saved cooked termios).
+
+
+Cursor blink: `gfxcon_cursor_tick` is called from `timer_tick` (100 Hz); it
+toggles the software cursor every 50 ticks (500 ms) on the graphics console.
+Verified by two QEMU screendumps 0.25 s apart showing a 384-byte (8x16x3)
+cursor-cell difference.

@@ -118,6 +118,40 @@ struct kernel_termios {
 #define TIOCSTI   0x5412
 #define TIOCGWINSZ 0x5413
 #define TIOCSWINSZ 0x5414
+#define TCSBRK    0x5409
+#define TCXONC    0x540A
+#define TCFLSH    0x540B
+#define TIOCMGET  0x5415
+#define TIOCMBIS  0x5416
+#define TIOCMBIC  0x5417
+#define TIOCMSET  0x5418
+#define TIOCGSOFTCAR 0x5419
+#define TIOCSSOFTCAR 0x541A
+#define TIOCINQ   0x541B   /* FIONREAD */
+#define FIONREAD  0x541B
+#define TIOCGSID  0x5429
+
+/* tcflush arg values */
+#define TCIFLUSH  0
+#define TCOFLUSH  1
+#define TCIOFLUSH 2
+/* tcflow arg values */
+#define TCOOFF    0
+#define TCOON     1
+#define TCIOFF    2
+#define TCION     3
+/* modem line bits */
+#define TIOCM_LE    0x001
+#define TIOCM_DTR   0x002
+#define TIOCM_RTS   0x004
+#define TIOCM_ST    0x008
+#define TIOCM_SR    0x010
+#define TIOCM_CTS   0x020
+#define TIOCM_CAR   0x040
+#define TIOCM_RNG   0x080
+#define TIOCM_DSR   0x100
+#define TIOCM_CD    TIOCM_CAR
+#define TIOCM_RI    TIOCM_RNG
 
 /* Scepter virtual terminal control ioctls */
 #define VT_GETACTIVE  0x5601   /* return active VT index (0-based) */
