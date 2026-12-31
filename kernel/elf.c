@@ -1,13 +1,11 @@
 /* ============================================================================
  * Executable Loader
  *
- * Primary format:  ELF32 (i386)
- * Legacy format:   flat (header-less RWX blob loaded at USER_TEXT_START)
+ * Only ELF32 (i386) executables are supported; the historical flat
+ * (header-less RWX blob) format has been removed.
  *
  * All memory mapping goes through the mmu_* API (paging.h) and the VMA
- * layer.  Format dispatch is done in load_binary(): files starting
- * with the ELF magic are loaded as ELF, everything else falls back to the
- * legacy flat loader.
+ * layer.  Format dispatch is done in load_binary().
  *
  * ELF loading policy (initial implementation):
  *   - ET_EXEC (fixed load addresses) only.
@@ -41,94 +39,6 @@
 /* Upper bound on the program-header count, so a hostile header cannot make
  * us read unbounded amounts of data. */
 #define ELF_MAX_PHDRS 256
-
-/* ============================================================================
- * Legacy flat image loader
- *
- * The whole file is mapped as a single RWX region at USER_TEXT_START, entry
- * == USER_TEXT_START (offset 0).  This is the historical Scepter format and
- * is kept for backward compatibility ("reserve legacy flat binary support").
- * ============================================================================ */
-
-static int load_flat(struct task_struct *task, int fd, uint32_t file_size,
-                     exec_image_t *img)
-{
-    uint32_t num_pages = (file_size + PAGE_SIZE - 1) / PAGE_SIZE;
-    uint32_t bytes_loaded = 0;
-    void *scratch = page_alloc(PAGE_SIZE);
-    if (!scratch)
-        return -ENOMEM;
-
-    for (uint32_t i = 0; i < num_pages; i++) {
-        uint64_t phys = page_alloc_user_page();
-        if (!phys) {
-            page_free(scratch);
-            return -ENOMEM;
-        }
-
-        uint32_t bytes_to_read = PAGE_SIZE;
-        if (bytes_loaded + bytes_to_read > file_size)
-            bytes_to_read = file_size - bytes_loaded;
-
-        memset(scratch, 0, PAGE_SIZE);
-        char *page_buf = (char *)scratch;
-        uint32_t offset = 0;
-        while (offset < bytes_to_read) {
-            int n = fs_read(fd, page_buf + offset, bytes_to_read - offset);
-            if (n <= 0) {
-                page_free_phys(phys);
-                page_free(scratch);
-                return -EIO;
-            }
-            offset += n;
-        }
-        bytes_loaded += offset;
-
-        /* Zero the tail of the last page in the scratch buffer. */
-        if (offset < PAGE_SIZE)
-            memset(page_buf + offset, 0, PAGE_SIZE - offset);
-
-        void *map = kmap_page(phys);
-        if (!map) {
-            page_free_phys(phys);
-            page_free(scratch);
-            return -ENOMEM;
-        }
-        memcpy(map, scratch, PAGE_SIZE);
-        kunmap_page(map);
-
-        uint32_t vaddr = USER_TEXT_START + (i * PAGE_SIZE);
-        if (mmu_map_user(task, vaddr, phys, 0x7) < 0) {  /* P|R/W|U/S */
-            page_free_phys(phys);
-            page_free(scratch);
-            return -ENOMEM;
-        }
-    }
-    page_free(scratch);
-
-    img->entry      = USER_TEXT_START;
-    img->main_entry = USER_TEXT_START;
-    img->interp_base = 0;
-    img->load_base  = 0;
-    img->code_start = USER_TEXT_START;
-    img->code_end   = USER_TEXT_START + file_size;
-    img->brk_start  = PAGE_ALIGN_UP(img->code_end);
-    img->phdr       = 0;
-    img->phent      = 0;
-    img->phnum      = 0;
-    if (img->brk_start < USER_HEAP_START)
-        img->brk_start = USER_HEAP_START;
-
-    /* Track the loaded range so the page-fault handler can enforce
-     * permissions and exec/exit teardown can free the pages. */
-    vma_t *vma = vma_create(USER_TEXT_START, PAGE_ALIGN_UP(img->code_end),
-                            VM_READ | VM_EXEC, VMA_CODE);
-    if (!vma)
-        return -ENOMEM;
-    vma_insert(task, vma);
-
-    return 0;
-}
 
 /* ============================================================================
  * ELF loader
@@ -568,11 +478,10 @@ static int load_elf(struct task_struct *task, int fd, uint32_t file_size,
 
 /**
  * exec_format_check - cheap pre-flight check that the file at fd is a
- * loadable executable.  ELF headers are validated; legacy flat images always
- * pass (they have no header).  Call this BEFORE tearing down the old process
- * image, so a malformed/foreign executable fails without destroying the
- * caller's memory.
- * @return 0 if the file looks loadable, -errno otherwise
+ * loadable executable.  Only ELF32 headers are accepted.  Call this BEFORE
+ * tearing down the old process image, so a malformed/foreign executable
+ * fails without destroying the caller's memory.
+ * @return 0 if the file is a loadable ELF, -errno otherwise
  */
 int exec_format_check(int fd, uint32_t file_size)
 {
@@ -581,11 +490,11 @@ int exec_format_check(int fd, uint32_t file_size)
     if (n < 0)
         return -EIO;
 
-    if (n == 4 && magic[0] == ELFMAG0 && magic[1] == ELFMAG1 &&
-        magic[2] == ELFMAG2 && magic[3] == ELFMAG3)
-        return elf_check_header(fd, file_size);
+    if (n != 4 || magic[0] != ELFMAG0 || magic[1] != ELFMAG1 ||
+        magic[2] != ELFMAG2 || magic[3] != ELFMAG3)
+        return -ENOEXEC;
 
-    return 0;                            /* legacy flat: no header to check */
+    return elf_check_header(fd, file_size);
 }
 
 /**
@@ -606,12 +515,12 @@ int load_binary(struct task_struct *task, int fd, uint32_t file_size,
     if (n < 0)
         return -EIO;
 
-    if (n == 4 && magic[0] == ELFMAG0 && magic[1] == ELFMAG1 &&
-        magic[2] == ELFMAG2 && magic[3] == ELFMAG3) {
-        printk("[EXEC] %s: ELF image\n", task->name);
-        return load_elf(task, fd, file_size, img);
+    if (n != 4 || magic[0] != ELFMAG0 || magic[1] != ELFMAG1 ||
+        magic[2] != ELFMAG2 || magic[3] != ELFMAG3) {
+        printk("[EXEC] %s: not an ELF32 executable\n", task->name);
+        return -ENOEXEC;
     }
 
-    printk("[EXEC] %s: flat image (legacy format)\n", task->name);
-    return load_flat(task, fd, file_size, img);
+    printk("[EXEC] %s: ELF image\n", task->name);
+    return load_elf(task, fd, file_size, img);
 }

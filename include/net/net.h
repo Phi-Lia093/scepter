@@ -89,7 +89,7 @@ typedef struct net_iface {
 /* =========================================================================
  * Userspace ABI: net_ifconfig
  *
- * Shared with crt/include/sys/net.h.  _pad keeps mtu 4-byte aligned so the
+ * _pad keeps mtu 4-byte aligned so the
  * layout is fully deterministic for both kernel and userspace.
  * ========================================================================= */
 

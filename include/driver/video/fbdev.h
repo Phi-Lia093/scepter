@@ -8,7 +8,7 @@
  *
  * The ioctl numbers and structure layouts below match the Linux 32-bit
  * ABI (linux/fb.h) so userland programs written against Linux fbdev work
- * unchanged.  The userland mirror of this header is crt/include/sys/fb.h.
+ * unchanged (Linux fbdev ioctl numbers).
  * ========================================================================= */
 
 #define FBIOGET_VSCREENINFO 0x4600

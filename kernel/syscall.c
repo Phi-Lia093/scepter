@@ -10,7 +10,8 @@
 #include "kernel/tls.h"
 #include "kernel/kmod.h"
 #include "kernel/kallsyms.h"
-#include "kernel/linux_abi.h"
+#include "linux/statfs.h"
+#include "linux/dirent.h"
 #include "kernel/signal.h"
 #include "linux/fcntl.h"
 #include "linux/stat.h"
@@ -33,60 +34,116 @@
 /* select()/poll() wait queue (defined in fs/vfs.c) */
 extern wait_queue_head_t select_wq;
 
+/* Linux i386 *at cores (defined later); old-style path syscalls delegate. */
+static int sys_openat(int dirfd, const char *user_path, int flags, uint32_t mode);
+static int sys_fstatat64(int dirfd, const char *user_path,
+                         struct linux_stat64 *user_stat, int flags);
+static int sys_fstat64(int fd, struct linux_stat64 *user_stat);
+static int sys_lstat64(const char *user_path, struct linux_stat64 *user_stat);
+static int sys_mkdirat(int dirfd, const char *user_path, uint32_t mode);
+static int sys_mknodat(int dirfd, const char *user_path, uint32_t mode,
+                       uint32_t dev);
+static int sys_unlinkat(int dirfd, const char *user_path, int flags);
+static int sys_renameat(int olddirfd, const char *user_old,
+                        int newdirfd, const char *user_new);
+static int sys_linkat(int olddirfd, const char *user_old,
+                      int newdirfd, const char *user_new, int flags);
+static int sys_symlinkat(const char *user_target, int newdirfd,
+                         const char *user_path);
+static int sys_readlinkat(int dirfd, const char *user_path, char *user_buf,
+                          size_t bufsize);
+static int sys_fchmodat(int dirfd, const char *user_path, uint32_t mode,
+                        int flags);
+static int sys_faccessat(int dirfd, const char *user_path, int mode,
+                         int flags);
+static int sys_fchownat(int dirfd, const char *user_path, uint32_t uid,
+                        uint32_t gid, int flags);
+static int utimes_apply(const char *path, void *user_times);
+int sys_fchown(int fd, uint32_t uid, uint32_t gid);
+
+/* ============================================================================
+ * Linux i386 UAPI formatting helpers (the VFS stat_t is the internal inode
+ * view; these emit the Linux struct stat64/statx/statfs64 layouts).
+ * ============================================================================ */
+
+static uint32_t stat_mode_type(uint8_t type)
+{
+    switch (type) {
+    case DT_REG:     return LINUX_S_IFREG;
+    case DT_DIR:     return LINUX_S_IFDIR;
+    case DT_CHRDEV:  return LINUX_S_IFCHR;
+    case DT_BLKDEV:  return LINUX_S_IFBLK;
+    case DT_SYMLINK: return LINUX_S_IFLNK;
+    case DT_FIFO:    return LINUX_S_IFIFO;
+    default:         return 0;
+    }
+}
+
+static void fill_stat64(struct linux_stat64 *dst, const stat_t *src)
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->st_ino = src->inode;
+    dst->st_nlink = (src->type == DT_DIR) ? 2 : 1;
+    dst->st_uid = src->uid;
+    dst->st_gid = src->gid;
+    dst->st_size = (int64_t)src->size;
+    dst->st_blksize = 4096;
+    dst->st_blocks = ((uint64_t)src->size + 511u) / 512u;
+    dst->st_mode = stat_mode_type(src->type) | (src->mode & 07777u);
+    dst->st_atime_sec = (uint32_t)src->atime;
+    dst->st_mtime_sec = (uint32_t)src->mtime;
+    dst->st_ctime_sec = (uint32_t)src->ctime;
+}
+
+static void fill_statx(struct linux_statx *dst, const stat_t *src)
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->stx_mask = LINUX_STATX_BASIC_STATS;
+    dst->stx_blksize = 4096;
+    dst->stx_nlink = (src->type == DT_DIR) ? 2 : 1;
+    dst->stx_uid = src->uid;
+    dst->stx_gid = src->gid;
+    dst->stx_ino = src->inode;
+    dst->stx_size = (uint64_t)src->size;
+    dst->stx_blocks = ((uint64_t)src->size + 511u) / 512u;
+    dst->stx_mode = (uint16_t)(stat_mode_type(src->type) |
+                               (src->mode & 07777u));
+    dst->stx_atime.tv_sec = src->atime;
+    dst->stx_mtime.tv_sec = src->mtime;
+    dst->stx_ctime.tv_sec = src->ctime;
+}
+
+static void fill_statfs64(struct linux_statfs64 *dst, const fs_statfs_t *src)
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->f_type = src->f_type;
+    dst->f_bsize = src->f_bsize;
+    dst->f_blocks = src->f_blocks;
+    dst->f_bfree = src->f_bfree;
+    dst->f_bavail = src->f_bavail;
+    dst->f_files = src->f_files;
+    dst->f_ffree = src->f_ffree;
+    dst->f_fsid.__val[0] = (int32_t)src->f_fsid;
+    dst->f_namelen = src->f_namelen;
+    dst->f_frsize = src->f_frsize;
+}
+
 static int copy_path_from_user_errno(const char *user_path, char *out,
                                      size_t outsz);
 static int resolve_at_path(int dirfd, char *path, size_t n);
 static int at_path_resolve(int dirfd, const char *user_path,
                            char *out, size_t n);
-int sys_utimes_kernel(const char *path, void *user_times);
-int sys_chown_kernel(const char *path, uint32_t uid, uint32_t gid);
 
 /* ============================================================================
  * System Call Handlers
  * ============================================================================ */
 
 /**
- * sys_open - Open a file (Linux i386 ABI)
- * @param user_path User pointer to path string
- * @param flags Linux O_* open flags
- * @return File descriptor on success, -errno on error
+ * sys_open - open(2) in the Linux i386 ABI is openat(AT_FDCWD, ...).
  */
-static int sys_open_kernel(const char *kernel_path, int flags, uint32_t mode)
-{
-    int kflags = linux_open_flags_to_kernel(flags);
-    if (kflags < 0)
-        return kflags;
-
-    if ((flags & (LINUX_O_CREAT | LINUX_O_EXCL)) ==
-        (LINUX_O_CREAT | LINUX_O_EXCL)) {
-        stat_t existing;
-        if (fs_stat(kernel_path, &existing) == 0)
-            return -EEXIST;
-    }
-
-    /* Permission checks (read/write/execute, ownership) are enforced inside
-     * VFS fs_open(), which also handles the create-parent check. */
-    mode &= ~current->umask;
-
-    int fd = fs_open(kernel_path, kflags, mode);
-    if (fd < 0) {
-        if (fd < -1 && fd >= -4095)
-            return fd;
-        return -ENOENT;
-    }
-    return fd;
-}
-
 static int sys_open(const char *user_path, int flags, uint32_t mode)
 {
-    char kernel_path[MAX_PATH_LEN];
-    int r = copy_path_from_user_errno(user_path, kernel_path,
-                                      sizeof(kernel_path));
-    if (r < 0)
-        return r;
-    if (kernel_path[0] == '\0')
-        return -ENOENT;
-    return sys_open_kernel(kernel_path, flags, mode);
+    return sys_openat(LINUX_AT_FDCWD, user_path, flags, mode);
 }
 
 /**
@@ -249,7 +306,7 @@ static int sys_dup2(int oldfd, int newfd)
 
 static int sys_dup3(int oldfd, int newfd, int flags)
 {
-    int cloexec = (flags & LINUX_O_CLOEXEC) ? 1 : 0;
+    int cloexec = (flags & O_CLOEXEC) ? 1 : 0;
     int r = fs_dup2_fd(oldfd, newfd, cloexec);
     if (r < 0)
         return -EBADF;
@@ -348,34 +405,6 @@ static int copy_path_from_user_errno(const char *user_path, char *out,
     return -ENAMETOOLONG;
 }
 
-/* Linux i386 stat64(2)/lstat64(2).  The VFS currently has no symlink-follow
- * distinction for these paths, so both use the same lookup. */
-static int sys_stat64_kernel(const char *kernel_path,
-                             struct linux_stat64 *user_stat)
-{
-    stat_t st;
-    struct linux_stat64 lst;
-
-    if (!user_stat || !valid_user_pointer(user_stat, sizeof(*user_stat)))
-        return -EFAULT;
-    if (fs_stat(kernel_path, &st) < 0)
-        return -ENOENT;
-    linux_stat64_from_stat(&lst, &st);
-    if (copy_to_user(user_stat, &lst, sizeof(lst)) < 0)
-        return -EFAULT;
-    return 0;
-}
-
-static int sys_stat64(const char *user_path, struct linux_stat64 *user_stat)
-{
-    char kernel_path[MAX_PATH_LEN];
-    int r = copy_path_from_user_errno(user_path, kernel_path,
-                                      sizeof(kernel_path));
-    if (r < 0)
-        return r;
-    return sys_stat64_kernel(kernel_path, user_stat);
-}
-
 static int sys_fstat64(int fd, struct linux_stat64 *user_stat)
 {
     stat_t st;
@@ -386,7 +415,7 @@ static int sys_fstat64(int fd, struct linux_stat64 *user_stat)
     if (fs_fstat(fd, &st) < 0)
         return -EBADF;
 
-    linux_stat64_from_stat(&lst, &st);
+    fill_stat64(&lst, &st);
     if (copy_to_user(user_stat, &lst, sizeof(lst)) < 0)
         return -EFAULT;
     return 0;
@@ -395,7 +424,8 @@ static int sys_fstat64(int fd, struct linux_stat64 *user_stat)
 static int sys_fstatat64(int dirfd, const char *user_path,
                          struct linux_stat64 *user_stat, int flags)
 {
-    char kernel_path[256];
+    char kernel_path[MAX_PATH_LEN];
+    stat_t st;
 
     if (!user_stat || !valid_user_pointer(user_stat, sizeof(*user_stat)))
         return -EFAULT;
@@ -411,16 +441,36 @@ static int sys_fstatat64(int dirfd, const char *user_path,
         return -ENOENT;
     }
 
-    int rr = resolve_at_path(dirfd, kernel_path, sizeof(kernel_path));
-    if (rr < 0)
-        return rr;
-    return sys_stat64_kernel(kernel_path, user_stat);
+    r = resolve_at_path(dirfd, kernel_path, sizeof(kernel_path));
+    if (r < 0)
+        return r;
+
+    if (((flags & LINUX_AT_SYMLINK_NOFOLLOW) ? fs_lstat(kernel_path, &st)
+                                             : fs_stat(kernel_path, &st)) < 0)
+        return -ENOENT;
+
+    struct linux_stat64 lst;
+    fill_stat64(&lst, &st);
+    if (copy_to_user(user_stat, &lst, sizeof(lst)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+static int sys_stat64(const char *user_path, struct linux_stat64 *user_stat)
+{
+    return sys_fstatat64(LINUX_AT_FDCWD, user_path, user_stat, 0);
+}
+
+static int sys_lstat64(const char *user_path, struct linux_stat64 *user_stat)
+{
+    return sys_fstatat64(LINUX_AT_FDCWD, user_path, user_stat,
+                         LINUX_AT_SYMLINK_NOFOLLOW);
 }
 
 static int sys_statx(int dirfd, const char *user_path, int flags,
                      unsigned int mask, struct linux_statx *user_stat)
 {
-    char kernel_path[256];
+    char kernel_path[MAX_PATH_LEN];
     stat_t st;
     struct linux_statx stx;
     (void)mask;   /* basic stats are always filled */
@@ -437,7 +487,7 @@ static int sys_statx(int dirfd, const char *user_path, int flags,
         if (flags & LINUX_AT_EMPTY_PATH) {
             if (fs_fstat(dirfd, &st) < 0)
                 return -EBADF;
-            linux_statx_from_stat(&stx, &st);
+            fill_statx(&stx, &st);
             if (copy_to_user(user_stat, &stx, sizeof(stx)) < 0)
                 return -EFAULT;
             return 0;
@@ -449,10 +499,11 @@ static int sys_statx(int dirfd, const char *user_path, int flags,
     if (rr < 0)
         return rr;
 
-    if (fs_stat(kernel_path, &st) < 0)
+    if (((flags & LINUX_AT_SYMLINK_NOFOLLOW) ? fs_lstat(kernel_path, &st)
+                                             : fs_stat(kernel_path, &st)) < 0)
         return -ENOENT;
 
-    linux_statx_from_stat(&stx, &st);
+    fill_statx(&stx, &st);
     if (copy_to_user(user_stat, &stx, sizeof(stx)) < 0)
         return -EFAULT;
     return 0;
@@ -461,7 +512,7 @@ static int sys_statx(int dirfd, const char *user_path, int flags,
 static int sys_statfs64(const char *user_path, size_t size,
                         struct linux_statfs64 *user_buf)
 {
-    char kernel_path[256];
+    char kernel_path[MAX_PATH_LEN];
     fs_statfs_t sb;
     struct linux_statfs64 lsb;
 
@@ -478,7 +529,7 @@ static int sys_statfs64(const char *user_path, size_t size,
     if (fs_statfs(kernel_path, &sb) < 0)
         return -ENOENT;
 
-    linux_statfs64_from_statfs(&lsb, &sb);
+    fill_statfs64(&lsb, &sb);
     if (copy_to_user(user_buf, &lsb, sizeof(lsb)) < 0)
         return -EFAULT;
     return 0;
@@ -498,7 +549,7 @@ static int sys_fstatfs64(int fd, size_t size,
     if (fs_fstatfs(fd, &sb) < 0)
         return -EBADF;
 
-    linux_statfs64_from_statfs(&lsb, &sb);
+    fill_statfs64(&lsb, &sb);
     if (copy_to_user(user_buf, &lsb, sizeof(lsb)) < 0)
         return -EFAULT;
     return 0;
@@ -709,10 +760,10 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
          * shared mapping (which would write the file via page faults), and
          * a write-only fd cannot back a readable mapping. */
         int ffl = fs_fd_get_flags(fd);
-        if ((prot & LINUX_PROT_READ) && !(ffl & O_RDONLY))
+        if ((prot & LINUX_PROT_READ) && (ffl & O_ACCMODE) == O_WRONLY)
             return -EACCES;
         if ((prot & LINUX_PROT_WRITE) && (flags & LINUX_MAP_SHARED) &&
-            !(ffl & O_WRONLY))
+            (ffl & O_ACCMODE) == O_RDONLY)
             return -EACCES;
     }
 
@@ -830,7 +881,7 @@ static int sys_mprotect(uint32_t addr, size_t length, int prot)
             if (v->vm_end <= start || v->vm_start >= end)
                 continue;
             if (v->vm_file && v->vm_shared &&
-                !(v->vm_file->flags & O_WRONLY))
+                (v->vm_file->flags & O_ACCMODE) == O_RDONLY)
                 return -EACCES;
         }
     }
@@ -940,127 +991,48 @@ int copy_path_from_user(const char *user_path, char *kernel_path,
     return 0;
 }
 
-static int sys_mkdir_kernel(const char *kernel_path, uint32_t mode)
-{
-    if (mode == 0)
-        mode = 0777;
-    mode &= ~current->umask;
-    {
-        int r = fs_mkdir(kernel_path, mode);
-        if (r < 0)
-            return r < -1 ? r : -EEXIST;
-        return 0;
-    }
-}
-
 static int sys_mkdir(const char *user_path, uint32_t mode)
 {
-    char kernel_path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_path, kernel_path, sizeof(kernel_path)) < 0)
-        return -EFAULT;
-    return sys_mkdir_kernel(kernel_path, mode);
-}
-
-static int sys_rmdir_kernel(const char *kernel_path)
-{
-    int r = fs_rmdir(kernel_path);
-    if (r < 0)
-        return r < -1 ? r : -ENOENT;
-    return 0;
+    return sys_mkdirat(LINUX_AT_FDCWD, user_path, mode);
 }
 
 static int sys_rmdir(const char *user_path)
 {
-    char kernel_path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_path, kernel_path, sizeof(kernel_path)) < 0)
-        return -EFAULT;
-    return sys_rmdir_kernel(kernel_path);
-}
-
-static int sys_unlink_kernel(const char *kernel_path)
-{
-    int r = fs_unlink(kernel_path);
-    if (r < 0)
-        return r < -1 ? r : -ENOENT;
-    return 0;
+    return sys_unlinkat(LINUX_AT_FDCWD, user_path, LINUX_AT_REMOVEDIR);
 }
 
 static int sys_unlink(const char *user_path)
 {
-    char kernel_path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_path, kernel_path, sizeof(kernel_path)) < 0)
-        return -EFAULT;
-    return sys_unlink_kernel(kernel_path);
-}
-
-static int sys_rename_kernel(const char *kernel_old, const char *kernel_new)
-{
-    int r = fs_rename(kernel_old, kernel_new);
-    if (r < 0)
-        return r < -1 ? r : -ENOENT;
-    return 0;
+    return sys_unlinkat(LINUX_AT_FDCWD, user_path, 0);
 }
 
 static int sys_rename(const char *user_old, const char *user_new)
 {
-    char kernel_old[MAX_PATH_LEN], kernel_new[MAX_PATH_LEN];
-    if (copy_path_from_user(user_old, kernel_old, sizeof(kernel_old)) < 0)
-        return -EFAULT;
-    if (copy_path_from_user(user_new, kernel_new, sizeof(kernel_new)) < 0)
-        return -EFAULT;
-    return sys_rename_kernel(kernel_old, kernel_new);
+    return sys_renameat(LINUX_AT_FDCWD, user_old, LINUX_AT_FDCWD, user_new);
 }
 
 static int sys_truncate(const char *user_path, uint32_t length)
 {
     /* fs_truncate() works on an open fd, so open + truncate + close. */
-    char kernel_path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_path, kernel_path, sizeof(kernel_path)) < 0)
-        return -EFAULT;
-
-    int r = fs_access_perm(kernel_path, 2);   /* W_OK */
+    char path[MAX_PATH_LEN];
+    int r = copy_path_from_user_errno(user_path, path, sizeof(path));
     if (r < 0)
         return r;
-
-    int fd = fs_open(kernel_path, O_WRONLY, 0);
-    if (fd < 0)
+    if (path[0] == '\0')
         return -ENOENT;
+    int fd = fs_open(path, O_WRONLY, 0);
+    if (fd < 0)
+        return fd < -1 ? fd : -ENOENT;
     int ret = fs_truncate(fd, length);
     fs_close(fd);
     if (ret < 0)
-        return -EINVAL;
+        return ret < -1 ? ret : -EINVAL;
     return 0;
-}
-
-/* ============================================================================
- * Access / uname
- * ============================================================================ */
-
-/**
- * sys_access - Check whether the calling process can access a file.
- * @param user_path User pointer to path
- * @param mode      0 = existence (F_OK); X_OK/W_OK/R_OK are accepted but the
- *                  kernel has no permission model yet, so they behave like F_OK
- * @return 0 on success (file exists), -errno otherwise
- */
-static int sys_access_kernel(const char *kernel_path, int mode)
-{
-    /* POSIX access(2) uses the real UID/GID, not effective/fs IDs. */
-    uint32_t sf = current->fsuid, sg = current->fsgid;
-    current->fsuid = current->uid;
-    current->fsgid = current->gid;
-    int r = fs_access_perm(kernel_path, mode & 7);
-    current->fsuid = sf;
-    current->fsgid = sg;
-    return r;
 }
 
 static int sys_access(const char *user_path, int mode)
 {
-    char kernel_path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_path, kernel_path, sizeof(kernel_path)) < 0)
-        return -EFAULT;
-    return sys_access_kernel(kernel_path, mode);
+    return sys_faccessat(LINUX_AT_FDCWD, user_path, mode, 0);
 }
 
 /* Kernel utsname type is declared in kernel/syscall.h; the mutable global
@@ -1097,7 +1069,8 @@ static int sys_uname(struct utsname *user_buf)
 #define F_SETFD  2
 #define F_GETFL  3
 #define F_SETFL  4
-#define F_GETLK  12   /* Linux i386 record-lock commands */
+#define F_GETLK  12   /* Linux i386 F_GETLK64/F_SETLK64/F_SETLKW64 values
+                       * (reached through fcntl64, which musl uses) */
 #define F_SETLK  13
 #define F_SETLKW 14
 #define F_SETOWN 8
@@ -1138,13 +1111,13 @@ static int sys_fcntl(int fd, int cmd, uint32_t arg)
             }
             if (!file)
                 return -EBADF;
-            return (cmd == F_GETFL) ? kernel_open_flags_to_linux(file->flags)
+            return (cmd == F_GETFL) ? (file->flags & ~O_CLOEXEC)
                                     : file->owner;
         }
         case F_GETLK:
         case F_SETLK:
         case F_SETLKW:
-            return fs_fcntl_lock(fd, cmd, (struct flock_k *)arg);
+            return fs_fcntl_lock(fd, cmd, (struct flock64 *)arg);
 
         case F_SETFL:
         case F_SETOWN: {
@@ -1157,12 +1130,13 @@ static int sys_fcntl(int fd, int cmd, uint32_t arg)
             if (!file)
                 return -EBADF;
             if (cmd == F_SETFL) {
-                int kflags = linux_open_flags_to_kernel((int)arg);
-                if (kflags < 0)
-                    return kflags;
-                /* Only the settable flags change; access mode preserved. */
+                /* Linux F_SETFL: only status flags are settable; the access
+                 * mode is preserved.  Reject unsupported bits. */
+                if ((int)arg & (O_PATH | O_DIRECT))
+                    return -EINVAL;
                 file->flags = (file->flags & O_ACCMODE) |
-                              (kflags & ~O_ACCMODE);
+                              ((int)arg & (O_APPEND | O_NONBLOCK | O_ASYNC |
+                                           O_DSYNC | O_SYNC | O_NOATIME));
             } else {
                 file->owner = (int)arg;
             }
@@ -1180,7 +1154,7 @@ static int sys_fcntl(int fd, int cmd, uint32_t arg)
 #define FD_SETSIZE 256
 #define FD_SETSIZE_BYTES (FD_SETSIZE / 8)
 
-struct pollfd_k {
+struct pollfd {
     int      fd;
     short    events;
     short    revents;
@@ -1208,7 +1182,7 @@ static void fdset_set(unsigned char *set, int fd)
  * @param timeout   Timeout in ms; -1 = block forever
  * @return Number of fds with revents != 0
  */
-static int do_poll(struct pollfd_k *fds, int nfds, int timeout)
+static int do_poll(struct pollfd *fds, int nfds, int timeout)
 {
     uint32_t deadline = 0;
     if (timeout >= 0) {
@@ -1248,18 +1222,18 @@ static int do_poll(struct pollfd_k *fds, int nfds, int timeout)
     }
 }
 
-static int sys_poll(struct pollfd_k *user_fds, int nfds, int timeout)
+static int sys_poll(struct pollfd *user_fds, int nfds, int timeout)
 {
     if (!user_fds || nfds < 0)
         return -EINVAL;
     if (nfds > 64)
         nfds = 64;
 
-    struct pollfd_k fds[64];
+    struct pollfd fds[64];
     if (nfds > 0) {
-        if (!valid_user_pointer(user_fds, nfds * sizeof(struct pollfd_k)))
+        if (!valid_user_pointer(user_fds, nfds * sizeof(struct pollfd)))
             return -EFAULT;
-        if (copy_from_user(fds, user_fds, nfds * sizeof(struct pollfd_k)) < 0)
+        if (copy_from_user(fds, user_fds, nfds * sizeof(struct pollfd)) < 0)
             return -EFAULT;
     }
 
@@ -1267,7 +1241,7 @@ static int sys_poll(struct pollfd_k *user_fds, int nfds, int timeout)
     if (r < 0)
         return r;
 
-    if (copy_to_user(user_fds, fds, nfds * sizeof(struct pollfd_k)) < 0)
+    if (copy_to_user(user_fds, fds, nfds * sizeof(struct pollfd)) < 0)
         return -EFAULT;
     return r;
 }
@@ -1307,7 +1281,7 @@ static int sys_select(int nfds, void *user_read, void *user_write,
         copy_from_user(except_set, user_except, FD_SETSIZE_BYTES);
 
     /* Build the poll array. */
-    struct pollfd_k fds[FD_SETSIZE];
+    struct pollfd fds[FD_SETSIZE];
     int n = 0;
     for (int fd = 0; fd < nfds; fd++) {
         short ev = 0;
@@ -1366,23 +1340,23 @@ static int sys_select(int nfds, void *user_read, void *user_write,
  * Vector / positional I/O
  * ============================================================================ */
 
-struct iovec_k {
+struct iovec {
     void    *iov_base;
     uint32_t iov_len;
 };
 
-static int sys_readv(int fd, struct iovec_k *user_vec, int count)
+static int sys_readv(int fd, struct iovec *user_vec, int count)
 {
     if (count < 0)
         return -EINVAL;
     if (count > 16)
         count = 16;
 
-    struct iovec_k vec[16];
+    struct iovec vec[16];
     if (count > 0) {
-        if (!valid_user_pointer(user_vec, count * sizeof(struct iovec_k)))
+        if (!valid_user_pointer(user_vec, count * sizeof(struct iovec)))
             return -EFAULT;
-        if (copy_from_user(vec, user_vec, count * sizeof(struct iovec_k)) < 0)
+        if (copy_from_user(vec, user_vec, count * sizeof(struct iovec)) < 0)
             return -EFAULT;
     }
 
@@ -1398,18 +1372,18 @@ static int sys_readv(int fd, struct iovec_k *user_vec, int count)
     return total;
 }
 
-static int sys_writev(int fd, struct iovec_k *user_vec, int count)
+static int sys_writev(int fd, struct iovec *user_vec, int count)
 {
     if (count < 0)
         return -EINVAL;
     if (count > 16)
         count = 16;
 
-    struct iovec_k vec[16];
+    struct iovec vec[16];
     if (count > 0) {
-        if (!valid_user_pointer(user_vec, count * sizeof(struct iovec_k)))
+        if (!valid_user_pointer(user_vec, count * sizeof(struct iovec)))
             return -EFAULT;
-        if (copy_from_user(vec, user_vec, count * sizeof(struct iovec_k)) < 0)
+        if (copy_from_user(vec, user_vec, count * sizeof(struct iovec)) < 0)
             return -EFAULT;
     }
 
@@ -1509,79 +1483,24 @@ static int sys_fdatasync(int fd)
  * Links / metadata
  * ============================================================================ */
 
-static int sys_link_kernel(const char *old_path, const char *new_path)
-{
-    int r = fs_link(old_path, new_path);
-    if (r < 0)
-        return r < -1 ? r : -EEXIST;
-    return 0;
-}
-
 static int sys_link(const char *user_old, const char *user_new)
 {
-    char old_path[MAX_PATH_LEN], new_path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_old, old_path, sizeof(old_path)) < 0)
-        return -EFAULT;
-    if (copy_path_from_user(user_new, new_path, sizeof(new_path)) < 0)
-        return -EFAULT;
-    return sys_link_kernel(old_path, new_path);
-}
-
-static int sys_symlink_kernel(const char *user_target, const char *path)
-{
-    char target[MAX_PATH_LEN];
-    if (copy_path_from_user(user_target, target, sizeof(target)) < 0)
-        return -EFAULT;
-    if (fs_symlink(target, path) < 0)
-        return -EEXIST;
-    return 0;
+    return sys_linkat(LINUX_AT_FDCWD, user_old, LINUX_AT_FDCWD, user_new, 0);
 }
 
 static int sys_symlink(const char *user_target, const char *user_path)
 {
-    char path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
-        return -EFAULT;
-    return sys_symlink_kernel(user_target, path);
-}
-
-static int sys_readlink_kernel(const char *path, char *user_buf, size_t bufsize)
-{
-    if (!valid_user_pointer(user_buf, bufsize))
-        return -EFAULT;
-
-    char kbuf[256];
-    size_t n = bufsize > sizeof(kbuf) ? sizeof(kbuf) : bufsize;
-    int r = fs_readlink(path, kbuf, n);
-    if (r < 0)
-        return -EINVAL;
-    if (copy_to_user(user_buf, kbuf, (size_t)r) < 0)
-        return -EFAULT;
-    return r;
+    return sys_symlinkat(user_target, LINUX_AT_FDCWD, user_path);
 }
 
 static int sys_readlink(const char *user_path, char *user_buf, size_t bufsize)
 {
-    char path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
-        return -EFAULT;
-    return sys_readlink_kernel(path, user_buf, bufsize);
-}
-
-static int sys_chmod_kernel(const char *path, uint32_t mode)
-{
-    int r = fs_chmod(path, mode);
-    if (r < 0)
-        return r < -1 ? r : -ENOENT;
-    return 0;
+    return sys_readlinkat(LINUX_AT_FDCWD, user_path, user_buf, bufsize);
 }
 
 static int sys_chmod(const char *user_path, uint32_t mode)
 {
-    char path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
-        return -EFAULT;
-    return sys_chmod_kernel(path, mode);
+    return sys_fchmodat(LINUX_AT_FDCWD, user_path, mode, 0);
 }
 
 static int sys_fchmod(int fd, uint32_t mode)
@@ -1592,29 +1511,9 @@ static int sys_fchmod(int fd, uint32_t mode)
     return 0;
 }
 
-static int sys_mknod_kernel(const char *path, uint32_t mode, uint32_t dev)
-{
-    if (fs_mknod(path, mode, dev) < 0)
-        return -EPERM;
-    return 0;
-}
-
 static int sys_mknod(const char *user_path, uint32_t mode, uint32_t dev)
 {
-    char path[MAX_PATH_LEN];
-    if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
-        return -EFAULT;
-    return sys_mknod_kernel(path, mode, dev);
-}
-
-static int sys_mknodat(int dirfd, const char *user_path,
-                       uint32_t mode, uint32_t dev)
-{
-    char path[MAX_PATH_LEN];
-    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
-    if (r < 0)
-        return r;
-    return sys_mknod_kernel(path, mode, dev);
+    return sys_mknodat(LINUX_AT_FDCWD, user_path, mode, dev);
 }
 
 /* ============================================================================
@@ -1629,22 +1528,22 @@ static int sys_mknodat(int dirfd, const char *user_path,
 #define ITIMER_VIRTUAL 1
 #define ITIMER_PROF 2
 
-/* POSIX tms (must match crt/include/sys/times.h) */
-struct tms_k {
+/* Linux i386 struct tms */
+struct tms {
     int32_t tms_utime;
     int32_t tms_stime;
     int32_t tms_cutime;
     int32_t tms_cstime;
 };
 
-/* POSIX itimerval (must match crt/include/sys/time.h) */
-struct itimerval_k {
+/* Linux i386 struct itimerval */
+struct itimerval {
     timeval_t it_interval;
     timeval_t it_value;
 };
 
-/* POSIX utimbuf (must match crt/include/utime.h) */
-struct utimbuf_k {
+/* Linux i386 struct utimbuf */
+struct utimbuf {
     int32_t actime;
     int32_t modtime;
 };
@@ -1760,18 +1659,18 @@ static int sys_clock_getres_time64(int clockid,
     return 0;
 }
 
-static int sys_times(struct tms_k *user_tms)
+static int sys_times(struct tms *user_tms)
 {
-    if (!valid_user_pointer(user_tms, sizeof(struct tms_k)))
+    if (!valid_user_pointer(user_tms, sizeof(struct tms)))
         return -EFAULT;
 
-    struct tms_k tms;
+    struct tms tms;
     tms.tms_utime  = (int32_t)current->uticks;
     tms.tms_stime  = (int32_t)current->sticks;
     tms.tms_cutime = 0;   /* no per-child accounting yet */
     tms.tms_cstime = 0;
 
-    if (copy_to_user(user_tms, &tms, sizeof(struct tms_k)) < 0)
+    if (copy_to_user(user_tms, &tms, sizeof(struct tms)) < 0)
         return -EFAULT;
     return (int)timer_get_ticks();   /* return clock ticks since boot */
 }
@@ -1909,8 +1808,8 @@ static uint32_t *timer_interval_ptr(int which)
     }
 }
 
-static int sys_setitimer(int which, struct itimerval_k *user_new,
-                         struct itimerval_k *user_old)
+static int sys_setitimer(int which, struct itimerval *user_new,
+                         struct itimerval *user_old)
 {
     uint32_t *rem = timer_remaining_ptr(which);
     uint32_t *ivl = timer_interval_ptr(which);
@@ -1918,22 +1817,22 @@ static int sys_setitimer(int which, struct itimerval_k *user_new,
         return -EINVAL;
 
     if (user_old) {
-        if (!valid_user_pointer(user_old, sizeof(struct itimerval_k)))
+        if (!valid_user_pointer(user_old, sizeof(struct itimerval)))
             return -EFAULT;
-        struct itimerval_k old;
+        struct itimerval old;
         old.it_value.tv_sec  = (int32_t)(*rem / 100);
         old.it_value.tv_usec = (int32_t)((*rem % 100) * 10000);
         old.it_interval.tv_sec  = (int32_t)(*ivl / 100);
         old.it_interval.tv_usec = (int32_t)((*ivl % 100) * 10000);
-        if (copy_to_user(user_old, &old, sizeof(struct itimerval_k)) < 0)
+        if (copy_to_user(user_old, &old, sizeof(struct itimerval)) < 0)
             return -EFAULT;
     }
 
     if (user_new) {
-        if (!valid_user_pointer(user_new, sizeof(struct itimerval_k)))
+        if (!valid_user_pointer(user_new, sizeof(struct itimerval)))
             return -EFAULT;
-        struct itimerval_k nv;
-        if (copy_from_user(&nv, user_new, sizeof(struct itimerval_k)) < 0)
+        struct itimerval nv;
+        if (copy_from_user(&nv, user_new, sizeof(struct itimerval)) < 0)
             return -EFAULT;
 
         if (nv.it_value.tv_sec == 0 && nv.it_value.tv_usec == 0) {
@@ -1951,27 +1850,27 @@ static int sys_setitimer(int which, struct itimerval_k *user_new,
     return 0;
 }
 
-static int sys_getitimer(int which, struct itimerval_k *user_old)
+static int sys_getitimer(int which, struct itimerval *user_old)
 {
     uint32_t *rem = timer_remaining_ptr(which);
     uint32_t *ivl = timer_interval_ptr(which);
     if (!rem || !ivl)
         return -EINVAL;
-    if (!valid_user_pointer(user_old, sizeof(struct itimerval_k)))
+    if (!valid_user_pointer(user_old, sizeof(struct itimerval)))
         return -EFAULT;
 
-    struct itimerval_k old;
+    struct itimerval old;
     old.it_value.tv_sec  = (int32_t)(*rem / 100);
     old.it_value.tv_usec = (int32_t)((*rem % 100) * 10000);
     old.it_interval.tv_sec  = (int32_t)(*ivl / 100);
     old.it_interval.tv_usec = (int32_t)((*ivl % 100) * 10000);
 
-    if (copy_to_user(user_old, &old, sizeof(struct itimerval_k)) < 0)
+    if (copy_to_user(user_old, &old, sizeof(struct itimerval)) < 0)
         return -EFAULT;
     return 0;
 }
 
-static int sys_utime(const char *user_path, struct utimbuf_k *user_times)
+static int sys_utime(const char *user_path, struct utimbuf *user_times)
 {
     char path[MAX_PATH_LEN];
     if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
@@ -1979,10 +1878,10 @@ static int sys_utime(const char *user_path, struct utimbuf_k *user_times)
 
     uint32_t atime, mtime;
     if (user_times) {
-        if (!valid_user_pointer(user_times, sizeof(struct utimbuf_k)))
+        if (!valid_user_pointer(user_times, sizeof(struct utimbuf)))
             return -EFAULT;
-        struct utimbuf_k ut;
-        if (copy_from_user(&ut, user_times, sizeof(struct utimbuf_k)) < 0)
+        struct utimbuf ut;
+        if (copy_from_user(&ut, user_times, sizeof(struct utimbuf)) < 0)
             return -EFAULT;
         atime = (uint32_t)ut.actime;
         mtime = (uint32_t)ut.modtime;
@@ -2116,7 +2015,7 @@ static int sys_futimesat(int dirfd, const char *user_path, void *user_times)
     int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    return sys_utimes_kernel(path, user_times);
+    return utimes_apply(path, user_times);
 }
 
 /* ============================================================================
@@ -2168,14 +2067,40 @@ static int at_path_resolve(int dirfd, const char *user_path,
     return resolve_at_path(dirfd, out, n);
 }
 
-static int sys_openat(int dirfd, const char *user_path, int flags,
-                      uint32_t mode)
+static int sys_openat(int dirfd, const char *user_path, int flags, uint32_t mode)
 {
     char path[MAX_PATH_LEN];
-    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
+    int r = copy_path_from_user_errno(user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    return sys_open_kernel(path, flags, mode);
+    if (path[0] == '\0')
+        return -ENOENT;
+    r = resolve_at_path(dirfd, path, sizeof(path));
+    if (r < 0)
+        return r;
+
+    /* Linux i386 open flags are the VFS flag values: only validate modes the
+     * VFS cannot honor (O_PATH, O_DIRECT, O_TMPFILE, invalid access mode). */
+    if ((flags & O_ACCMODE) == O_ACCMODE)
+        return -EINVAL;
+    if ((flags & (O_PATH | O_DIRECT)) != 0 ||
+        (flags & O_TMPFILE) == O_TMPFILE)
+        return -EINVAL;
+
+    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+        stat_t existing;
+        if (fs_stat(path, &existing) == 0)
+            return -EEXIST;
+    }
+
+    mode &= ~current->umask;
+    int fd = fs_open(path, flags, mode);
+    if (fd < 0) {
+        if (fd < -1 && fd >= -4095)
+            return fd;
+        return -ENOENT;
+    }
+    return fd;
 }
 
 static int sys_mkdirat(int dirfd, const char *user_path, uint32_t mode)
@@ -2184,29 +2109,60 @@ static int sys_mkdirat(int dirfd, const char *user_path, uint32_t mode)
     int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    return sys_mkdir_kernel(path, mode);
+    mode &= ~current->umask;
+    r = fs_mkdir(path, mode & 07777);
+    if (r < 0)
+        return r < -1 ? r : -EEXIST;
+    return 0;
+}
+
+static int sys_mknodat(int dirfd, const char *user_path,
+                       uint32_t mode, uint32_t dev)
+{
+    char path[MAX_PATH_LEN];
+    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    mode &= ~current->umask;
+    r = fs_mknod(path, mode, dev);
+    if (r < 0)
+        return r < -1 ? r : -EPERM;
+    return 0;
 }
 
 static int sys_fchownat(int dirfd, const char *user_path, uint32_t uid,
                         uint32_t gid, int flags)
 {
     char path[MAX_PATH_LEN];
-    int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
+    int r = copy_path_from_user_errno(user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    (void)flags;
-    return sys_chown_kernel(path, uid, gid);
+    if (path[0] == '\0') {
+        if (flags & LINUX_AT_EMPTY_PATH)
+            return sys_fchown(dirfd, uid, gid);
+        return -ENOENT;
+    }
+    r = resolve_at_path(dirfd, path, sizeof(path));
+    if (r < 0)
+        return r;
+    int ruid = (uid == 0xFFFFFFFFU) ? -1 : (int)uid;
+    int rgid = (gid == 0xFFFFFFFFU) ? -1 : (int)gid;
+    r = fs_chown(path, ruid, rgid);
+    return r < 0 ? (r < -1 ? r : -EPERM) : 0;
 }
 
 static int sys_unlinkat(int dirfd, const char *user_path, int flags)
 {
     char path[MAX_PATH_LEN];
+    if (flags & ~LINUX_AT_REMOVEDIR)
+        return -EINVAL;
     int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    if (flags & LINUX_AT_REMOVEDIR)
-        return sys_rmdir_kernel(path);
-    return sys_unlink_kernel(path);
+    r = (flags & LINUX_AT_REMOVEDIR) ? fs_rmdir(path) : fs_unlink(path);
+    if (r < 0)
+        return r < -1 ? r : -ENOENT;
+    return 0;
 }
 
 static int sys_renameat(int olddirfd, const char *user_old,
@@ -2219,7 +2175,10 @@ static int sys_renameat(int olddirfd, const char *user_old,
     r = at_path_resolve(newdirfd, user_new, newp, sizeof(newp));
     if (r < 0)
         return r;
-    return sys_rename_kernel(oldp, newp);
+    r = fs_rename(oldp, newp);
+    if (r < 0)
+        return r < -1 ? r : -ENOENT;
+    return 0;
 }
 
 static int sys_renameat2(int olddirfd, const char *user_old,
@@ -2240,18 +2199,24 @@ static int sys_linkat(int olddirfd, const char *user_old,
     r = at_path_resolve(newdirfd, user_new, newp, sizeof(newp));
     if (r < 0)
         return r;
-    (void)flags;
-    return sys_link_kernel(oldp, newp);
+    r = fs_link(oldp, newp);
+    if (r < 0)
+        return r < -1 ? r : -EEXIST;
+    return 0;
 }
 
 static int sys_symlinkat(const char *user_target, int newdirfd,
                          const char *user_path)
 {
-    char path[MAX_PATH_LEN];
+    char target[MAX_PATH_LEN], path[MAX_PATH_LEN];
+    if (copy_path_from_user_errno(user_target, target, sizeof(target)) < 0)
+        return -EFAULT;
     int r = at_path_resolve(newdirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    return sys_symlink_kernel(user_target, path);
+    if (fs_symlink(target, path) < 0)
+        return -EEXIST;
+    return 0;
 }
 
 static int sys_readlinkat(int dirfd, const char *user_path, char *user_buf,
@@ -2261,7 +2226,16 @@ static int sys_readlinkat(int dirfd, const char *user_path, char *user_buf,
     int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    return sys_readlink_kernel(path, user_buf, bufsize);
+    if (!valid_user_pointer(user_buf, bufsize))
+        return -EFAULT;
+    char kbuf[256];
+    size_t n = bufsize > sizeof(kbuf) ? sizeof(kbuf) : bufsize;
+    int rr = fs_readlink(path, kbuf, n);
+    if (rr < 0)
+        return -EINVAL;
+    if (copy_to_user(user_buf, kbuf, (size_t)rr) < 0)
+        return -EFAULT;
+    return rr;
 }
 
 static int sys_fchmodat(int dirfd, const char *user_path, uint32_t mode,
@@ -2272,7 +2246,10 @@ static int sys_fchmodat(int dirfd, const char *user_path, uint32_t mode,
     if (r < 0)
         return r;
     (void)flags;
-    return sys_chmod_kernel(path, mode);
+    r = fs_chmod(path, mode);
+    if (r < 0)
+        return r < -1 ? r : -ENOENT;
+    return 0;
 }
 
 static int sys_faccessat(int dirfd, const char *user_path, int mode,
@@ -2282,8 +2259,19 @@ static int sys_faccessat(int dirfd, const char *user_path, int mode,
     int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    (void)flags;
-    return sys_access_kernel(path, mode);
+    /* access(2)/faccessat(2) without AT_EACCESS check against the real
+     * UID/GID; AT_EACCESS uses the effective/fs IDs. */
+    if ((flags & LINUX_AT_EACCESS) == 0) {
+        uint32_t sf = current->fsuid, sg = current->fsgid;
+        current->fsuid = current->uid;
+        current->fsgid = current->gid;
+        r = fs_access_perm(path, mode & 7);
+        current->fsuid = sf;
+        current->fsgid = sg;
+    } else {
+        r = fs_access_perm(path, mode & 7);
+    }
+    return r;
 }
 
 /* ============================================================================
@@ -2293,11 +2281,11 @@ static int sys_faccessat(int dirfd, const char *user_path, int mode,
  * ============================================================================ */
 
 /* ============================================================================
- * Kernel ABI structures (must match crt/include/)
+ * Linux i386 UAPI structures used by the syscall ABI
  * ============================================================================ */
 
 /* Linux i386 struct sysinfo */
-struct sysinfo_k {
+struct sysinfo {
     uint32_t uptime;          /* seconds since boot                        */
     uint32_t loads[3];        /* 1/2/15 minute load averages               */
     uint32_t totalram;        /* total usable main memory (bytes)          */
@@ -2315,7 +2303,7 @@ struct sysinfo_k {
 };
 
 /* Linux i386 struct rusage */
-struct rusage_k {
+struct rusage {
     struct timeval ru_utime;
     struct timeval ru_stime;
     uint32_t ru_maxrss, ru_ixrss, ru_idrss, ru_isrss, ru_minflt, ru_majflt,
@@ -2324,13 +2312,13 @@ struct rusage_k {
 };
 
 /* Linux struct rlimit (32-bit) */
-struct rlimit_k {
+struct rlimit {
     uint32_t rlim_cur;
     uint32_t rlim_max;
 };
 
 /* Linux struct rlimit64 (used by prlimit64) */
-struct rlimit64_k {
+struct rlimit64 {
     uint64_t rlim_cur;
     uint64_t rlim_max;
 };
@@ -2346,7 +2334,7 @@ static uint32_t rlim_from64(uint64_t v)
 }
 
 /* Linux struct sched_param */
-struct sched_param_k {
+struct sched_param {
     int sched_priority;
 };
 
@@ -2402,7 +2390,8 @@ int sys_settimeofday(struct timeval *user_tv, void *user_tz)
 }
 
 /* sys_utimes - Set atime/mtime with a pair of timevals (NULL = now). */
-int sys_utimes_kernel(const char *path, void *user_times)
+/* Apply a utimes(2)-style pair of timevals to an already-resolved path. */
+static int utimes_apply(const char *path, void *user_times)
 {
     uint32_t atime, mtime;
     if (user_times) {
@@ -2425,14 +2414,13 @@ int sys_utimes_kernel(const char *path, void *user_times)
 
 int sys_utimes(const char *user_path, void *user_times)
 {
-    if (!valid_user_pointer(user_path, 1))
-        return -EFAULT;
-
     char path[MAX_PATH_LEN];
-    extern int copy_path_from_user(const char *user, char *kern, size_t n);
-    if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
-        return -EFAULT;
-    return sys_utimes_kernel(path, user_times);
+    int r = copy_path_from_user_errno(user_path, path, sizeof(path));
+    if (r < 0)
+        return r;
+    if (path[0] == '\0')
+        return -ENOENT;
+    return utimes_apply(path, user_times);
 }
 
 /* sys_clock_nanosleep - Sleep on a clock.  Only CLOCK_REALTIME and
@@ -2525,9 +2513,9 @@ int sys_sched_getparam(int pid, void *user_param)
     int r = task_of_pid(pid, &task);
     if (r) return r;
 
-    if (!valid_user_pointer(user_param, sizeof(struct sched_param_k)))
+    if (!valid_user_pointer(user_param, sizeof(struct sched_param)))
         return -EFAULT;
-    struct sched_param_k p;
+    struct sched_param p;
     p.sched_priority = task->priority;   /* our "nice"-like priority */
     if (copy_to_user(user_param, &p, sizeof(p)) < 0)
         return -EFAULT;
@@ -2542,10 +2530,10 @@ int sys_sched_setparam(int pid, void *user_param)
 
     if (task != current && current->euid != 0)
         return -EPERM;
-    if (!valid_user_pointer(user_param, sizeof(struct sched_param_k)))
+    if (!valid_user_pointer(user_param, sizeof(struct sched_param)))
         return -EFAULT;
 
-    struct sched_param_k p;
+    struct sched_param p;
     if (copy_from_user(&p, user_param, sizeof(p)) < 0)
         return -EFAULT;
     if (p.sched_priority < -20) p.sched_priority = -20;
@@ -2741,11 +2729,11 @@ int sys_pipe2(int *user_fds, int flags)
         return -ENFILE;
 
     /* Apply Linux O_CLOEXEC (per-fd) and O_NONBLOCK (per open file). */
-    if (flags & LINUX_O_CLOEXEC)
+    if (flags & O_CLOEXEC) {
         fs_fd_set_cloexec(fds[0]);
-    if (flags & LINUX_O_CLOEXEC)
         fs_fd_set_cloexec(fds[1]);
-    if (flags & LINUX_O_NONBLOCK) {
+    }
+    if (flags & O_NONBLOCK) {
         fs_fd_set_nonblock(fds[0]);
         fs_fd_set_nonblock(fds[1]);
     }
@@ -2857,10 +2845,10 @@ static int count_user_procs(void)
 
 int sys_sysinfo(void *user_info)
 {
-    if (!valid_user_pointer(user_info, sizeof(struct sysinfo_k)))
+    if (!valid_user_pointer(user_info, sizeof(struct sysinfo)))
         return -EFAULT;
 
-    struct sysinfo_k info;
+    struct sysinfo info;
     uint64_t total_bytes = (uint64_t)buddy_total_pages() * PAGE_SIZE;
     uint64_t free_bytes = (uint64_t)buddy_free_pages() * PAGE_SIZE;
 
@@ -2892,10 +2880,10 @@ int sys_getrusage(int who, void *user_ru)
 {
     if (who != 0 && who != 1)   /* RUSAGE_SELF / RUSAGE_CHILDREN */
         return -EINVAL;
-    if (!valid_user_pointer(user_ru, sizeof(struct rusage_k)))
+    if (!valid_user_pointer(user_ru, sizeof(struct rusage)))
         return -EFAULT;
 
-    struct rusage_k ru;
+    struct rusage ru;
     memset(&ru, 0, sizeof(ru));
 
     uint32_t uticks = current->uticks;
@@ -2917,10 +2905,10 @@ int sys_getrlimit(int resource, void *user_rlim)
 {
     if (resource < 0 || resource >= RLIM_NLIMITS)
         return -EINVAL;
-    if (!valid_user_pointer(user_rlim, sizeof(struct rlimit_k)))
+    if (!valid_user_pointer(user_rlim, sizeof(struct rlimit)))
         return -EFAULT;
 
-    struct rlimit_k rl;
+    struct rlimit rl;
     rl.rlim_cur = current->rlimit_cur[resource];
     rl.rlim_max = current->rlimit_max[resource];
     if (copy_to_user(user_rlim, &rl, sizeof(rl)) < 0)
@@ -2932,10 +2920,10 @@ int sys_setrlimit(int resource, void *user_rlim)
 {
     if (resource < 0 || resource >= RLIM_NLIMITS)
         return -EINVAL;
-    if (!valid_user_pointer(user_rlim, sizeof(struct rlimit_k)))
+    if (!valid_user_pointer(user_rlim, sizeof(struct rlimit)))
         return -EFAULT;
 
-    struct rlimit_k rl;
+    struct rlimit rl;
     if (copy_from_user(&rl, user_rlim, sizeof(rl)) < 0)
         return -EFAULT;
     if (rl.rlim_cur > rl.rlim_max)
@@ -2976,7 +2964,7 @@ int sys_prlimit64(int pid, int resource, void *new_limit, void *old_limit)
             return -EPERM;
     }
 
-    struct rlimit64_k nl;
+    struct rlimit64 nl;
     if (new_limit) {
         if (!valid_user_pointer(new_limit, sizeof(nl)))
             return -EFAULT;
@@ -2991,7 +2979,7 @@ int sys_prlimit64(int pid, int resource, void *new_limit, void *old_limit)
     }
 
     if (old_limit) {
-        struct rlimit64_k old;
+        struct rlimit64 old;
         old.rlim_cur = rlim_to64(target->rlimit_cur[resource]);
         old.rlim_max = rlim_to64(target->rlimit_max[resource]);
         if (!valid_user_pointer(old_limit, sizeof(old)))
@@ -3254,29 +3242,15 @@ int sys_setgroups(int size, void *user_list)
     return 0;
 }
 
-int sys_chown_kernel(const char *path, uint32_t uid, uint32_t gid)
-{
-    int ruid = (uid == 0xFFFFFFFFU) ? -1 : (int)uid;
-    int rgid = (gid == 0xFFFFFFFFU) ? -1 : (int)gid;
-    int r = fs_chown(path, ruid, rgid);
-    return r < 0 ? (r < -1 ? r : -EPERM) : 0;
-}
-
 int sys_chown(const char *user_path, uint32_t uid, uint32_t gid)
 {
-    extern int copy_path_from_user(const char *user, char *kern, size_t n);
-    char path[MAX_PATH_LEN];
-    if (!valid_user_pointer(user_path, 1))
-        return -EFAULT;
-    if (copy_path_from_user(user_path, path, sizeof(path)) < 0)
-        return -EFAULT;
-    return sys_chown_kernel(path, uid, gid);
+    return sys_fchownat(LINUX_AT_FDCWD, user_path, uid, gid, 0);
 }
 
 int sys_lchown(const char *user_path, uint32_t uid, uint32_t gid)
 {
-    /* lchown == chown here (symlinks are not followed by either). */
-    return sys_chown(user_path, uid, gid);
+    return sys_fchownat(LINUX_AT_FDCWD, user_path, uid, gid,
+                        LINUX_AT_SYMLINK_NOFOLLOW);
 }
 
 int sys_fchown(int fd, uint32_t uid, uint32_t gid)
@@ -3558,7 +3532,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_CREAT:
             return sys_open((const char *)arg1,
-                            LINUX_O_CREAT | LINUX_O_WRONLY | LINUX_O_TRUNC,
+                            O_CREAT | O_WRONLY | O_TRUNC,
                             (uint32_t)arg2);
 
         case SYS_LINK:
@@ -3621,7 +3595,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_NICE:
             return sys_nice((int)arg1);
 
-        case SYS_NANOSLEEP_LINUX:
+        case SYS_NANOSLEEP:
             return sys_nanosleep((timespec_t *)arg1, (timespec_t *)arg2);
 
         case SYS_SYNC:
@@ -3646,7 +3620,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_pipe((int *)arg1);
 
         case SYS_TIMES:
-            return sys_times((struct tms_k *)arg1);
+            return sys_times((struct tms *)arg1);
 
         case SYS_BRK:
             return sys_brk(arg1);
@@ -3798,19 +3772,19 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
                                  (struct linux_statfs64 *)arg3);
 
         case SYS_SETITIMER:
-            return sys_setitimer((int)arg1, (struct itimerval_k *)arg2,
-                                 (struct itimerval_k *)arg3);
+            return sys_setitimer((int)arg1, (struct itimerval *)arg2,
+                                 (struct itimerval *)arg3);
 
         case SYS_GETITIMER:
-            return sys_getitimer((int)arg1, (struct itimerval_k *)arg2);
+            return sys_getitimer((int)arg1, (struct itimerval *)arg2);
 
         case SYS_STAT64:
             return sys_stat64((const char *)arg1,
                               (struct linux_stat64 *)arg2);
 
         case SYS_LSTAT64:
-            return sys_stat64((const char *)arg1,
-                              (struct linux_stat64 *)arg2);
+            return sys_lstat64((const char *)arg1,
+                               (struct linux_stat64 *)arg2);
 
         case SYS_FSTAT64:
             return sys_fstat64((int)arg1, (struct linux_stat64 *)arg2);
@@ -3919,7 +3893,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_personality(arg1);
 
         case SYS_UTIME:
-            return sys_utime((const char *)arg1, (struct utimbuf_k *)arg2);
+            return sys_utime((const char *)arg1, (struct utimbuf *)arg2);
 
         case SYS_SETFSUID32:
             return sys_setfsuid(arg1);
@@ -3931,10 +3905,10 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_getdents64((int)arg1, (void *)arg2, (unsigned int)arg3);
 
         case SYS_READV:
-            return sys_readv((int)arg1, (struct iovec_k *)arg2, (int)arg3);
+            return sys_readv((int)arg1, (struct iovec *)arg2, (int)arg3);
 
         case SYS_WRITEV:
-            return sys_writev((int)arg1, (struct iovec_k *)arg2, (int)arg3);
+            return sys_writev((int)arg1, (struct iovec *)arg2, (int)arg3);
 
         case SYS_GETSID:
             return sys_getsid((int)arg1);
@@ -3976,7 +3950,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sys_sched_rr_get_interval((int)arg1, (void *)arg2);
 
         case SYS_POLL:
-            return sys_poll((struct pollfd_k *)arg1, (int)arg2, (int)arg3);
+            return sys_poll((struct pollfd *)arg1, (int)arg2, (int)arg3);
 
         case SYS_PRCTL:
             return sys_prctl((int)arg1, arg2, arg3, arg4, arg5);
@@ -4107,20 +4081,8 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             int rc = kmod_rmmod(name);
             return rc < 0 ? rc : 0;
         }
-        case SYS_KALLSYMS: {
-            if (current->euid != 0)
-                return -EPERM;
-            char name[128];
-            int r = copy_path_from_user((const char *)arg1, name, sizeof(name));
-            if (r < 0)
-                return r;
-            return (int)kallsyms_lookup(name);
-        }
-
         case SYS_SWAPON:
-        case SYS_SWAPOFF:
-        case SYS_SWAPON_ALIAS:
-        case SYS_SWAPOFF_ALIAS: {
+        case SYS_SWAPOFF: {
             char path[MAX_PATH_LEN];
             int r = copy_path_from_user((const char *)arg1, path,
                                         sizeof(path));
@@ -4128,11 +4090,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
                 return r;
             if (current->euid != 0)
                 return -EPERM;
-            {
-                int sr = (num == SYS_SWAPON || num == SYS_SWAPON_ALIAS)
-                             ? swap_enable(path) : swap_disable(path);
-                return sr < 0 ? sr : 0;   /* functions return -errno */
-            }
+            int sr = (num == SYS_SWAPON) ? swap_enable(path)
+                                          : swap_disable(path);
+            return sr < 0 ? sr : 0;   /* functions return -errno */
         }
 
         default:

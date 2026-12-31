@@ -1088,7 +1088,7 @@ int fs_read(int fd, void *buf, size_t count)
     if (!fde || !fde->file) return -1;
     
     open_file_t *file = fde->file;
-    if ((file->flags & O_RDWR) == O_WRONLY) return -1;
+    if ((file->flags & O_ACCMODE) == O_WRONLY) return -1;
 
     /* Pipe read (may block until data or EOF) */
     if (file->pipe) {
@@ -1121,7 +1121,7 @@ int fs_write(int fd, const void *buf, size_t count)
     }
     
     open_file_t *file = fde->file;
-    if ((file->flags & O_RDWR) == O_RDONLY) {
+    if ((file->flags & O_ACCMODE) == O_RDONLY) {
         return -1;
     }
 
@@ -1192,7 +1192,7 @@ int fs_truncate(int fd, uint32_t length)
         return -EINVAL;
     if (file->path[0] && (vfs_msflags_abs(file->path) & VFS_MS_RDONLY))
         return -EROFS;
-    if ((file->flags & O_RDWR) == O_RDONLY) return -1;
+    if ((file->flags & O_ACCMODE) == O_RDONLY) return -1;
 
     if (fs_drivers[file->fs_id].ops.truncate)
         return fs_drivers[file->fs_id].ops.truncate(file->file_private, length);
@@ -1436,6 +1436,25 @@ int fs_stat(const char *path, stat_t *st)
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
     { int lr = vfs_resolve_links(abs, sizeof(abs), 1); if (lr < 0) return lr; }
+
+    const char *rel;
+    mount_point_t *mp = resolve_mount(abs, &rel);
+    if (!mp) return -1;
+
+    int fs_id = mp->fs_id;
+    if (!fs_drivers[fs_id].ops.stat) return -1;
+    return fs_drivers[fs_id].ops.stat(mp->fs_private, rel, st);
+}
+
+/* lstat(2): same as fs_stat but does not follow a final symbolic link. */
+int fs_lstat(const char *path, stat_t *st)
+{
+    if (!path || !st) return -1;
+    memset(st, 0, sizeof(*st));
+
+    char abs[MAX_PATH_LEN];
+    if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+    { int lr = vfs_resolve_links(abs, sizeof(abs), 0); if (lr < 0) return lr; }
 
     const char *rel;
     mount_point_t *mp = resolve_mount(abs, &rel);

@@ -2,9 +2,11 @@
 
 This document records the Linux i386-compatible system call ABI exposed by
 Scepter. It is derived from `include/kernel/syscall.h` and `kernel/syscall.c`.
-The older separate implementation file `kernel/syscall_new.c` and its header
-`include/kernel/syscall_new.h` have been merged into `kernel/syscall.c`; all
-syscall handlers now live in that file.
+The Linux i386 ABI is the only syscall ABI: there is no private Scepter call
+range, and the kernel-internal open flags are the Linux `O_*` values directly
+(`include/fs/fs.h`), so no flag-translation layer exists.  The former
+`kernel/syscall_new.c`, `kernel/linux_abi.c` and their headers were merged
+into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
 
 ## ABI and dispatch
 
@@ -16,15 +18,23 @@ syscall handlers now live in that file.
   the saved EAX slot, and runs `do_signal` before returning to user mode.
 - Path arguments are copied with user-pointer validation; paths are limited by
   `MAX_PATH_LEN` (256 bytes). Time64 variants exist where listed below.
-- All 174 numbers defined in `include/kernel/syscall.h` have dispatcher cases:
-  173 reach an implementation handler and one is the explicit time64 nanosleep
-  fallback. Unknown numbers are logged as `[SYSCALL] Unknown syscall number`
-  and return `-ENOSYS`.
+- Every number defined in `include/kernel/syscall.h` is a Linux i386 syscall
+  number.  Non-Linux extensions (`SYS_SWAPON_ALIAS` 452, `SYS_SWAPOFF_ALIAS`
+  453, `SYS_KALLSYMS` 454) were removed; `/proc/kallsyms` is the only symbol
+  lookup interface.  Unknown numbers are logged as
+  `[SYSCALL] Unknown syscall number` and return `-ENOSYS`.
 - `SYS_CLOCK_NANOSLEEP_TIME64` is the one defined number that deliberately
   returns `-ENOSYS`; musl falls back to the 32-bit clock-nanosleep call.
-- Handlers live in `kernel/syscall.c`; `kernel/linux_abi.c` holds flag and
-  structure conversion helpers; `kernel/uaccess.c` implements user-pointer
-  checks.
+- All handlers live in `kernel/syscall.c` (plus the process/signal helpers in
+  `kernel/process.c` and `kernel/signal.c`).  Linux i386 `struct` formatting
+  (stat64/statx/statfs64) is done by small static helpers in `syscall.c`.
+  Old-style path calls (`open`, `stat`, `mkdir`, `unlink`, `rename`, `link`,
+  `symlink`, `readlink`, `chmod`, `access`, `mknod`, `chown`, `utimes`, ...)
+  delegate to the same `*at` cores that back `openat`/`fstatat64`/`unlinkat`
+  and friends; there is no separate `sys_*_kernel` layer.  `kernel/uaccess.c`
+  implements user-pointer checks.
+- The legacy flat (header-less) executable loader was removed; `execve` only
+  accepts ELF32 images (validated by `exec_format_check`).
 
 ## Compatibility families and behavior
 
@@ -52,9 +62,9 @@ syscall handlers now live in that file.
   wrappers ignore optional flags (`faccessat`, `fchmodat`, `linkat`, and
   others); `renameat2` accepts only `flags == 0`.
 - **Stats:** `stat64`, `fstat64`, `fstatat64`, `statfs64` and `fstatfs64` are
-  available. `lstat64` shares the `stat64` lookup (there is no
-  symlink-follow distinction at this layer). `statx` fills the basic fields
-  and ignores `mask`.
+  available.  `lstat64` and `fstatat64` with `AT_SYMLINK_NOFOLLOW` use the
+  non-following `fs_lstat` lookup; the other variants follow symlinks.
+  `statx` fills the basic fields and ignores `mask`.
 - **Links/symlinks:** `link`/`linkat`, `symlink`/`symlinkat` and
   `readlink`/`readlinkat` dispatch to the mounted filesystem. Only filesystems
   that implement those operations (ext2, minix3) succeed; FAT, ISO9660,

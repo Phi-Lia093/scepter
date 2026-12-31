@@ -63,7 +63,7 @@ typedef struct {
     uint8_t  saved_col, saved_row, saved_fg, saved_bg;
     int      top_margin, bottom_margin;   /* scroll region (inclusive, 0-based) */
     int      priv;          /* CSI started with '?' */
-    struct kernel_termios termios;
+    struct linux_termios termios;
     char     line_buf[TTY_LINE_MAX];
     int      line_len, line_pos, line_ready;
     char     raw_buf[TTY_LINE_MAX];
@@ -79,7 +79,7 @@ static int vt_count = 12;
 static tty_backend_t tty_be;
 static int tty_be_ready = 0;
 
-static const struct kernel_termios default_termios = {
+static const struct linux_termios default_termios = {
     .c_iflag = ICRNL,
     .c_oflag = OPOST | ONLCR,
     .c_cflag = CREAD | CS8,
@@ -1084,8 +1084,8 @@ static int tty_write_cb(int scnd_id, char c)
 }
 
 /* Convert kernel termios <-> legacy termio (4.3BSD-style). */
-static void termios_to_termio(const struct kernel_termios *t,
-                              struct kernel_termio *to)
+static void termios_to_termio(const struct linux_termios *t,
+                              struct linux_termio *to)
 {
     static const uint8_t idx[TERMIO_NCC] = {
         VINTR, VQUIT, VERASE, VKILL, VEOF, VEOL, VMIN, VTIME
@@ -1099,8 +1099,8 @@ static void termios_to_termio(const struct kernel_termios *t,
         to->c_cc[i] = t->c_cc[idx[i]];
 }
 
-static void termio_to_termios(struct kernel_termios *t,
-                              const struct kernel_termio *to)
+static void termio_to_termios(struct linux_termios *t,
+                              const struct linux_termio *to)
 {
     static const uint8_t idx[TERMIO_NCC] = {
         VINTR, VQUIT, VERASE, VKILL, VEOF, VEOL, VMIN, VTIME
@@ -1138,7 +1138,7 @@ static int tty_ioctl_cb(int prim_id, int scnd_id, unsigned int command, uint32_t
         vt_reset_input(v);
         return 0;
     case TCGETA: {
-        struct kernel_termio to;
+        struct linux_termio to;
         memset(&to, 0, sizeof(to));
         termios_to_termio(&v->termios, &to);
         if (copy_to_user((void *)arg, &to, sizeof(to)) < 0)
@@ -1148,7 +1148,7 @@ static int tty_ioctl_cb(int prim_id, int scnd_id, unsigned int command, uint32_t
     case TCSETA:
     case TCSETAW:
     case TCSETAF: {
-        struct kernel_termio to;
+        struct linux_termio to;
         if (copy_from_user(&to, (void *)arg, sizeof(to)) < 0)
             return -EFAULT;
         termio_to_termios(&v->termios, &to);
@@ -1157,7 +1157,7 @@ static int tty_ioctl_cb(int prim_id, int scnd_id, unsigned int command, uint32_t
         return 0;
     }
     case TIOCGWINSZ: {
-        struct kernel_winsize ws = { (uint16_t)v->rows, (uint16_t)v->cols, 0, 0 };
+        struct linux_winsize ws = { (uint16_t)v->rows, (uint16_t)v->cols, 0, 0 };
         if (copy_to_user((void *)arg, &ws, sizeof(ws)) < 0)
             return -EFAULT;
         return 0;
@@ -1243,7 +1243,7 @@ static int tty_ioctl_cb(int prim_id, int scnd_id, unsigned int command, uint32_t
     case TIOCOUTQ:
         return 0;
     case TIOCSWINSZ: {
-        struct kernel_winsize ws;
+        struct linux_winsize ws;
         if (copy_from_user(&ws, (void *)arg, sizeof(ws)) < 0)
             return -EFAULT;
         if (ws.ws_row == 0 || ws.ws_col == 0)

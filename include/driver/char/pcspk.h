@@ -11,7 +11,7 @@
  * this driver toggles the gate bits on port 0x61 directly.
  * ========================================================================= */
 
-/** ioctl commands for /dev/pcspk (must match crt/include/sys/ioctl.h) */
+/** ioctl commands for /dev/pcspk (Scepter extension, Linux ioctl numbering) */
 #define IOCTL_PCSPK_BEEP 1   /* arg = frequency in Hz; 0 = silence */
 #define IOCTL_PCSPK_GET  2   /* return current frequency */
 

@@ -171,7 +171,7 @@ maximum-feature matrix for `486`, `pentium`, `pentium3`, `qemu32` and `max`
 - `memstress` maps/touches 256 MiB and forks a 64 MiB COW region.
 - `mlocktest` verified mlock/munlock/unmapped ENOMEM/MAP_LOCKED/mlockall.
 - Swap is exercised from userland: swapon/swapoff use Linux i386 syscall
-  numbers 87/115 (452/453 kept as aliases); `scepter.py matrix` attaches a
+  numbers 87/115; `scepter.py matrix` attaches a
   2 MiB Linux-swap partition `/dev/hdb1` on a second disk and the disk
   root's rc runs `swapon`/`swapoff` (512 pages / 2 MiB), while
   `scepter.py run` enables it from `/etc/initramfs.conf` (`swapon=/dev/hdb1`).

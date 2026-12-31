@@ -340,7 +340,7 @@ shrinker list (block cache), reclaim retry compaction, kmap debug tracking,
 RLIMIT_AS/RLIMIT_MEMLOCK charging, and initramfs range freeing. `python
 tools/scepter.py matrix` runs the 128 MiB maximum-feature matrix (initramfs
 root, disk chroot, swap) across 486/pentium/pentium3/qemu32/max; swapoff
-syscall numbers are Linux 87/115 (452/453 kept as aliases).
+syscall numbers are Linux 87/115.
 - The QEMU matrix smoke tests cover the four CPUs at 128 MiB, plus
   `486,-fpu` at 512 MiB and 1 GiB, the `isapc` TSC/PIT clocksource fallbacks,
   storage runs with FAT12 floppy drives A and B, FAT16/FAT32 disks, an
@@ -374,7 +374,7 @@ syscall numbers are Linux 87/115 (452/453 kept as aliases).
 
 Kernel modules (2026-12-30): ELF32 `ET_REL` `.kmod` loading was added
 (`kernel/kmod.c`): insmod/rmmod syscalls (128/129), a build-generated KALLSYMS
-table (`/proc/kallsyms`, syscall 454), `kmod_init`/`kmod_exit` lifecycle
+table (`/proc/kallsyms`, root-only), `kmod_init`/`kmod_exit` lifecycle
 callbacks, userland `insmod`/`rmmod`, and `tools/build_kmods.py`. No
 production driver kmods exist; all test code lives in `tests/` as kmods
 (`ksmoke.c`, `memsmoke.c`, `mmstress.c`) and is never loaded by `scepter.py

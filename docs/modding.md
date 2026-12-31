@@ -85,9 +85,9 @@ The kernel exports a table of non-internal symbols generated at build time
 in the kernel.  Interfaces:
 
 - `uintptr_t kallsyms_lookup(const char *name)` — used by the loader.
-- `/proc/kallsyms` — lists `AAAAXXXX T name` for each exported symbol.
-- Syscall **454** `SYS_KALLSYMS(name)` — returns the address (0 if absent),
-  usable from userland tests.
+- `/proc/kallsyms` — lists `AAAAXXXX T name` for each exported symbol
+  (root-only, mode 0400).  Userland test drivers (e.g. `testmod sym`) parse
+  this file; there is no separate non-Linux symbol-lookup syscall.
 
 The table is rebuilt automatically after each kernel link (two-pass build in
 `tools/scepter.py build`), so modules see the current kernel symbols.

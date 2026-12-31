@@ -1,6 +1,6 @@
 /* tests/ksmoke.c - kmod smoke test: proves a module can call an exported
  * kernel symbol (printk) and that its init/exit lifecycle runs.  The
- * KALLSYMS user interface itself is exercised from userland (syscall 454). */
+ * Userland symbol lookup uses /proc/kallsyms (root only). */
 #include <kmod/kmod.h>
 
 static unsigned int counter;

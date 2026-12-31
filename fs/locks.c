@@ -6,7 +6,7 @@
  *           two independent opens conflict.  Locks are released when the
  *           last fd referencing the open_file_t is closed.
  *
- * fcntl(F_SETLK/F_SETLKW/F_GETLK): byte-range record locks owned by a
+ * fcntl64(F_SETLK64/F_SETLKW64/F_GETLK64): byte-range record locks owned by a
  *           process.  Implemented as a small per-open_file list; closing any
  *           fd for the file drops that process's locks on it (POSIX).
  *
@@ -271,13 +271,13 @@ void locks_release_file(open_file_t *file)
     }
 }
 
-int fs_fcntl_lock(int fd, int cmd, struct flock_k *user_flk)
+int fs_fcntl_lock(int fd, int cmd, struct flock64 *user_flk)
 {
     open_file_t *file;
     if (find_open_file(fd, &file) != 0)
         return -EBADF;
 
-    struct flock_k flk;
+    struct flock64 flk;
     if (copy_from_user(&flk, user_flk, sizeof(flk)) < 0)
         return -EFAULT;
 
@@ -336,7 +336,7 @@ int fs_fcntl_lock(int fd, int cmd, struct flock_k *user_flk)
             int blocker = 0;
             flock_rec_t *rec = rec_conflict(file, flk.l_type, start, len,
                                             current->pid, &blocker);
-            struct flock_k out;
+            struct flock64 out;
             if (rec) {
                 out.l_type  = (short)rec->type;
                 out.l_whence = 0;

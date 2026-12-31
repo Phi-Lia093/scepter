@@ -109,7 +109,7 @@ int spawn_init(const char *path)
     
     uint32_t file_size = (uint32_t)file_size_tmp;
     
-    /* Pre-flight format check (ELF or legacy flat). */
+    /* Pre-flight ELF format check. */
     if (exec_format_check(fd, file_size) < 0) {
         printk("[SPAWN] Not a loadable executable: %s\n", path);
         fs_close(fd);
@@ -117,7 +117,7 @@ int spawn_init(const char *path)
         return -1;
     }
     
-    /* Load the new image (ELF or legacy flat).  The loader maps all
+    /* Load the new ELF image.  The loader maps all
      * pages/segments and creates the code VMAs. */
     exec_image_t img;
     if (load_binary(task, fd, file_size, &img) < 0) {

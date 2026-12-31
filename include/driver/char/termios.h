@@ -4,7 +4,7 @@
 #include <stdint.h>
 
 /* =========================================================================
- * Kernel termios definitions (mirrored by crt/include/termios.h).
+ * Linux i386 termios definitions (the kernel-internal view of the Linux ABI).
  *
  * Values follow Linux i386 so user programs written against the libc
  * header behave identically.  Only the subset the TTY driver understands
@@ -127,7 +127,7 @@
 /* Linux i386 struct termios (60 bytes).  This is the userspace ABI used by
  * musl and the rebuilt userland; the kernel's tty state keeps the same
  * layout so TCGETS/TCSETS can copy it directly. */
-struct kernel_termios {
+struct linux_termios {
     uint32_t c_iflag;
     uint32_t c_oflag;
     uint32_t c_cflag;
@@ -197,7 +197,7 @@ struct kernel_termios {
 
 /* Legacy 4.3BSD-style termio (Linux ABI): 8 control chars, 16-bit flags. */
 #define TERMIO_NCC 8
-struct kernel_termio {
+struct linux_termio {
     uint16_t c_iflag;
     uint16_t c_oflag;
     uint16_t c_cflag;
@@ -207,7 +207,7 @@ struct kernel_termio {
 };
 
 /* struct winsize (Linux) */
-struct kernel_winsize {
+struct linux_winsize {
     uint16_t ws_row;
     uint16_t ws_col;
     uint16_t ws_xpixel;

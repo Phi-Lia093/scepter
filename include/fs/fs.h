@@ -20,18 +20,30 @@ struct fs_volume_info;
 #define MAX_PATH_LEN      256
 #define MAX_FS_NAME       32
 
-/* File open flags */
-#define O_RDONLY     0x0001
-#define O_WRONLY     0x0002
-#define O_RDWR       0x0003
-#define O_ACCMODE    0x0003
-#define O_CREAT      0x0100
-#define O_APPEND     0x0200
-#define O_DIRECTORY  0x0400   /* hint: opening a directory */
-#define O_TRUNC      0x0800   /* truncate file on open */
-#define O_NONBLOCK   0x1000   /* don't block on reads/writes when no data */
-#define O_CLOEXEC    0x2000   /* close-on-exec (stored per-fd, not on file) */
-#define O_NOFOLLOW   0x4000   /* do not follow a final symlink */
+/* File open flags -- the Linux i386 ABI values are the only open-flag set;
+ * syscall handlers pass user flags straight to the VFS (no translation). */
+#define O_RDONLY     00000000
+#define O_WRONLY     00000001
+#define O_RDWR       00000002
+#define O_ACCMODE    00000003
+#define O_CREAT      00000100
+#define O_EXCL       00000200
+#define O_NOCTTY     00000400
+#define O_TRUNC      00001000
+#define O_APPEND     00002000
+#define O_NONBLOCK   00004000
+#define O_ASYNC      00020000
+#define O_NDELAY     O_NONBLOCK
+#define O_DSYNC      00010000
+#define O_DIRECT     00040000
+#define O_LARGEFILE  00100000
+#define O_DIRECTORY  00200000
+#define O_NOFOLLOW   00400000
+#define O_NOATIME    01000000
+#define O_CLOEXEC    02000000
+#define O_SYNC       04010000
+#define O_PATH       010000000
+#define O_TMPFILE    020200000
 
 /* Standard file descriptors (reserved) */
 #define STDIN_FD   0
@@ -366,6 +378,8 @@ int fs_rename(const char *old_path, const char *new_path);
 
 /** Get file / directory metadata. */
 int fs_stat(const char *path, stat_t *st);
+/* lstat: do not follow a final symbolic link. */
+int fs_lstat(const char *path, stat_t *st);
 
 /** Get metadata of an already-open file descriptor. */
 int fs_fstat(int fd, stat_t *st);
@@ -528,9 +542,9 @@ int fs_chroot(const char *path);
  * Advisory Locks (fs/locks.c)
  * ------------------------------------------------------------------------- */
 
-/* Kernel-side struct flock (Linux i386 64-bit flock layout, used together
- * with the i386 F_GETLK64/F_SETLK64/F_SETLKW64 command numbers). */
-struct flock_k {
+/* Linux i386 struct flock64 (used with the F_GETLK64/F_SETLK64/F_SETLKW64
+ * command values reached via fcntl64). */
+struct flock64 {
     short  l_type;    /* F_RDLCK / F_WRLCK / F_UNLCK          */
     short  l_whence;  /* SEEK_SET / SEEK_CUR / SEEK_END       */
     int64_t l_start;  /* starting offset                       */
@@ -542,7 +556,7 @@ struct flock_k {
 int fs_flock(int fd, int op);
 
 /** fcntl(2) F_GETLK / F_SETLK / F_SETLKW record-lock handling. */
-int fs_fcntl_lock(int fd, int cmd, struct flock_k *user_flk);
+int fs_fcntl_lock(int fd, int cmd, struct flock64 *user_flk);
 
 /** Initialize the lock subsystem (called at boot). */
 void locks_init(void);

@@ -9,8 +9,9 @@
 /* =========================================================================
  * System Call Numbers (Linux i386-compatible)
  *
- * All numbers match Linux's i386 syscall table (arch/x86/entry/syscalls/
- * syscall_32.tbl).  Our own extensions are kept off the standard range.
+ * Every number matches Linux's i386 syscall table (arch/x86/entry/
+ * syscalls/syscall_32.tbl).  Scepter adds no private syscall numbers: the
+ * Linux i386 ABI is the only system call ABI.
  * ========================================================================= */
 
 /* ---- Process (1..2) ---- */
@@ -46,7 +47,7 @@
 #define SYS_NICE    34   /* Adjust the calling process's priority */
 
 /* ---- Signals / time / memory (35..60) ---- */
-#define SYS_NANOSLEEP_LINUX 162  /* Linux i386 nanosleep(2) */
+#define SYS_NANOSLEEP 162  /* Linux i386 nanosleep(2) */
 #define SYS_SYNC    36   /* Flush all pending disk writes */
 #define SYS_KILL    37   /* Send a signal to a process */
 #define SYS_RENAME  38   /* Rename / move a file or directory */
@@ -231,16 +232,10 @@
 /* ---- i386 TLS (Linux i386 ABI 243..244) ---- */
 #define SYS_SET_THREAD_AREA 243
 
-/* Test-only SMAP probe (smaptest builds): supervisor read of a user pointer
- * with AC=0, then with AC=1.  Returns bit0 = AC=0 read faulted, bit1 = AC=1
- * read succeeded. */
 #define SYS_SWAPON   87   /* Linux i386 swapon */
 #define SYS_SWAPOFF  115  /* Linux i386 swapoff */
-#define SYS_SWAPON_ALIAS  452
-#define SYS_SWAPOFF_ALIAS 453
-#define SYS_INIT_MODULE   128  /* insmod: path to .kmod */
-#define SYS_DELETE_MODULE 129  /* rmmod: module name */
-#define SYS_KALLSYMS      454  /* lookup: name -> address (0 if absent) */
+#define SYS_INIT_MODULE   128  /* Linux i386 init_module: path to .kmod */
+#define SYS_DELETE_MODULE 129  /* Linux i386 delete_module: module name */
 #define SYS_GET_THREAD_AREA 244
 
 /* ---- exit_group / set_tid_address (252..258) ---- */

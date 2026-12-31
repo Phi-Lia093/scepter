@@ -215,3 +215,21 @@ X check, getcwd/read/write/F_DUPFD errno fixes, tmpfs/initramfs per-inode
 mode/uid/gid + chmod/chown, mkimage lib/ execute bits.  permtest 25/25 still
 passes after boot+image fixes (ramfs mode handling for /init and /lib was
 required); su/sudo/login still verified earlier in the session.
+
+
+Syscall ABI unification (2026-12-31): the Linux i386 ABI is now the only
+syscall ABI.  Internal VFS open flags are the Linux O_* values (no translation);
+kernel/linux_abi.c and include/kernel/linux_abi.h were removed (stat64/statx/
+statfs64 formatting is static helpers in kernel/syscall.c, DT_* mapping local
+to process.c); all sys_*_kernel helpers were removed and old-style path calls
+delegate to their *at cores (open->openat, stat64->fstatat64, mkdir->mkdirat,
+unlink->unlinkat, rename->renameat, link->linkat, symlink->symlinkat,
+readlink->readlinkat, chmod->fchmodat, access->faccessat, mknod->mknodat,
+chown->fchownat, utimes->utimes_apply).  lstat64/fstatat64 AT_SYMLINK_NOFOLLOW
+use the new fs_lstat().  Removed non-Linux syscalls 452/453/454 (testmod sym
+now reads /proc/kallsyms); removed the legacy flat executable loader (ELF32
+only); renamed kernel-side ABI mirror structs (*_k) to Linux UAPI names;
+kernel_termios/kernel_winsize -> linux_termios/linux_winsize; refreshed stale
+crt/ comments.  Verified: serial_shell_test passes, permtest 25/25, testmod
+sym printk works, ls -l shows symlink type via lstat, su/cat through symlink,
+and mkdir/echo/touch/chmod/chown/mv/cp/stat/rm/rmdir smoke test.

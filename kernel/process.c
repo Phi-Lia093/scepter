@@ -21,7 +21,6 @@
 #include "lib/string.h"
 #include "linux/auxvec.h"
 #include "linux/dirent.h"
-#include "kernel/linux_abi.h"
 #include "driver/char/random.h"
 #include "driver/char/tty.h"
 #include "driver/char/serial.h"
@@ -737,7 +736,7 @@ int setup_initial_stack(void *stack_pages, uintptr_t stack_vaddr,
  * This syscall replaces the current process's memory image with a new executable.
  * It preserves the PID, open file descriptors, and parent relationship.
  * On success, execution continues at the entry point of the new program with
- * argc/argv/envp delivered on the user stack (parsed by crt0.s).
+ * argc/argv/envp delivered on the user stack (parsed by the C runtime).
  */
 static int do_exec(const char *user_path, char **user_argv, char **user_envp)
 {
@@ -871,7 +870,7 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     /* A new image starts with the architecturally clean x87/FXSR state. */
     fpu_init_task(task);
     
-    /* Load the new image (ELF or legacy flat).  The loader maps all
+    /* Load the new ELF image.  The loader maps all
      * pages/segments and creates the code VMAs. */
     exec_image_t img;
     if (load_binary(task, fd, file_size, &img) < 0) {
@@ -1026,6 +1025,20 @@ int sys_chdir(const char *user_path)
  * Directory reading (getdents)
  * ============================================================================ */
 
+/* VFS directory type -> Linux DT_* value for getdents64. */
+static uint8_t vfs_dtype_to_linux(uint8_t type)
+{
+    switch (type) {
+    case DT_REG:     return LINUX_DT_REG;
+    case DT_DIR:     return LINUX_DT_DIR;
+    case DT_CHRDEV:  return LINUX_DT_CHR;
+    case DT_BLKDEV:  return LINUX_DT_BLK;
+    case DT_SYMLINK: return LINUX_DT_LNK;
+    case DT_FIFO:    return LINUX_DT_FIFO;
+    default:         return LINUX_DT_UNKNOWN;
+    }
+}
+
 /* Linux getdents64(2): packed records, byte-counted buffer. */
 int sys_getdents64(int fd, void *user_buf, unsigned int count)
 {
@@ -1063,7 +1076,7 @@ int sys_getdents64(int fd, void *user_buf, unsigned int count)
         ld->d_ino = de.inode;
         ld->d_off = 0;
         ld->d_reclen = (uint16_t)reclen;
-        ld->d_type = (uint8_t)linux_dtype_from_vfs(de.type);
+        ld->d_type = vfs_dtype_to_linux(de.type);
         memcpy(ld->d_name, de.name, namelen);
         ld->d_name[namelen] = '\0';
 

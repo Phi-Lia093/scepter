@@ -29,7 +29,7 @@ extern int copy_to_user(void *user_dst, const void *kernel_src, size_t n);
 extern int send_signal_group(int pgid, int signum);
 
 typedef struct {
-    struct kernel_termios termios;
+    struct linux_termios termios;
     char line[SERIAL_TTY_LINE_MAX];
     int line_len, line_pos, line_ready;
     char raw[SERIAL_TTY_LINE_MAX];
@@ -42,7 +42,7 @@ typedef struct {
 
 static serial_tty_t st[SERIAL_MAX_PORTS];
 
-static const struct kernel_termios default_termios = {
+static const struct linux_termios default_termios = {
     .c_iflag = ICRNL,
     .c_oflag = OPOST | ONLCR,
     .c_cflag = CREAD | CS8,
@@ -262,7 +262,7 @@ static int serial_tty_ioctl(int prim_id, int scnd_id, unsigned int command,
         serial_tty_reset(s);
         return 0;
     case TIOCGWINSZ: {
-        struct kernel_winsize ws = { s->rows, s->cols, 0, 0 };
+        struct linux_winsize ws = { s->rows, s->cols, 0, 0 };
         return copy_to_user((void *)arg, &ws, sizeof(ws)) < 0 ? -EFAULT : 0;
     }
     case TIOCSCTTY:
@@ -310,7 +310,7 @@ static int serial_tty_ioctl(int prim_id, int scnd_id, unsigned int command,
     case TCSETAW:
     case TCSETAF:
     case TCGETA: {
-        struct kernel_termio to;
+        struct linux_termio to;
         static const uint8_t idx[TERMIO_NCC] = {
             VINTR, VQUIT, VERASE, VKILL, VEOF, VEOL, VMIN, VTIME
         };
@@ -359,7 +359,7 @@ static int serial_tty_ioctl(int prim_id, int scnd_id, unsigned int command,
         return 0;
     }
     case TIOCSWINSZ: {
-        struct kernel_winsize ws;
+        struct linux_winsize ws;
         if (copy_from_user(&ws, (void *)arg, sizeof(ws)) < 0)
             return -EFAULT;
         if (ws.ws_row == 0 || ws.ws_col == 0)

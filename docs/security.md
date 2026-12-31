@@ -69,7 +69,7 @@ post-transition task credentials.
   user pointer into filesystem code).
 * `kill`: sender must share real or effective UID with the target (or euid 0);
   SIGCONT allowed within a session.  `kill(-1)` skips others' processes.
-* `/proc/kallsyms` is root-only (0400) and `SYS_KALLSYMS` requires euid 0.
+* `/proc/kallsyms` is root-only (0400); there is no separate symbol-lookup syscall.
 * `prlimit64` on another process requires matching UID or root.
 * Pipe fds (fs_id == -1) are rejected by seek/truncate/readdir/ioctl/mmap/
   fchown/fstatfs/fchdir instead of indexing `fs_drivers[-1]`.

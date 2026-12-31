@@ -170,7 +170,7 @@ void rtc_set_time_offset(int32_t delta)
 
 #define RTC_CHAR_DEV_ID 4   /* 0=VGA 1=PIT 2=TTY 3=KBD 4=RTC 10-13=serial */
 
-/* ioctl commands (must match crt/include/sys/ioctl.h) */
+/* RTC ioctl commands (Linux ioctl numbering) */
 #define IOCTL_RTC_GET_TIME 1  /* return current Unix time */
 
 static int rtc_read(int scnd_id)

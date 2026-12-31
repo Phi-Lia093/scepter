@@ -26,8 +26,8 @@ typedef struct {
 /* ============================================================================
  * Binary Loader (kernel/elf.c)
  *
- * Primary format:  ELF32 (i386)
- * Legacy format:   flat (header-less RWX blob at USER_TEXT_START)
+ * Supported format: ELF32 (i386) only.  The legacy flat image format was
+ * removed.
  * ============================================================================ */
 
 /**
@@ -44,9 +44,9 @@ int load_binary(struct task_struct *task, int fd, uint32_t file_size,
 
 /**
  * Cheap pre-flight check that the file at fd is a loadable executable.
- * ELF headers are validated; legacy flat images always pass.  Call this
- * BEFORE tearing down the old process image, so a bad executable returns an
- * error without destroying the caller's memory.
+ * Only valid ELF32 headers pass.  Call this BEFORE tearing down the old
+ * process image, so a bad executable returns an error without destroying
+ * the caller's memory.
  * @return 0 if loadable, -errno otherwise
  */
 int exec_format_check(int fd, uint32_t file_size);
