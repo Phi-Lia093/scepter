@@ -368,7 +368,7 @@ syscall numbers are Linux 87/115.
 | Filesystems | ext2, minix3, read/write FAT12/16/32 (LFN, FSInfo, timestamps, read-only attribute), ISO9660 (basic, read-only), tmpfs, devfs, procfs, bootfs mount (`bootvol`), root UUID/LABEL, mount auto-probe | No exFAT/backup FSInfo, ext3 journal, Joliet/Rock Ridge or ISO multi-extent |
 | Networking | RTL8139; raw frames; ARP/ICMP echo | No NE2000/3c90x/e1000, TCP/UDP/DHCP/DNS or socket API |
 | Audio | PC speaker | No SB16/AdLib/AC'97/OSS-style PCM |
-| Power | ACPI shutdown | No APM fallback, sleep states or battery/thermal interface |
+| Power | ACPI S1/S5 sleep, FADT reset reboot, power/sleep buttons, GPE/EC events, AML-based battery/AC/thermal/fan reporting via `/proc/acpi`, ACPI-backed `/dev/apm_bios` | No S3/S4 resume, APM BIOS INT 15h, tables above 4 GiB; see [acpi.md](../acpi.md) |
 | Laptop/bus | PCI | No CardBus/PCMCIA or docking support |
 
 

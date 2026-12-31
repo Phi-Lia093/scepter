@@ -178,12 +178,15 @@ enum {
     PROC_MOUNTS,
     PROC_KALLSYMS,
     PROC_MODULES,
+    PROC_ACPI,
+    PROC_ACPI_SLEEP,
     PROC_NFILES
 };
 
 static const char *proc_names[PROC_NFILES] = {
     "version", "uptime", "meminfo", "cpuinfo",
-    "loadavg", "stat", "tasks", "mounts", "kallsyms", "modules"
+    "loadavg", "stat", "tasks", "mounts", "kallsyms", "modules",
+    "acpi", "acpi_sleep"
 };
 
 static const char *state_name(task_state_t s)
@@ -293,10 +296,24 @@ static void gen_modules(procbuf_t *pb)
         pb_printf(pb, "%s %u\n", m->name, (uint32_t)m->size);
 }
 
+static void gen_acpi(procbuf_t *pb)
+{
+    extern const char *acpi_proc_summary(void);
+    pb_puts(pb, acpi_proc_summary());
+}
+
+static void gen_acpi_sleep(procbuf_t *pb)
+{
+    pb_puts(pb, "Write s1|s3|s4|s5 (or standby/suspend/poweroff) to enter a sleep state.\n"
+                "S1 and S5 are supported; S3/S4 resume is not implemented.\n"
+                "Example: echo s5 > /proc/acpi_sleep\n");
+}
+
 static void (*proc_generators[PROC_NFILES])(procbuf_t *) = {
     gen_version, gen_uptime, gen_meminfo, gen_cpuinfo,
     gen_loadavg, gen_stat,   gen_tasks,   gen_mounts,
-    gen_kallsyms, gen_modules
+    gen_kallsyms, gen_modules,
+    gen_acpi, gen_acpi_sleep
 };
 
 /* ============================================================================
@@ -308,6 +325,7 @@ typedef struct {
     uint32_t len;
     uint32_t offset;
     int      dir_pos;  /* readdir position for the directory fd */
+    int      idx;      /* entry index (-1 for the directory fd) */
 } procfs_file_t;
 
 static void free_procfs_file(procfs_file_t *f)
@@ -354,6 +372,7 @@ static int procfs_open(void *fs_private, const char *path, int flags,
     f->len     = 0;
     f->offset  = 0;
     f->dir_pos = 0;
+    f->idx     = -1;
 
     /* Opening the directory itself. */
     if (*name == '\0') {
@@ -378,6 +397,7 @@ static int procfs_open(void *fs_private, const char *path, int flags,
         return -1;
     }
 
+    f->idx = idx;
     /* Generate the content into a buffer. */
     procbuf_t pb = { NULL, 0, 0, 0 };
     proc_generators[idx](&pb);
@@ -476,7 +496,8 @@ static int procfs_stat(void *fs_private, const char *path, stat_t *st)
             st->size  = 0;   /* generated on open */
             st->inode = (uint32_t)i + 1;
             /* Kernel symbol addresses are root-only (KASLR/gadget defense). */
-            st->mode  = (strcmp(name, "kallsyms") == 0) ? 0400 : 0444;
+            st->mode  = (strcmp(name, "kallsyms") == 0) ? 0400 :
+                        (strcmp(name, "acpi_sleep") == 0) ? 0644 : 0444;
     st->uid = 0;
     st->gid = 0;
             return 0;
@@ -508,8 +529,11 @@ static int procfs_fstat(void *file_private, stat_t *st)
 
 static int procfs_write(void *file_private, const void *buf, size_t count)
 {
-    (void)file_private; (void)buf; (void)count;
-    return -1;   /* read-only */
+    procfs_file_t *f = (procfs_file_t *)file_private;
+    extern int acpi_proc_sleep_write(const char *buf, size_t len);
+    if (!f || f->idx != PROC_ACPI_SLEEP)
+        return -1;   /* read-only */
+    return acpi_proc_sleep_write((const char *)buf, count);
 }
 
 static int procfs_ioctl(void *file_private, uint32_t cmd, uint32_t arg)

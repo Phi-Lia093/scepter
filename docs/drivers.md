@@ -63,9 +63,12 @@ initialized, but the PCI configuration mechanism itself is usable that early.
 - **PCI** (`driver/pci/pci.c`): configuration-space access through
   ports `0xCF8`/`0xCFC`, full-bus device enumeration, class/subclass scans,
   BAR sizing/claiming, INTx/PIRQ swizzling and MSI programming.
-- **ACPI** (`driver/acpi/*.c`): RSDP search (EBDA then BIOS ROM), RSDT-
-  based table lookup, FADT power management and MADT interrupt/CPU
-  enumeration. Only the RSDT is used; there is no XSDT/DSDT parser.
+- **ACPI** (`driver/acpi/*.c`): RSDP search (EBDA then BIOS ROM, rev 0 and
+  rev 2), RSDT/XSDT table validation and lookup, full FADT parsing, MADT
+  interrupt/CPU enumeration and a DSDT/SSDT AML namespace evaluator. Sleep
+  states, power/sleep buttons, GPE/EC handling, batteries, AC adapters,
+  thermal zones, fans and an ACPI-backed APM device are described in
+  [acpi.md](acpi.md).
 - **ISA resources** (`kernel/resource.c`): ownership tables for the 16 legacy
   IRQ lines and 8 ISA DMA channels. IRQ registration claims its line; DMA
   channels 0 and 4 are reserved for refresh/cascade. The floppy driver uses
@@ -159,21 +162,21 @@ are present.
 
 ## 10. ACPI and power
 
-`driver/acpi/` finds the RSDP in the EBDA (`0x40E` segment) or BIOS ROM area
-(0xE0000-0xFFFFF), validates it and parses the RSDT to locate FACP (FADT) and
-APIC (MADT) tables. It does not parse the XSDT or DSDT. `acpi_shutdown()` writes
-S5 to the FADT PM1a/PM1b control block (SLP_TYP is currently assumed 0 for the
-tested ACPI implementations); if PM1 is unavailable it halts with a message.
-The reboot syscall uses the keyboard-controller reset port, and the ACPI
-reboot helper additionally offers a triple-fault fallback. There is no APM,
-sleep state or battery/thermal support.
+The detailed chapter is [acpi.md](acpi.md). In short, `driver/acpi/` finds
+the RSDP in the EBDA or BIOS ROM area (ACPI 1.0 rev 0 and ACPI 2.0+ rev 2),
+validates RSDT/XSDT-referenced tables, parses the full FADT and the MADT, and
+evaluates the DSDT/SSDT AML namespace for sleep types, thermal zones,
+batteries, AC adapters and fans. `/proc/acpi` lists tables and power devices;
+`/proc/acpi_sleep` enters S1/S5; the power button triggers a clean S5
+shutdown; `/dev/apm_bios` is an APM 1.2 compatibility device. S3/S4 resume,
+APM BIOS INT 15h calls and ACPI tables above 4 GiB are not supported.
 
 ## 11. Hardware support matrix
 
 | Subsystem | Present | Material gaps |
 | --- | --- | --- |
 | CPU | 486+ detection (CPUID or AC probe), full basic/extended feature reporting, x87/MMX/SSE/SSE2 state and software x87 emulation, 3-slot TLS, GDT/TSS/IDT with #DF task gate, runtime PAE/legacy paging, NX/PSE/PGE, CR0.WP and SMEP/SMAP; see [cpu.md](cpu.md) | No 386 support, SMP, user threads, AVX/XSAVE support or MTRR write-combining; #AC remains detection-only |
-| Interrupts | PIC, local APIC, I/O APIC, ACPI MADT, MSI programming, PCI INTx/PIRQ, ISA IRQ/DMA ownership | No full AML `_PRT`, MSI-X or multi-CPU dispatch |
+| Interrupts | PIC, local APIC, I/O APIC, ACPI MADT (incl. x2APIC entries), MSI programming, PCI INTx/PIRQ, ISA IRQ/DMA ownership | No full AML `_PRT`, MSI-X or multi-CPU dispatch |
 | Timers | LAPIC timer (vector 0x70) / HPET timer 1 / PIT scheduler tick priority, PIT mode-2 latchable counter, RTC, HPET/TSC/PIT clocksource, clock_getres, interval timers; see [timer.md](timer.md) | No tickless idle, POSIX timer devices or SMP per-CPU tick distribution |
 | Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap with runtime layout, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, mlock/mlockall, RAM-sized block cache, swapon/swapoff (partition/file swap); see [mem.md](mem.md) | No reclaim shrinkers; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB |
 | Video | VGA text, stage-2 INT10 VBE, DISPI fallback, framebuffer console, `/dev/fb0` | No hardware-accelerated 2D/3D or multi-monitor |
@@ -182,8 +185,8 @@ sleep state or battery/thermal support.
 | Filesystems | ext2, minix3, FAT12/16/32, ISO9660, bootfs, devfs, procfs, tmpfs | No exFAT, ext3 journal, Joliet/Rock Ridge, backup FSInfo, ISO multi-extent |
 | Network | loopback, RTL8139, ARP/ICMP | No socket ABI, TCP/UDP, DHCP, DNS, other NICs |
 | Sound | PC speaker | No SB16/AdLib/AC'97/PCM audio |
-| Power | ACPI S5 shutdown, keyboard-controller reboot | No APM, sleep states, battery/thermal |
-| Laptop/bus | PCI | No CardBus/PCMCIA or docking |
+| Power | ACPI S1/S5 via evaluated `_Sx`, FADT reset register reboot, power/sleep button, GPE/EC events, batteries (`_BIF`/`_BIX`/`_BST`), AC (`_PSR`), thermal zones (`_TMP`/`_CRT`/`_PSV`/`_HOT`), fans (`_FAN`/`_FST`), `/proc/acpi`, `/proc/acpi_sleep`, ACPI-backed `/dev/apm_bios`; see [acpi.md](acpi.md) | No S3/S4 resume or hibernate; APM is an ACPI compatibility layer, not a BIOS INT 15h driver; no third-party power daemon policy |
+| Laptop/bus | PCI, ACPI battery/AC/thermal/fan devices, Embedded Controller region transport | No CardBus/PCMCIA or docking; EC/GPE paths not exercisable under QEMU (no EC) |
 
 ## 12. Explicit non-support and deferred work
 
@@ -191,11 +194,12 @@ Not implemented: USB storage/HID, SCSI, other floppy densities, El Torito or flo
 boot, installer/rescue media, UEFI, SMP, physical addresses beyond the 64 GiB
 PAE limit, physical RAM above 4 GiB on non-PAE CPUs, RLIMIT_MEMLOCK charging,
 `arch_prctl`, socket ABI, TCP/UDP/DHCP/DNS, NE2000/3c90x/e1000, USB NICs,
-audio beyond PC speaker, APM, and ACPI XSDT/DSDT evaluation. The ACPI S5
-SLP_TYP value is assumed rather
-than parsed from `_S5`. ATA/AHCI DMA and ATAPI DMA are implemented; the ATA
-driver's PIO fallback remains available for controllers without bus-master
-IDE.
+audio beyond PC speaker, APM BIOS INT 15h calls, ACPI S3/S4 suspend/resume
+(no real-mode wake trampoline), ACPI tables above the 4 GiB 32-bit ioremap
+limit, and the full AML language (IndexField/BankField and conditional
+top-level definitions are skipped). ATA/AHCI DMA and ATAPI DMA are
+implemented; the ATA driver's PIO fallback remains available for controllers
+without bus-master IDE.
 
 ## 13. Source map
 

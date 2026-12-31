@@ -30,15 +30,7 @@
 #define HPET_TN_32BIT     0x100
 #define HPET_TN_ROUTE_SHIFT 9
 
-/* ACPI Generic Address Structure and HPET table (ACPI spec). */
-typedef struct __attribute__((packed)) {
-    uint8_t  address_space_id;
-    uint8_t  register_bit_width;
-    uint8_t  register_bit_offset;
-    uint8_t  access_size;
-    uint64_t address;
-} acpi_gas_t;
-
+/* HPET table (ACPI spec); acpi_gas_t comes from driver/acpi/acpi.h. */
 typedef struct __attribute__((packed)) {
     acpi_sdt_header_t header;
     uint32_t reserved;               /* ACPI HPET tables have a 4-byte gap */
@@ -95,12 +87,12 @@ static void hpet_write64(uint32_t off, uint64_t val)
 
 static int hpet_init(void)
 {
-    uint32_t table_phys = acpi_find_table_phys("HPET");
+    uint64_t table_phys = acpi_find_table_phys("HPET");
     uint32_t hpet_phys;
 
-    if (!table_phys)
+    if (!table_phys || table_phys > 0xFFFFFFFFULL)
         return -1;
-    acpi_hpet_t *table = (acpi_hpet_t *)ioremap(table_phys,
+    acpi_hpet_t *table = (acpi_hpet_t *)ioremap((uintptr_t)table_phys,
                                                 sizeof(acpi_hpet_t));
     if (!table)
         return -1;

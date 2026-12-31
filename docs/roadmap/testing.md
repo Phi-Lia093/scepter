@@ -233,3 +233,26 @@ kernel_termios/kernel_winsize -> linux_termios/linux_winsize; refreshed stale
 crt/ comments.  Verified: serial_shell_test passes, permtest 25/25, testmod
 sym printk works, ls -l shows symlink type via lstat, su/cat through symlink,
 and mkdir/echo/touch/chmod/chown/mv/cp/stat/rm/rmdir smoke test.
+
+ACPI/power (2026-12-31): added `docs/acpi.md` and rewrote `driver/acpi/`
+(rsdp/tables/acpi/aml/power; old shutdown.c merged).  Verified in QEMU 11.2:
+default PC (`-cpu max`) boots to the shell, `/proc/acpi` lists FACP/APIC/HPET/
+WAET and the validated `_S1`/`_S3`/`_S4`/`_S5` packages (S3 = 1/1, S4 = 2/2,
+S5 = 0/0, S1 = 0/0 from QEMU DSDT), `/proc/acpi_sleep` accepts `s5` and the VM
+powers off, and QEMU monitor `system_powerdown` is handled by the timer-tick
+PM1 poll and performs a clean S5 shutdown (PM1 status 0x0101).  A custom SSDT
+injected with `-acpitable file=...` (battery PNP0C0A + `_BIF`/`_BST`, AC
+ACPI0003 `_PSR`, fan PNP0C0B `_FAN`/`_FST`, ThermalZone `_TMP`/`_CRT`/`_PSV`/
+`_HOT`) was parsed by the AML interpreter and all four devices were discovered
+and reported in `/proc/acpi` (battery state discharging, remaining 3500,
+voltage 11500, model TestBat; thermal 27.0 C).  q35 (`-M q35`) with the
+244-byte FADT exercises the 64-bit FADT fields/GAS blocks.  QEMU/SeaBIOS
+publishes RSDT-only RSDP rev 0 and no EC, so XSDT/RSDP rev 2, EmbeddedControl
+fields and GPE method dispatch were not executable there; S3/S4 entry is
+rejected with ENOSYS by design.  q35 boot (`-M q35`, 244-byte FADT rev 3)
+reported the extended PM1/GPE0 blocks (GPE0=0x620 len 16), reset register
+0xcf9 value 0x0f, all `_Sx` values and powered off on a monitor
+`system_powerdown` (status 0x0101 -> clean S5).  `serial_shell_test` passed
+(prompt/echo/history/ctrl-c/alive) and permtest reported 25 passed, 0 failed.
+The same image also booted to the shell on `-cpu 486` (PIC mode) and
+`-cpu pentium` (APIC mode) with ACPI initialized and the same `_Sx` results.
