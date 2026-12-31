@@ -49,6 +49,7 @@ extern char boot_stack_guard[];
 boot_info_t *g_boot_info = NULL;
 char boot_console[16] = "tty0";
 char boot_root_spec[128] = "";
+static int boot_vt_count = 12;   /* number of VTs, vts=N on the cmdline */
 
 /* Pick console=... and root=... out of the boot command line.  Only the
  * console device name is needed by the kernel; userspace gets it via
@@ -79,6 +80,15 @@ static void parse_cmdline(const char *cmd)
             while (v < start + len && n < (int)sizeof(boot_root_spec) - 1)
                 boot_root_spec[n++] = *v++;
             boot_root_spec[n] = '\0';
+        } else if (len > 4 && strncmp(start, "vts=", 4) == 0) {
+            int val = 0;
+            v = start + 4;
+            while (v < start + len && *v >= '0' && *v <= '9') {
+                val = val * 10 + (*v - '0');
+                v++;
+            }
+            if (val >= 1 && val <= 12)
+                boot_vt_count = val;
         }
     }
 }
@@ -387,6 +397,10 @@ void kernel_main(boot_info_t *boot)
     /* ------------------------------------------------------------------
      * Character drivers  (each registers itself + devfs node internally)
      * ------------------------------------------------------------------ */
+    {
+        extern void tty_set_vt_count(int n);
+        tty_set_vt_count(boot_vt_count);
+    }
     tty_init();
     video_init();  /* switch to VBE graphics + graphics console if available */
     timer_init(100);

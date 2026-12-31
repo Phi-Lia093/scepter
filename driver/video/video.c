@@ -11,6 +11,7 @@
 #include "lib/printk.h"
 #include "io.h"
 #include "bootinfo.h"
+#include "errno.h"
 #include <stddef.h>
 
 /* Snapshot of the 80x25 text screen taken before leaving text mode, so the
@@ -223,4 +224,56 @@ void video_init(void)
 
     /* Expose the framebuffer to userland as /dev/fb0 (mmap + ioctls). */
     fbdev_init(&fb);
+}
+
+
+/* -------------------------------------------------------------------------
+ * Runtime mode switch (VBE DISPI).  The new mode is programmed through the
+ * DISPI interface (if available), the framebuffer is re-described and the
+ * graphics console + /dev/fb0 are updated.  Existing mmap()ed user mappings
+ * of the framebuffer remain valid because the physical BAR does not change.
+ * ------------------------------------------------------------------------- */
+int video_set_mode(int width, int height, int bpp)
+{
+    vbe_display_t disp;
+    int w = 0, h = 0, pb = 0;
+    uint32_t pitch, bytes;
+    uint8_t *virt;
+
+    if (width <= 0 || height <= 0 ||
+        (bpp != 16 && bpp != 24 && bpp != 32))
+        return -EINVAL;
+    if (!vbe_find_display(&disp))
+        return -ENODEV;
+    if (vbe_set_mode(width, height, bpp, &w, &h, &pb) != 0)
+        return -EINVAL;
+    if (w <= 0 || h <= 0 || (pb != 16 && pb != 24 && pb != 32))
+        return -EINVAL;
+    pitch = (uint32_t)w * (uint32_t)(pb / 8);
+    bytes = pitch * (uint32_t)h;
+    virt = ioremap(disp.lfb_phys, bytes);
+    if (!virt)
+        return -ENOMEM;
+    pci_enable_device(disp.bus, disp.slot, disp.func, PCI_COMMAND_MEMORY);
+
+    fb.phys = disp.lfb_phys;
+    fb.virt = virt;
+    fb.width = (uint32_t)w;
+    fb.height = (uint32_t)h;
+    fb.pitch = pitch;
+    fb.bpp = (uint8_t)pb;
+    fb.type = FB_TYPE_RGB;
+    if (pb == 16) {
+        fb.r_mask = 0xF800; fb.g_mask = 0x07E0; fb.b_mask = 0x001F;
+    } else {
+        fb.r_mask = 0xFF0000; fb.g_mask = 0x00FF00; fb.b_mask = 0x0000FF;
+    }
+    gfxcon_init(&fb);
+    tty_backend_t be;
+    gfxcon_fill_tty_backend(&be);
+    tty_attach_backend(&be);
+    console_set_putchar(gfxcon_putchar);
+    fbdev_update(&fb);
+    printk("[VIDEO] mode switched to %dx%dx%d\n", w, h, pb);
+    return 0;
 }

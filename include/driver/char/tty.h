@@ -59,6 +59,11 @@ typedef enum {
  */
 void tty_init(void);
 
+/* Virtual terminals */
+void tty_switch_vt(int vt_index);
+int  tty_get_active_vt(void);
+void tty_set_vt_count(int n);
+
 /**
  * Write a character to TTY
  * Handles control characters and escape sequences

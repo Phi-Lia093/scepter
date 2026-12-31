@@ -142,38 +142,8 @@ reprobe, root filesystem discovery and the filesystem list.
 
 ## 8. Video, console and input
 
-- **VGA text** (`driver/char/vga.c`): 80x25, cursor and scrolling, `/dev/vga0`.
-  It is the final fallback when no linear framebuffer is available.
-- **VBE** (`driver/video/vbe.c`, `gfxcon.c`): stage 2 attempts VBE INT 10h
-  linear modes first; it then tries a VBE/DISPI BIOS sequence. If both fail
-  the screen stays in text mode. The kernel consumes a stage-2 framebuffer if
-  present, otherwise probes DISPI itself, and finally keeps VGA text. The
-  framebuffer console is `/dev/fb0` (char device 14) with Linux framebuffer
-  ioctls and `mmap` support (`driver/video/fbdev.c`).
-- **Console routing:** `printk` writes to the active display backend (VGA text
-  or graphics console) and to serial, and mirrors output into the kernel log
-  ring buffer. Once userspace claims the display (`tty_clear`), kernel display
-  output stops and serial-only logging remains. `/dev/kmsg` (char 16) exposes
-  the ring buffer.
-- **TTY** (`driver/char/tty.c`): `/dev/tty0` (char 2), ANSI terminal on the
-  active display backend; `serial_tty.c` provides `/dev/ttyS0` (char 17) with a
-  line discipline and termios, polling input through the selected scheduler
-  tick (LAPIC timer/HPET/PIT).
-- **Serial** (`driver/char/serial.c`): up to four UARTs, PCI UARTs first,
-  then legacy COM1-COM4; polled I/O at 115200 8N1 (no UART IRQ), MMIO UARTs
-  are skipped. `/dev/serial0`..`/dev/serial3` are char devices 10-13;
-  `serial0` is the kernel log output.
-- **PS/2 keyboard** (`driver/char/kbd.c`): IRQ1, set-1 scancodes, modifiers,
-  128-byte buffer, `/dev/kbd0` (char 3). Shift, Caps Lock and Ctrl+letter
-  control mapping are supported; Alt and function-key translation are not.
-- **PS/2 mouse** (`driver/char/mouse.c`): IRQ12, packet buffering,
-  `/dev/mouse` (char 15).
-- **Other char devices:** `/dev/rtc0` (4), `/dev/null` (5), `/dev/zero` (6),
-  `/dev/random` and `/dev/urandom` (7/8), `/dev/pcspk` (9), `/dev/pit0` (1),
-  `/dev/mouse` (15), `/dev/kmsg` (16). The RNG is an xorshift128-style pool
-  seeded from RTC/PIT/kernel-layout jitter and interrupt timing; it is not a
-  hardware entropy source. The PC speaker uses PIT channel 2 and auto-silences
-  from the timer tick.
+See [video.md](video.md) for the detailed VGA/VBE graphics, framebuffer, TTY/
+termios, serial and input device chapter.
 
 ## 9. Networking
 

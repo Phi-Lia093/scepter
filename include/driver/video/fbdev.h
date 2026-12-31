@@ -15,6 +15,11 @@
 #define FBIOPUT_VSCREENINFO 0x4601
 #define FBIOGET_FSCREENINFO 0x4602
 #define FBIO_WAITFORVSYNC   0x4620
+#define FBIOGETCMAP         0x4604
+#define FBIOPUTCMAP         0x4605
+#define FBIOPAN_DISPLAY     0x4606
+#define FBIOBLANK           0x4611
+#define FBIOGET_VBLANK      0x4612
 
 #include "driver/video/fb.h"
 
@@ -84,5 +89,8 @@ struct fb_fix_screeninfo {
 /* Register /dev/fb0 for the given active framebuffer.  Does nothing when
  * fb is NULL or the framebuffer is not mapped (80x25 text fallback). */
 void fbdev_init(const fb_info_t *fb);
+
+/* Update the fbdev view after a runtime mode switch. */
+void fbdev_update(const fb_info_t *fb);
 
 #endif /* VIDEO_FBDEV_H */

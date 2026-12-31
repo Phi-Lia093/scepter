@@ -1,20 +1,10 @@
 /* ============================================================================
- * /dev/ttyS0 - serial console tty
+ * /dev/ttyS0../dev/ttySN - serial tty line disciplines (one per UART)
  *
- * A small line-discipline front end for the first serial port (COM1 /
- * serial0).  It is intentionally separate from the VGA-backed tty0: the
- * latter renders ANSI into text cells while a serial terminal interprets
- * escape sequences itself, so only the input side (canonical editing, echo,
- * signals) and the termios ioctls are shared in spirit.
- *
- * Input is polled from the PIT tick (no UART IRQ is required).  The tick
- * wakes readers blocked in char_read_block() when data is ready.  Selecting
- * it as the console is done from the kernel command line:
- *
- *      console=ttyS0
- *
- * The command line is read from /boot/cmdline by the boot loader and passed
- * to init through the CONSOLE environment variable.
+ * Each detected serial port gets its own termios state, canonical/raw input
+ * buffers, session and foreground pgrp.  Input is polled from the scheduler
+ * tick (no UART IRQ needed).  Output goes to the corresponding serial port
+ * (char device 10 + port).
  * ============================================================================ */
 
 #include "driver/char/serial.h"
@@ -32,26 +22,25 @@
 
 #define SERIAL_TTY_LINE_MAX 256
 #define TTY_IOCTL_CLEAR     0x1
+#define SERIAL_TTY_BASE     17  /* char device ids 17..20 (serial.c owns 10..13) */
 
 extern int copy_from_user(void *kernel_dst, const void *user_src, size_t n);
 extern int copy_to_user(void *user_dst, const void *kernel_src, size_t n);
 extern int send_signal_group(int pgid, int signum);
 
-static struct {
+typedef struct {
     struct kernel_termios termios;
     char line[SERIAL_TTY_LINE_MAX];
-    int line_len;
-    int line_pos;
-    int line_ready;
+    int line_len, line_pos, line_ready;
     char raw[SERIAL_TTY_LINE_MAX];
-    int raw_len;
-    int raw_pos;
+    int raw_len, raw_pos;
     volatile int foreground_pgid;
     volatile int session;
     int active;
-    uint16_t cols;
-    uint16_t rows;
-} st;
+    uint16_t cols, rows;
+} serial_tty_t;
+
+static serial_tty_t st[SERIAL_MAX_PORTS];
 
 static const struct kernel_termios default_termios = {
     .c_iflag = ICRNL,
@@ -59,201 +48,193 @@ static const struct kernel_termios default_termios = {
     .c_cflag = CREAD | CS8,
     .c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK,
     .c_cc = {
-        [VINTR]  = 0x03,
-        [VQUIT]  = 0x1C,
-        [VERASE] = 0x7F,
-        [VKILL]  = 0x15,
-        [VEOF]   = 0x04,
-        [VMIN]   = 1,
-        [VTIME]  = 0,
-        [VSUSP]  = 0x1A,
-        [VSTART] = 0x11,
-        [VSTOP]  = 0x13,
+        [VINTR] = 0x03, [VQUIT] = 0x1C, [VERASE] = 0x7F, [VKILL] = 0x15,
+        [VEOF] = 0x04, [VMIN] = 1, [VTIME] = 0, [VSUSP] = 0x1A,
+        [VSTART] = 0x11, [VSTOP] = 0x13, [VEOL] = 0,
     },
 };
 
-static void tty_out(char c)
+static serial_tty_t *get_st(int scnd_id)
 {
-    serial_write_char(c);
+    int port = (scnd_id == 0xF0) ? 0 : scnd_id;
+    if (port < 0 || port >= SERIAL_MAX_PORTS)
+        return NULL;
+    return &st[port];
 }
 
-static void tty_echo(int c)
+static void serial_tty_out(serial_tty_t *s, char c)
 {
-    /* serial_write_char() already expands '\n' to CRLF. */
-    tty_out((char)c);
+    int port = (int)(s - st);
+    cwrite(SERIAL_BASE_DEVICE_ID + port, 0, c);
 }
 
-static void tty_reset_input(void)
+static void serial_tty_echo(serial_tty_t *s, int c)
 {
-    st.line_len = 0;
-    st.line_pos = 0;
-    st.line_ready = 0;
-    st.raw_len = 0;
-    st.raw_pos = 0;
+    if ((s->termios.c_oflag & OPOST) && (s->termios.c_oflag & ONLCR) && c == '\n')
+        serial_tty_out(s, '\r');
+    serial_tty_out(s, (char)c);
 }
 
-static void tty_line_erase(void)
+static void serial_tty_reset(serial_tty_t *s)
 {
-    if (st.line_len <= 0)
+    s->line_len = 0; s->line_pos = 0; s->line_ready = 0;
+    s->raw_len = 0; s->raw_pos = 0;
+}
+
+static void serial_tty_erase(serial_tty_t *s)
+{
+    if (s->line_len <= 0)
         return;
-    st.line_len--;
-    if (st.termios.c_lflag & ECHO) {
-        if (st.termios.c_lflag & ECHOE) {
-            tty_out('\b');
-            tty_out(' ');
-            tty_out('\b');
+    s->line_len--;
+    if (s->termios.c_lflag & ECHO) {
+        if (s->termios.c_lflag & ECHOE) {
+            serial_tty_out(s, '\b'); serial_tty_out(s, ' ');
+            serial_tty_out(s, '\b');
         } else {
-            tty_echo(st.termios.c_cc[VERASE]);
+            serial_tty_echo(s, s->termios.c_cc[VERASE]);
         }
     }
 }
 
-static void tty_line_kill(void)
+static void serial_tty_kill(serial_tty_t *s)
 {
-    if (st.termios.c_lflag & ECHO) {
-        int i;
-        for (i = 0; i < st.line_len; i++) {
-            tty_out('\b');
-            tty_out(' ');
-            tty_out('\b');
+    if (s->termios.c_lflag & ECHO) {
+        if (s->termios.c_lflag & (ECHOE | ECHOK)) {
+            for (int i = 0; i < s->line_len; i++) {
+                serial_tty_out(s, '\b'); serial_tty_out(s, ' ');
+                serial_tty_out(s, '\b');
+            }
+        } else {
+            serial_tty_echo(s, s->termios.c_cc[VKILL]);
         }
     }
-    st.line_len = 0;
+    s->line_len = 0;
 }
 
-static void tty_process_byte(int c)
+static void serial_tty_process(serial_tty_t *s, int c)
 {
-    uint32_t lflag = st.termios.c_lflag;
-    uint32_t iflag = st.termios.c_iflag;
+    uint32_t lflag = s->termios.c_lflag;
+    uint32_t iflag = s->termios.c_iflag;
 
     if (lflag & ISIG) {
         int signum = 0;
-        if (c == st.termios.c_cc[VINTR]) signum = SIGINT;
-        else if (c == st.termios.c_cc[VQUIT]) signum = SIGQUIT;
-        else if (c == st.termios.c_cc[VSUSP]) signum = SIGTSTP;
-        if (signum) {
-            int fg = st.foreground_pgid;
-            if (fg > 0) {
-                send_signal_group(fg, signum);
-                if (lflag & ICANON)
-                    st.line_len = 0;
-                return;
-            }
+        if (c == s->termios.c_cc[VINTR]) signum = SIGINT;
+        else if (c == s->termios.c_cc[VQUIT]) signum = SIGQUIT;
+        else if (c == s->termios.c_cc[VSUSP]) signum = SIGTSTP;
+        if (signum && s->foreground_pgid > 0) {
+            send_signal_group(s->foreground_pgid, signum);
+            if (lflag & ICANON)
+                s->line_len = 0;
+            return;
         }
     }
-
     if (lflag & ICANON) {
-        if (c == st.termios.c_cc[VERASE] || c == 0x08) {
-            tty_line_erase();
-            return;
-        }
-        if (c == st.termios.c_cc[VKILL]) {
-            tty_line_kill();
-            return;
-        }
-        if (st.termios.c_cc[VEOF] && c == st.termios.c_cc[VEOF]) {
-            if (st.line_len == 0) {
-                st.line_pos = 0;
-                st.line_ready = 1;
+        if (c == s->termios.c_cc[VERASE] || c == 0x08) { serial_tty_erase(s); return; }
+        if (c == s->termios.c_cc[VKILL]) { serial_tty_kill(s); return; }
+        if (s->termios.c_cc[VEOF] && c == s->termios.c_cc[VEOF]) {
+            if (s->line_len == 0) {
+                s->line_len = 0; s->line_pos = 0; s->line_ready = 1;
             }
             return;
         }
         if (c == '\r' && (iflag & ICRNL))
             c = '\n';
-        if (c == '\n') {
-            if (lflag & ECHO)
-                tty_echo('\n');
-            if (st.line_len < SERIAL_TTY_LINE_MAX - 1)
-                st.line[st.line_len++] = '\n';
-            st.line_pos = 0;
-            st.line_ready = 1;
+        if (c == '\n' || (s->termios.c_cc[VEOL] && c == s->termios.c_cc[VEOL])) {
+            if ((lflag & ECHO) || (lflag & ECHONL))
+                serial_tty_echo(s, '\n');
+            if (s->line_len < SERIAL_TTY_LINE_MAX - 1)
+                s->line[s->line_len++] = '\n';
+            s->line_pos = 0;
+            s->line_ready = 1;
             return;
         }
         if (c >= 32 && c < 127) {
-            if (st.line_len < SERIAL_TTY_LINE_MAX - 1) {
-                st.line[st.line_len++] = (char)c;
+            if (s->line_len < SERIAL_TTY_LINE_MAX - 1) {
+                s->line[s->line_len++] = (char)c;
                 if (lflag & ECHO)
-                    tty_echo(c);
+                    serial_tty_echo(s, c);
             }
+            return;
         }
-        return;                 /* other control characters are discarded */
+        return;
     }
-
-    /* Non-canonical (raw) mode: a plain byte buffer. */
-    if (st.raw_len < SERIAL_TTY_LINE_MAX) {
-        st.raw[st.raw_len++] = (char)c;
-        if (lflag & ECHO)
-            tty_echo(c);
+    if (s->raw_len < SERIAL_TTY_LINE_MAX) {
+        s->raw[s->raw_len++] = (char)c;
+        if (s->termios.c_lflag & ECHO)
+            serial_tty_echo(s, c);
     }
 }
 
-/* Poll COM1 and feed any waiting bytes through the line discipline. */
-static int serial_tty_drain(void)
+static int serial_tty_drain(serial_tty_t *s)
 {
     int got = 0;
+    int port = (int)(s - st);
     int c;
-
-    if (!st.active)
+    if (!s->active)
         return 0;
-    while ((c = serial_try_read(0)) >= 0) {
-        tty_process_byte(c);
+    while ((c = serial_try_read(port)) >= 0) {
+        serial_tty_process(s, c);
         got = 1;
     }
     return got;
 }
 
-/* Called from the PIT interrupt (kernel/sched.c timer_tick) at 100 Hz. */
 void serial_tty_tick(void)
 {
-    if (!st.active)
-        return;
-    if (serial_tty_drain())
-        char_wakeup(CHAR_DEV_TTYS0);
+    for (int i = 0; i < SERIAL_MAX_PORTS; i++) {
+        if (!st[i].active)
+            continue;
+        if (serial_tty_drain(&st[i]))
+            char_wakeup(SERIAL_TTY_BASE + i);
+    }
 }
 
 static int serial_tty_read(int scnd_id)
 {
-    (void)scnd_id;
-
-    if (st.session && current->sid == st.session &&
-        current->pgid != st.foreground_pgid) {
+    serial_tty_t *s = get_st(scnd_id);
+    if (!s || !s->active)
+        return 0;
+    if (s->session && current->sid == s->session &&
+        current->pgid != s->foreground_pgid) {
         send_signal_group(current->pgid, SIGTTIN);
         return -EINTR;
     }
-
-    serial_tty_drain();
-
-    if (st.line_ready) {
-        int c = (unsigned char)st.line[st.line_pos++];
-        if (st.line_pos >= st.line_len) {
-            st.line_ready = 0;
-            st.line_pos = 0;
-            st.line_len = 0;
+    serial_tty_drain(s);
+    if (s->line_ready) {
+        int c = (unsigned char)s->line[s->line_pos++];
+        if (s->line_pos >= s->line_len) {
+            s->line_ready = 0; s->line_pos = 0; s->line_len = 0;
         }
         return c;
     }
-    if (st.raw_pos < st.raw_len)
-        return (unsigned char)st.raw[st.raw_pos++];
-    return 0;                   /* char_read_block() sleeps on the wait queue */
+    if (s->raw_pos < s->raw_len)
+        return (unsigned char)s->raw[s->raw_pos++];
+    return 0;
 }
 
 static int serial_tty_poll(int scnd_id)
 {
-    (void)scnd_id;
-    serial_tty_drain();
-    return st.line_ready || st.raw_pos < st.raw_len;
+    serial_tty_t *s = get_st(scnd_id);
+    if (!s || !s->active)
+        return 0;
+    serial_tty_drain(s);
+    return s->line_ready || s->raw_pos < s->raw_len;
 }
 
 static int serial_tty_write(int scnd_id, char c)
 {
-    (void)scnd_id;
-    if ((st.termios.c_lflag & TOSTOP) && st.session &&
-        current->sid == st.session &&
-        current->pgid != st.foreground_pgid) {
+    serial_tty_t *s = get_st(scnd_id);
+    if (!s || !s->active)
+        return -1;
+    if ((s->termios.c_lflag & TOSTOP) && s->session &&
+        current->sid == s->session &&
+        current->pgid != s->foreground_pgid) {
         send_signal_group(current->pgid, SIGTTOU);
         return -EINTR;
     }
-    serial_write_char(c);
+    if ((s->termios.c_oflag & OPOST) && (s->termios.c_oflag & ONLCR) && c == '\n')
+        serial_tty_out(s, '\r');
+    serial_tty_out(s, c);
     return 0;
 }
 
@@ -261,59 +242,57 @@ static int serial_tty_ioctl(int prim_id, int scnd_id, unsigned int command,
                             uint32_t arg)
 {
     (void)prim_id;
-    (void)scnd_id;
-
+    serial_tty_t *s = get_st(scnd_id);
+    if (!s || !s->active)
+        return -ENOTTY;
     switch (command) {
     case TCGETS:
-        return copy_to_user((void *)arg, &st.termios,
-                            sizeof(st.termios)) < 0 ? -EFAULT : 0;
+        return copy_to_user((void *)arg, &s->termios, sizeof(s->termios)) < 0 ? -EFAULT : 0;
     case TCSETS:
     case TCSETSW:
-        return copy_from_user(&st.termios, (void *)arg,
-                              sizeof(st.termios)) < 0 ? -EFAULT : 0;
+        return copy_from_user(&s->termios, (void *)arg, sizeof(s->termios)) < 0 ? -EFAULT : 0;
     case TCSETSF:
-        if (copy_from_user(&st.termios, (void *)arg,
-                           sizeof(st.termios)) < 0)
+        if (copy_from_user(&s->termios, (void *)arg, sizeof(s->termios)) < 0)
             return -EFAULT;
-        tty_reset_input();
+        serial_tty_reset(s);
         return 0;
     case TIOCGWINSZ: {
-        struct kernel_winsize ws = { st.rows, st.cols, 0, 0 };
+        struct kernel_winsize ws = { s->rows, s->cols, 0, 0 };
         return copy_to_user((void *)arg, &ws, sizeof(ws)) < 0 ? -EFAULT : 0;
     }
     case TIOCSCTTY:
         if (current->sid != current->pid)
             return -EPERM;
-        if (st.session && st.session != current->sid)
+        if (s->session && s->session != current->sid)
             return -EPERM;
-        st.session = current->sid;
-        st.foreground_pgid = current->pgid;
+        s->session = current->sid;
+        s->foreground_pgid = current->pgid;
         return 0;
     case TIOCNOTTY:
-        if (!st.session || st.session != current->sid)
+        if (!s->session || s->session != current->sid)
             return -ENOTTY;
         if (current->sid == current->pid) {
-            if (st.foreground_pgid > 0) {
-                send_signal_group(st.foreground_pgid, SIGHUP);
-                send_signal_group(st.foreground_pgid, SIGCONT);
+            if (s->foreground_pgid > 0) {
+                send_signal_group(s->foreground_pgid, SIGHUP);
+                send_signal_group(s->foreground_pgid, SIGCONT);
             }
-            st.session = 0;
-            st.foreground_pgid = 0;
+            s->session = 0;
+            s->foreground_pgid = 0;
         }
         return 0;
     case TIOCSPGRP: {
         int pgid;
-        if (st.session && st.session != current->sid)
+        if (s->session && s->session != current->sid)
             return -EPERM;
         if (copy_from_user(&pgid, (void *)arg, sizeof(pgid)) < 0)
             return -EFAULT;
         if (pgid <= 0 || !process_group_in_session(pgid, (int)current->sid))
             return -EPERM;
-        st.foreground_pgid = pgid;
+        s->foreground_pgid = pgid;
         return 0;
     }
     case TIOCGPGRP: {
-        int pgid = st.foreground_pgid;
+        int pgid = s->foreground_pgid;
         if (copy_to_user((void *)arg, &pgid, sizeof(pgid)) < 0)
             return -EFAULT;
         return 0;
@@ -327,43 +306,53 @@ static int serial_tty_ioctl(int prim_id, int scnd_id, unsigned int command,
 }
 
 static char_ops_t serial_tty_ops = {
-    .read  = serial_tty_read,
-    .write = serial_tty_write,
-    .poll  = serial_tty_poll,
-    .ioctl = serial_tty_ioctl,
+    .read = serial_tty_read, .write = serial_tty_write,
+    .poll = serial_tty_poll, .ioctl = serial_tty_ioctl,
 };
 
 void serial_tty_hangup_session(int sid)
 {
-    if (!sid || st.session != sid)
+    if (!sid)
         return;
-    if (st.foreground_pgid > 0) {
-        send_signal_group(st.foreground_pgid, SIGHUP);
-        send_signal_group(st.foreground_pgid, SIGCONT);
+    for (int i = 0; i < SERIAL_MAX_PORTS; i++) {
+        serial_tty_t *s = &st[i];
+        if (!s->active || s->session != sid)
+            continue;
+        if (s->foreground_pgid > 0) {
+            send_signal_group(s->foreground_pgid, SIGHUP);
+            send_signal_group(s->foreground_pgid, SIGCONT);
+        }
+        s->session = 0;
+        s->foreground_pgid = 0;
     }
-    st.session = 0;
-    st.foreground_pgid = 0;
 }
 
 void serial_tty_init(void)
 {
-    if (serial_get_port_count() <= 0) {
-        printk("[ttyS0] no serial port available; serial console disabled\n");
+    int count = serial_get_port_count();
+    if (count <= 0) {
+        printk("[ttyS] no serial port available; serial console disabled\n");
         return;
     }
+    if (count > SERIAL_MAX_PORTS)
+        count = SERIAL_MAX_PORTS;
 
-    memset(&st, 0, sizeof(st));
-    st.termios = default_termios;
-    st.cols = 80;
-    st.rows = 25;
-    st.active = 1;
-
-    if (register_char_device(CHAR_DEV_TTYS0, &serial_tty_ops) != 0) {
-        printk("[ttyS0] failed to register character device\n");
-        st.active = 0;
-        return;
+    memset(st, 0, sizeof(st));
+    char_ops_t ops = serial_tty_ops;
+    for (int i = 0; i < count; i++) {
+        st[i].termios = default_termios;
+        st[i].cols = 80;
+        st[i].rows = 25;
+        st[i].active = 1;
+        int dev = SERIAL_TTY_BASE + i;
+        if (register_char_device(dev, &ops) != 0) {
+            st[i].active = 0;
+            continue;
+        }
+        char_set_blocking(dev, 1);
+        char name[8] = { 't', 't', 'y', 'S', (char)('0' + i), 0 };
+        devfs_register_device(name, DT_CHRDEV, dev, 0);
     }
-    char_set_blocking(CHAR_DEV_TTYS0, 1);
-    devfs_register_device("ttyS0", DT_CHRDEV, CHAR_DEV_TTYS0, 0);
-    printk("[ttyS0] serial console registered (COM1, 115200 8N1)\n");
+    printk("[ttyS] %d serial tty%s registered (ttyS0..ttyS%d)\n",
+           count, count == 1 ? "" : "s", count - 1);
 }

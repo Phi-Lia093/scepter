@@ -136,7 +136,12 @@ static void set_term_raw(void)
             shell_saved_tio = t;
             shell_tio_saved = 1;
         }
-        t.c_lflag &= ~(ICANON | ECHO);
+        /* Shell-side line editing: non-canonical, no kernel echo, and no
+         * ISIG so Ctrl-C arrives as the byte 0x03 instead of SIGINT killing
+         * the shell (children get the saved cooked termios with ISIG). */
+        t.c_lflag &= ~(ICANON | ECHO | ISIG);
+        t.c_cc[VMIN] = 1;
+        t.c_cc[VTIME] = 0;
         tcsetattr(STDIN_FILENO, TCSANOW, &t);
     }
 }
@@ -172,43 +177,56 @@ static int read_line(char *buf, int size)
             }
             continue;
         }
-        if (c == 0x03) {              /* Ctrl-C */
+        if (c == 0x03) {              /* Ctrl-C: abort edit line only */
             write(STDOUT_FILENO, "^C\n", 3);
             return -2;
+        }
+        if (c == 0x0c) {              /* Ctrl-L: clear screen, redraw prompt */
+            write(STDOUT_FILENO, "\033[2J\033[H", 7);
+            continue;
         }
         if (c == 0x04) {              /* Ctrl-D */
             if (len == 0)
                 return -1;
             continue;
         }
-        if (c == 0x1b) {              /* ESC: arrow keys */
-            char seq[2];
+        if (c == 0x1b) {              /* ESC: arrow / navigation keys */
+            char seq[8];
+            int sn = 0;
             if (read(STDIN_FILENO, &seq[0], 1) != 1)
                 continue;
-            if (seq[0] != '[') {
+            if (seq[0] != '[' && seq[0] != 'O') {
                 /* lone ESC: ignore */
                 continue;
             }
-            if (read(STDIN_FILENO, &seq[1], 1) != 1)
-                continue;
+            /* Read parameters up to a final letter (~ is also final). */
+            while (sn < 6) {
+                char ch;
+                if (read(STDIN_FILENO, &ch, 1) != 1)
+                    break;
+                seq[sn++] = ch;
+                if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                    ch == '~')
+                    break;
+            }
+            char final = sn > 0 ? seq[sn - 1] : 0;
+            int history_key = (final == 'A' || final == 'B');
 
-            /* erase the current edit line on screen */
-            for (int i = 0; i < len; i++)
-                write(STDOUT_FILENO, "\b \b", 3);
-
-            if (seq[1] == 'A') {      /* Up */
-                if (hist_cursor > 0)
-                    hist_cursor--;
-                else
-                    hist_cursor = 0;
-            } else if (seq[1] == 'B') { /* Down */
-                if (hist_cursor < hist_count)
-                    hist_cursor++;
-            } else {
-                /* left/right: unsupported; restore the edit line */
+            if (history_key) {
+                /* erase the current edit line on screen */
                 for (int i = 0; i < len; i++)
-                    write(STDOUT_FILENO, &buf[i], 1);
-                continue;
+                    write(STDOUT_FILENO, "\b \b", 3);
+                if (final == 'A') {      /* Up */
+                    if (hist_cursor > 0)
+                        hist_cursor--;
+                    else
+                        hist_cursor = 0;
+                } else {                  /* Down */
+                    if (hist_cursor < hist_count)
+                        hist_cursor++;
+                }
+            } else {
+                continue;           /* Left/Right/Home/End/Del etc: ignore */
             }
 
             if (hist_cursor < hist_count) {
@@ -1185,6 +1203,7 @@ int main(int argc, char *argv[], char *envp[])
             printf("%s $ ", cwd);
         else
             printf("$ ");
+        fflush(stdout);
 
         int r = read_line(line, sizeof line);
         if (r < 0) {

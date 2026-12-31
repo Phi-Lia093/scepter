@@ -119,6 +119,11 @@ struct kernel_termios {
 #define TIOCGWINSZ 0x5413
 #define TIOCSWINSZ 0x5414
 
+/* Scepter virtual terminal control ioctls */
+#define VT_GETACTIVE  0x5601   /* return active VT index (0-based) */
+#define VT_SETACTIVE  0x5602   /* arg = target VT index */
+#define VT_GETCOUNT   0x5603   /* number of configured VTs */
+
 /* struct winsize (Linux) */
 struct kernel_winsize {
     uint16_t ws_row;

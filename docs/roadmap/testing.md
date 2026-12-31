@@ -173,3 +173,15 @@ terminated, valid logical partition hdc5 mounted and read), bootvol mounted at
 1.44M/720K/1.2M/360K detected and 360K media detection, media-update ioctl
 reprobes all disks, RLIMIT_AS/MEMLOCK limits enforced. Kernel tree contains no
 test code; tests live in tests/ (kmods) and tests/user + tests/*.py.
+
+
+TTY/graphics/input work (2026-12-31): drivers.md video/console/input chapter
+extracted to docs/video.md.  Multi-VT tty (tty1..tty12, /dev/tty0 active),
+per-port /dev/ttyS0..N, `vts=N` kernel option, Ctrl+Alt+F1..F12 VT switching,
+PS/2 keyboard extended keys/arrows/F-keys and /dev/input0 input events,
+fbdev runtime mode switch + extra ioctls, default init shell on /dev/tty1, and
+shell fixes (prompt flush, raw mode clears ISIG so Ctrl-C doesn't kill the
+shell, arrow history).  Interactive serial test `tests/user/serial_shell_test.py`
+passes (prompt/echo/history/Ctrl-C/still alive).  Known limits: serial tty
+counts follow detected UARTs (max 4); PS/2 key repeat and VT-scoped input
+buffering are not implemented (keyboard input goes to the active VT).

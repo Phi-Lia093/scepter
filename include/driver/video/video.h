@@ -13,4 +13,7 @@
  * tty_init() so the graphics console can replace the text backend. */
 void video_init(void);
 
+/* Switch the graphics mode at runtime (VBE DISPI); returns 0 on success. */
+int video_set_mode(int width, int height, int bpp);
+
 #endif /* VIDEO_VIDEO_H */

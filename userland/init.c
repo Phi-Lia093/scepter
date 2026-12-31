@@ -15,6 +15,7 @@
 #include "sys/mount.h"
 #include "sys/ioctl.h"
 #include "errno.h"
+#include "string.h"
 
 int main(int argc, char *argv[], char *envp[])
 {
@@ -49,10 +50,10 @@ int main(int argc, char *argv[], char *envp[])
 
     /* Set up the console as fd 0/1/2.  The boot command line (console=...)
      * reaches us as CONSOLE=; default is the VGA tty0. */
-    char console_path[32] = "/dev/tty0";
+    char console_path[32] = "/dev/tty1";
     {
         const char *con = getenv("CONSOLE");
-        if (con && *con)
+        if (con && *con && strcmp(con, "tty0") != 0)
             snprintf(console_path, sizeof(console_path), "/dev/%s", con);
     }
     if (open(console_path, O_RDWR) < 0) {
