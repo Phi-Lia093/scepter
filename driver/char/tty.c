@@ -103,8 +103,9 @@ static void vt_resize(vt_t *v, int cols, int rows)
     uint16_t *cells = (uint16_t *)kalloc((size_t)total * sizeof(uint16_t));
     if (!cells)
         return;
-    uint16_t blank = (uint16_t)(((v ? v->fg : TTY_WHITE) << 8) |
-                                ((v ? v->bg : TTY_BLACK) << 12) | ' ');
+    uint8_t fg = v ? (uint8_t)v->fg : (uint8_t)TTY_WHITE;
+    uint8_t bg = v ? (uint8_t)v->bg : (uint8_t)TTY_BLACK;
+    uint16_t blank = (uint16_t)(fg | (bg << 4) | (0x07 << 8));
     for (int i = 0; i < total; i++)
         cells[i] = blank;
     if (v->cells)
@@ -120,7 +121,10 @@ static void vt_write_cell(vt_t *v, int col, int row, char c, uint8_t fg, uint8_t
 {
     if (col < 0 || row < 0 || col >= v->cols || row >= v->rows || !v->cells)
         return;
-    v->cells[row * v->cols + col] = (uint16_t)((fg << 8) | (bg << 12) | (uint8_t)c);
+    /* Low byte = character, high byte = VGA attribute: bits 0-3 foreground,
+     * bits 4-7 background (matches the hardware text buffer and gfxcon). */
+    v->cells[row * v->cols + col] =
+        (uint16_t)((uint8_t)c | (uint16_t)(((fg & 0x0F) | ((bg & 0x0F) << 4)) << 8));
     if (vt_count > 0 && v == &vts[active_vt] && tty_be_ready)
         tty_be.write_cell(col, row, c, fg, bg);
 }
@@ -144,7 +148,7 @@ static void vt_clear(vt_t *v)
     extern int kernel_vga_enabled;
     kernel_vga_enabled = 0;
     if (v->cells) {
-        uint16_t blank = (uint16_t)((v->fg << 8) | (v->bg << 12) | ' ');
+        uint16_t blank = (uint16_t)(' ' | (uint16_t)(((v->fg & 0x0F) | ((v->bg & 0x0F) << 4)) << 8));
         for (int i = 0; i < v->cols * v->rows; i++)
             v->cells[i] = blank;
     }
@@ -165,7 +169,7 @@ static void vt_newline(vt_t *v)
             int stride = v->cols * (int)sizeof(uint16_t);
             memmove(v->cells, v->cells + v->cols,
                     (size_t)stride * (size_t)(v->rows - 1));
-            uint16_t blank = (uint16_t)((v->fg << 8) | (v->bg << 12) | ' ');
+            uint16_t blank = (uint16_t)(' ' | (uint16_t)(((v->fg & 0x0F) | ((v->bg & 0x0F) << 4)) << 8));
             for (int i = 0; i < v->cols; i++)
                 v->cells[(v->rows - 1) * v->cols + i] = blank;
         }
@@ -686,10 +690,11 @@ void tty_switch_vt(int idx)
         for (int r = 0; r < v->rows; r++)
             for (int c = 0; c < v->cols; c++) {
                 uint16_t cell = v->cells ? v->cells[r * v->cols + c]
-                                         : (uint16_t)((TTY_WHITE << 8) | ' ');
+                                         : (uint16_t)(' ' | (0x07 << 8));
+                uint8_t attr = (uint8_t)(cell >> 8);
                 tty_be.write_cell(c, r, (char)(cell & 0xFF),
-                                  (uint8_t)((cell >> 8) & 0xF),
-                                  (uint8_t)((cell >> 12) & 0xF));
+                                  (uint8_t)(attr & 0x0F),
+                                  (uint8_t)((attr >> 4) & 0x0F));
             }
     }
     vt_update_cursor(v);

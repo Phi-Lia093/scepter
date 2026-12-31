@@ -207,7 +207,8 @@ static void kbd_handle_scancode(uint8_t sc)
         kbd.e1 = 0;
         return;
     }
-    if (sc == 0x2E) {         /* E0 2E: fake shift / release of E0 sequence? */
+    if (extended && (sc & 0x7F) == 0x2E) {
+        /* E0 2E / E0 AE: fake shift for Print Screen / Pause sequences */
         return;
     }
 
@@ -289,7 +290,7 @@ static void kbd_handle_scancode(uint8_t sc)
         return;
     }
 
-    /* Normal printable / control byte. */
+    /* Normal printable / control byte (keycode 0x2E is 'C'). */
     if (code < sizeof(map_norm) - 1) {
         char ascii = kbd.shift ? map_shift[code] : map_norm[code];
         if (kbd.caps && ascii >= 'a' && ascii <= 'z')

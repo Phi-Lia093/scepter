@@ -49,13 +49,21 @@ def main() -> int:
     objdir.mkdir(parents=True, exist_ok=True)
 
     if OUT.exists():
-        shutil.rmtree(OUT)
-    (OUT / "lib").mkdir(parents=True)
-    (OUT / "bin").mkdir(parents=True)
+        # Incremental build: keep existing outputs; only rebuild what is
+        # newer than its source or missing.
+        pass
+    (OUT / "lib").mkdir(parents=True, exist_ok=True)
+    (OUT / "bin").mkdir(parents=True, exist_ok=True)
 
-    shutil.copy2(SYSROOT / "lib" / "ld-musl-i386.so.1",
-                 OUT / "lib" / "ld-musl-i386.so.1")
-    shutil.copy2(SYSROOT / "lib" / "libc.so", OUT / "lib" / "libc.so")
+    def copy_if_newer(src: Path, dst: Path) -> None:
+        if (not dst.exists() or
+                src.stat().st_mtime > dst.stat().st_mtime):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+
+    copy_if_newer(SYSROOT / "lib" / "ld-musl-i386.so.1",
+                  OUT / "lib" / "ld-musl-i386.so.1")
+    copy_if_newer(SYSROOT / "lib" / "libc.so", OUT / "lib" / "libc.so")
 
     include = SYSROOT / "usr" / "include"
     libdir = SYSROOT / "usr" / "lib"
@@ -63,12 +71,27 @@ def main() -> int:
     crti = libdir / "crti.o"
     crtn = libdir / "crtn.o"
 
+    # Dependency stamp: rebuild everything when the sysroot runtime changes.
+    sysroot_mt = max((p.stat().st_mtime for p in
+                      (SYSROOT / "lib" / "libc.so", crt1, crti, crtn)), default=0.0)
+
+    rebuilt = 0
+    skipped = 0
     for name in PROGRAMS:
         dest_dir = "" if name == "init" else "bin"
         out_name = "[" if name == "lbracket" else name
         src = ROOT / "userland" / f"{name}.c"
         obj = objdir / f"{name}.o"
         dest = OUT / dest_dir / out_name if dest_dir else OUT / out_name
+        try:
+            src_mt = src.stat().st_mtime
+        except OSError:
+            continue
+        if (dest.exists() and obj.exists() and
+                dest.stat().st_mtime >= src_mt and
+                dest.stat().st_mtime >= sysroot_mt):
+            skipped += 1
+            continue
         run([
             clang, "--target=i386-linux-musl", "-march=i486", "-O2",
             "-fno-pic", "-fno-pie", "-isystem", str(include),
@@ -83,7 +106,9 @@ def main() -> int:
             "-L", str(libdir), "-lc", "-lcompiler_rt", str(crtn),
             "-o", str(dest),
         ])
+        rebuilt += 1
         print(f"built {name}")
+    print(f"[userland] {rebuilt} rebuilt, {skipped} up to date")
 
     print(f"musl userland root: {OUT}")
     return 0
