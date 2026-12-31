@@ -294,6 +294,12 @@ int fs_is_mounted(const char *mount_path);
 
 /** Open a file or directory. Returns fd >= 3 on success, -1 on error. */
 int fs_open(const char *path, int flags, uint32_t mode);
+/* Access mode flags of an open fd (-1 if invalid). */
+int fs_fd_get_flags(int fd);
+
+/* Open an executable with execute-permission checking; fills the inode
+ * attributes (for setuid/setgid handling by execve). */
+int fs_open_exec(const char *path, struct stat *st_out);
 
 /**
  * Create an anonymous pipe.

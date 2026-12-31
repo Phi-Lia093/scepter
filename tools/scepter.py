@@ -207,6 +207,9 @@ def build() -> None:
     subprocess.run([str(sys.executable),
                     str(ROOT / "tools" / "build_musl_userland.py")],
                    check=True)
+    print("[scepter] provisioning users (/etc/passwd, shadow, sudoers)...")
+    subprocess.run([str(sys.executable),
+                    str(ROOT / "tools" / "mkusers.py")], check=True)
     if (ROOT / "tests").is_dir():
         print("[scepter] building test kmods...")
         subprocess.run([str(sys.executable),

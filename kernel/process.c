@@ -696,7 +696,7 @@ int setup_initial_stack(void *stack_pages, uintptr_t stack_vaddr,
     AUX_PUT(AT_EGID,   task ? task->egid : 0);
     AUX_PUT(AT_HWCAP,  0);
     AUX_PUT(AT_CLKTCK, 100);
-    AUX_PUT(AT_SECURE, 0);
+    AUX_PUT(AT_SECURE, (task->uid != task->euid || task->gid != task->egid) ? 1 : 0);
     AUX_PUT(AT_RANDOM, rand_va);
     AUX_PUT(AT_EXECFN, argv0_va);
     AUX_PUT(AT_NULL,   0);
@@ -730,6 +730,8 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     char kernel_path[256];
     exec_strings_t argv = { 0 };
     exec_strings_t envp = { 0 };
+    stat_t exec_st;
+    memset(&exec_st, 0, sizeof(exec_st));
     
     /* Validate and copy path from userspace */
     if (!valid_user_pointer(user_path, 1)) {
@@ -785,10 +787,10 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     }
     
     /* Open the executable file */
-    int fd = fs_open(kernel_path, O_RDONLY, 0);
+    int fd = fs_open_exec(kernel_path, &exec_st);
     if (fd < 0) {
-        printk("[EXEC] Failed to open file\n");
-        return -ENOENT;
+        printk("[EXEC] Failed to open executable\n");
+        return (fd < -1) ? fd : -EACCES;
     }
     
     /* Get file size */
@@ -884,6 +886,20 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
         return -ENOMEM;
     }
     memset(stack_tmp, 0, 2 * PAGE_SIZE);
+
+    /* Apply setuid/setgid exec semantics now that every fallible loader step
+     * has succeeded.  Saved IDs are reset to the new effective IDs on every
+     * exec (POSIX); a non-setuid exec leaves euid/egid unchanged. */
+    if (exec_st.mode & 04000) {
+        task->euid = exec_st.uid;
+        task->fsuid = exec_st.uid;
+    }
+    if (exec_st.mode & 02000) {
+        task->egid = exec_st.gid;
+        task->fsgid = exec_st.gid;
+    }
+    task->suid = task->euid;
+    task->sgid = task->egid;
 
     /* Build the argc/argv/envp block into a temporary contiguous buffer. */
     uintptr_t user_esp;
@@ -1157,30 +1173,48 @@ int sys_getgid(void)  { return (int)current->gid; }
 int sys_getegid(void) { return (int)current->egid; }
 
 /**
- * sys_setuid - Set real + effective user id.
- * Root may set any uid; a non-root process may only set its own uid/euid.
+ * sys_setuid - POSIX setuid(2).
+ * Privileged (euid 0): set real, effective and saved uid, and fsuid.
+ * Unprivileged: if uid equals real or saved uid, set euid (and fsuid).
  */
 int sys_setuid(uint32_t uid)
 {
     task_struct_t *task = current;
-    if (task->euid != 0 && uid != task->uid && uid != task->euid)
-        return -EPERM;
-    task->uid  = uid;
-    task->euid = uid;
-    return 0;
+    if (uid > 0xFFFFu)
+        return -EINVAL;
+    if (task->euid == 0) {
+        task->uid = task->euid = task->suid = uid;
+        task->fsuid = uid;
+        return 0;
+    }
+    if (uid == task->uid || uid == task->suid) {
+        task->euid = uid;
+        task->fsuid = uid;
+        return 0;
+    }
+    return -EPERM;
 }
 
 /**
- * sys_setgid - Set real + effective group id.
- */
+ * sys_setgid - POSIX setgid(2).
+ * Privileged check uses euid (a setuid-root helper has euid 0 but keeps
+ * the caller's egid, so gating on egid would break su/sudo). */
 int sys_setgid(uint32_t gid)
 {
     task_struct_t *task = current;
-    if (task->egid != 0 && gid != task->gid && gid != task->egid)
-        return -EPERM;
-    task->gid  = gid;
-    task->egid = gid;
-    return 0;
+    if (gid > 0xFFFFu)
+        return -EINVAL;
+    if (task->euid == 0) {
+        task->gid = task->egid = task->sgid = gid;
+        task->fsgid = gid;
+        return 0;
+    }
+    if (gid == task->gid || gid == task->sgid) {
+        task->egid = gid;
+        task->fsgid = gid;
+        return 0;
+    }
+    return -EPERM;
 }
 
 /**

@@ -289,6 +289,14 @@ void fs_file_put(open_file_t *file)
     open_file_put(file);
 }
 
+int fs_fd_get_flags(int fd)
+{
+    fd_entry_t *fde = find_fd_entry(fd);
+    if (!fde || !fde->file)
+        return -1;
+    return fde->file->flags;
+}
+
 open_file_t *fs_get_file(int fd)
 {
     fd_entry_t *fde = find_fd_entry(fd);
@@ -402,6 +410,160 @@ static mount_point_t *resolve_mount(const char *abs_path,
     if (*rp == '\0') rp = "/";
     *rel_path = rp;
     return mp;
+}
+
+/* =========================================================================
+ * POSIX discretionary access control
+ *
+ * Credentials used for filesystem checks are fsuid/fsgid and the
+ * supplementary group list (not euid; setfsuid exists for that reason).
+ * Root (fsuid 0) bypasses read/write checks, but executing a regular file
+ * still requires at least one execute bit (Linux semantics).
+ * ========================================================================= */
+
+#define VFS_S_ISUID 04000
+#define VFS_S_ISGID 02000
+#define VFS_S_ISVTX 01000
+
+static int vfs_cred_in_group(uint32_t gid)
+{
+    if (current->fsgid == gid)
+        return 1;
+    if (current->egid == gid)
+        return 1;
+    if (current->gid == gid)
+        return 1;
+    for (uint32_t i = 0; i < current->ngroups && i < 16; i++) {
+        if (current->groups[i] == gid)
+            return 1;
+    }
+    return 0;
+}
+
+/* Look up an absolute (already chroot-resolved) path.  Returns 0 / -ENOENT. */
+static int vfs_stat_abs(const char *abs, stat_t *st)
+{
+    const char *rel;
+    mount_point_t *mp = resolve_mount(abs, &rel);
+    if (!mp)
+        return -1;
+    int fs_id = mp->fs_id;
+    if (!fs_drivers[fs_id].ops.stat)
+        return -1;
+    return fs_drivers[fs_id].ops.stat(mp->fs_private, rel, st);
+}
+
+/* mask: bit 0 = execute/search, bit 1 = write, bit 2 = read. */
+static int vfs_perm_check(const stat_t *st, int mask)
+{
+    if (mask == 0)
+        return 0;
+    if (current->fsuid == 0) {
+        if ((mask & 1) && st->type != DT_DIR &&
+            (st->mode & 0111) == 0)
+            return -EACCES;      /* root cannot execute a no-exec file */
+        return 0;
+    }
+    int shift;
+    if (current->fsuid == st->uid)
+        shift = 6;
+    else if (vfs_cred_in_group(st->gid))
+        shift = 3;
+    else
+        shift = 0;
+    int bits = (int)((st->mode >> shift) & 7);
+    if ((mask & 4) && !(bits & 4))
+        return -EACCES;
+    if ((mask & 2) && !(bits & 2))
+        return -EACCES;
+    if ((mask & 1) && !(bits & 1))
+        return -EACCES;
+    return 0;
+}
+
+/* Check execute/search (X) permission on every directory component of abs.
+ * Chroot-relative abs paths are already normalised by resolve_path(). */
+static int vfs_check_search(const char *abs)
+{
+    char prefix[MAX_PATH_LEN];
+    size_t n = strlen(abs);
+    if (n == 0 || n >= sizeof(prefix))
+        return -ENAMETOOLONG;
+    for (size_t i = 1; i < n; i++) {
+        if (abs[i] != '/')
+            continue;
+        memcpy(prefix, abs, i);
+        prefix[i] = '\0';
+        stat_t dst;
+        if (vfs_stat_abs(prefix, &dst) < 0)
+            return -ENOENT;
+        if (dst.type != DT_DIR)
+            return -ENOTDIR;
+        int r = vfs_perm_check(&dst, 1);
+        if (r < 0)
+            return r;
+    }
+    return 0;
+}
+
+/* Split an absolute path into its parent directory (in abs) and leaf (in leaf).
+ * Returns -1 for the root directory itself. */
+static int vfs_split_parent(const char *abs, char *parent, size_t psz,
+                            char *leaf, size_t lsz)
+{
+    const char *slash = strrchr(abs, '/');
+    if (!slash || slash[1] == '\0')
+        return -1;
+    if (slash == abs) {                 /* "/foo": parent is "/" */
+        if (psz < 2 || strlen(abs + 1) >= lsz)
+            return -1;
+        strcpy(parent, "/");
+        strcpy(leaf, abs + 1);
+        return 0;
+    }
+    size_t plen = (size_t)(slash - abs);
+    if (plen >= psz || strlen(slash + 1) >= lsz)
+        return -1;
+    memcpy(parent, abs, plen);
+    parent[plen] = '\0';
+    strcpy(leaf, slash + 1);
+    return 0;
+}
+
+/* Check W|X permission on the parent directory of abs.  If sticky is set,
+ * additionally require that the caller owns the directory or the victim
+ * (sticky-bit deletion rules). */
+static int vfs_check_parent(const char *abs, int mask, const stat_t *victim)
+{
+    char parent[MAX_PATH_LEN];
+    char leaf[256];
+    stat_t pst;
+    if (vfs_split_parent(abs, parent, sizeof(parent), leaf, sizeof(leaf)) < 0)
+        return -EACCES;
+    if (vfs_stat_abs(parent, &pst) < 0)
+        return -ENOENT;
+    if (pst.type != DT_DIR)
+        return -ENOTDIR;
+    int r = vfs_perm_check(&pst, mask);
+    if (r < 0)
+        return r;
+    if (victim && (pst.mode & VFS_S_ISVTX) && current->fsuid != 0 &&
+        current->fsuid != pst.uid &&
+        current->fsuid != victim->uid)
+        return -EPERM;
+    return 0;
+}
+
+/* Give a freshly created object to the creating fsuid/fsgid. */
+static void vfs_assign_owner(mount_point_t *mp, const char *rel)
+{
+    fs_ops_t *ops = &fs_drivers[mp->fs_id].ops;
+    if (!ops->chown)
+        return;
+    if (current->fsuid == 0 && current->fsgid == 0)
+        return;
+    (void)ops->chown(mp->fs_private, rel, (int)current->fsuid,
+                     (int)current->fsgid);
 }
 
 /* =========================================================================
@@ -585,7 +747,8 @@ int fs_unmount(const char *mount_path)
  * File Operations
  * ========================================================================= */
 
-int fs_open(const char *path, int flags, uint32_t mode)
+static int fs_open_impl(const char *path, int flags, uint32_t mode,
+                        stat_t *exec_st, int is_exec)
 {
     if (!path) return -1;
 
@@ -607,6 +770,51 @@ int fs_open(const char *path, int flags, uint32_t mode)
 
     int   fs_id        = mp->fs_id;
     void *file_private = NULL;
+    stat_t ost;
+    {
+        int sr = vfs_check_search(abs);
+        if (sr < 0)
+            return sr;
+    }
+    int existed = (vfs_stat_abs(abs, &ost) == 0);
+
+    /* ---- POSIX file permission check ---------------------------------- */
+    if (is_exec) {
+        /* execve: regular file + execute permission (not read permission). */
+        if (!existed)
+            return -ENOENT;
+        if (ost.type != DT_REG)
+            return -EACCES;
+        int pr = vfs_perm_check(&ost, 1);
+        if (pr < 0)
+            return pr;
+        if (exec_st)
+            *exec_st = ost;
+        flags = O_RDONLY;
+    } else if (existed) {
+        int need = 0;
+        int acc = flags & O_ACCMODE;
+        if (acc == O_RDONLY)
+            need = 4;
+        else if (acc == O_WRONLY)
+            need = 2;
+        else if (acc == O_RDWR)
+            need = 6;
+        if (flags & O_TRUNC)
+            need |= 2;
+        if (ost.type == DT_DIR && acc != O_RDONLY)
+            return -EISDIR;
+        int pr = vfs_perm_check(&ost, need);
+        if (pr < 0)
+            return pr;
+    } else if (flags & O_CREAT) {
+        /* Creating a file requires write+search on the parent directory. */
+        int pr = vfs_check_parent(abs, 2 | 1, NULL);
+        if (pr < 0)
+            return pr;
+    } else {
+        return -ENOENT;
+    }
 
     /* Open the file via filesystem driver */
     if (fs_drivers[fs_id].ops.open) {
@@ -615,6 +823,8 @@ int fs_open(const char *path, int flags, uint32_t mode)
             return -1;
         }
     }
+    if (!existed && (flags & O_CREAT))
+        vfs_assign_owner(mp, rel_path);
 
     /* Create shared open_file structure with refcount=1.
      * O_CLOEXEC is a per-fd flag, not part of the file description. */
@@ -656,6 +866,17 @@ int fs_open(const char *path, int flags, uint32_t mode)
     fde->cloexec = (flags & O_CLOEXEC) ? 1 : 0;
 
     return fde->fd;
+}
+
+int fs_open(const char *path, int flags, uint32_t mode)
+{
+    return fs_open_impl(path, flags, mode, NULL, 0);
+}
+
+/* Open an executable with execute-permission checking (used by execve). */
+int fs_open_exec(const char *path, stat_t *st_out)
+{
+    return fs_open_impl(path, O_RDONLY, 0, st_out, 1);
 }
 
 int fs_close(int fd)
@@ -795,6 +1016,8 @@ int64_t fs_seek(int fd, int64_t offset, int whence)
     if (!fde || !fde->file) return -1;
     
     open_file_t *file = fde->file;
+    if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
+        return -ESPIPE;
 
     if (fs_drivers[file->fs_id].ops.seek) {
         int64_t new_offset = 0;
@@ -832,6 +1055,8 @@ int fs_truncate(int fd, uint32_t length)
     if (!fde || !fde->file) return -1;
     
     open_file_t *file = fde->file;
+    if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
+        return -EINVAL;
     if ((file->flags & O_RDWR) == O_RDONLY) return -1;
 
     if (fs_drivers[file->fs_id].ops.truncate)
@@ -848,6 +1073,8 @@ int fs_readdir(int fd, dirent_t *dirent)
     if (!fde || !fde->file) return -1;
     
     open_file_t *file = fde->file;
+    if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
+        return -ENOTDIR;
 
     if (fs_drivers[file->fs_id].ops.readdir)
         return fs_drivers[file->fs_id].ops.readdir(file->file_private, dirent);
@@ -861,6 +1088,8 @@ int fs_ioctl(int fd, uint32_t cmd, uint32_t arg)
     if (!fde || !fde->file) return -EBADF;
     
     open_file_t *file = fde->file;
+    if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
+        return -ENOTTY;
 
     if (fs_drivers[file->fs_id].ops.ioctl)
         return fs_drivers[file->fs_id].ops.ioctl(file->file_private, cmd, arg);
@@ -874,6 +1103,8 @@ int fs_mmap(int fd, uint32_t length, uint32_t *phys)
     if (!fde || !fde->file) return -1;
     
     open_file_t *file = fde->file;
+    if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
+        return -1;
 
     if (fs_drivers[file->fs_id].ops.mmap)
         return fs_drivers[file->fs_id].ops.mmap(file->file_private,
@@ -957,6 +1188,7 @@ int fs_mkdir(const char *path, uint32_t mode)
     if (!path) return -1;
 
     char abs[MAX_PATH_LEN];
+    stat_t st;
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
 
     const char *rel;
@@ -965,7 +1197,15 @@ int fs_mkdir(const char *path, uint32_t mode)
 
     int fs_id = mp->fs_id;
     if (!fs_drivers[fs_id].ops.mkdir) return -1;
-    return fs_drivers[fs_id].ops.mkdir(mp->fs_private, rel, mode);
+    int pr = vfs_check_parent(abs, 2 | 1, NULL);
+    if (pr < 0)
+        return pr;
+    if (vfs_stat_abs(abs, &st) == 0)
+        return -EEXIST;
+    int r = fs_drivers[fs_id].ops.mkdir(mp->fs_private, rel, mode);
+    if (r == 0)
+        vfs_assign_owner(mp, rel);
+    return r;
 }
 
 int fs_rmdir(const char *path)
@@ -981,6 +1221,14 @@ int fs_rmdir(const char *path)
 
     int fs_id = mp->fs_id;
     if (!fs_drivers[fs_id].ops.rmdir) return -1;
+    {
+        stat_t st;
+        if (vfs_stat_abs(abs, &st) == 0) {
+            int pr = vfs_check_parent(abs, 2 | 1, &st);
+            if (pr < 0)
+                return pr;
+        }
+    }
     return fs_drivers[fs_id].ops.rmdir(mp->fs_private, rel);
 }
 
@@ -997,6 +1245,14 @@ int fs_unlink(const char *path)
 
     int fs_id = mp->fs_id;
     if (!fs_drivers[fs_id].ops.unlink) return -1;
+    {
+        stat_t st;
+        if (vfs_stat_abs(abs, &st) == 0) {
+            int pr = vfs_check_parent(abs, 2 | 1, &st);
+            if (pr < 0)
+                return pr;
+        }
+    }
     return fs_drivers[fs_id].ops.unlink(mp->fs_private, rel);
 }
 
@@ -1019,12 +1275,23 @@ int fs_rename(const char *old_path, const char *new_path)
 
     int fs_id = mp_old->fs_id;
     if (!fs_drivers[fs_id].ops.rename) return -1;
+    {
+        stat_t oldst;
+        int pr = vfs_check_parent(abs_old, 2 | 1,
+                                  (vfs_stat_abs(abs_old, &oldst) == 0) ? &oldst : NULL);
+        if (pr < 0)
+            return pr;
+        pr = vfs_check_parent(abs_new, 2 | 1, NULL);
+        if (pr < 0)
+            return pr;
+    }
     return fs_drivers[fs_id].ops.rename(mp_old->fs_private, rel_old, rel_new);
 }
 
 int fs_stat(const char *path, stat_t *st)
 {
     if (!path || !st) return -1;
+    memset(st, 0, sizeof(*st));
 
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
@@ -1044,6 +1311,7 @@ int fs_stat(const char *path, stat_t *st)
 int fs_fstat(int fd, stat_t *st)
 {
     if (!st) return -1;
+    memset(st, 0, sizeof(*st));
 
     fd_entry_t *fde = find_fd_entry(fd);
     if (!fde || !fde->file) return -1;
@@ -1077,33 +1345,19 @@ int fs_fstat(int fd, stat_t *st)
 int fs_access_perm(const char *path, int mask)
 {
     stat_t st;
-    if (fs_stat(path, &st) < 0)
+    if (!path || (mask & ~7) != 0)
+        return -EINVAL;
+    char abs[MAX_PATH_LEN];
+    if (resolve_path(path, abs, sizeof(abs)) != 0)
         return -ENOENT;
-
-    /* Root can access anything. */
-    if (current->euid == 0)
-        return 0;
-
-    /* F_OK: existence was already confirmed by fs_stat above. */
-    if (mask == 0)
-        return 0;
-
-    /* Files/devices with no known permission bits (mode == 0, e.g. devfs
-     * nodes or legacy files) are accessible to everyone. */
-    if ((st.mode & 0777) == 0)
-        return 0;
-
-    int shift = 0;
-    if (current->euid == st.uid)
-        shift = 6;             /* owner */
-    else if (current->egid == st.gid)
-        shift = 3;             /* group */
-    else
-        shift = 0;             /* other */
-
-    if ((st.mode & 0777) & (mask << shift))
-        return 0;
-    return -EACCES;
+    if (vfs_stat_abs(abs, &st) < 0)
+        return -ENOENT;
+    if (mask & 1) {
+        int sr = vfs_check_search(abs);
+        if (sr < 0)
+            return sr;
+    }
+    return vfs_perm_check(&st, mask);
 }
 
 /* =========================================================================
@@ -1116,6 +1370,12 @@ int fs_chdir(const char *path)
 
     char abs[MAX_PATH_LEN];
     if (resolve_path(path, abs, sizeof(abs)) != 0) return -1;
+
+    {
+        int sr = vfs_check_search(abs);
+        if (sr < 0)
+            return sr;
+    }
 
     /* Verify the target exists and is a directory via stat */
     const char *rel;
@@ -1458,6 +1718,20 @@ int fs_link(const char *old_path, const char *new_path)
 
     if (!fs_drivers[mp_old->fs_id].ops.link)
         return -1;
+    {
+        stat_t st;
+        if (vfs_stat_abs(abs_old, &st) < 0)
+            return -ENOENT;
+        if (st.type == DT_DIR)
+            return -EPERM;
+        /* Protected hardlinks (Linux fs.protected_hardlinks): only the owner
+         * (or root) may hardlink a file they do not own. */
+        if (current->fsuid != 0 && current->fsuid != st.uid)
+            return -EPERM;
+        int pr = vfs_check_parent(abs_new, 2 | 1, NULL);
+        if (pr < 0)
+            return pr;
+    }
     return fs_drivers[mp_old->fs_id].ops.link(mp_old->fs_private,
                                                rel_old, rel_new);
 }
@@ -1474,7 +1748,17 @@ int fs_symlink(const char *target, const char *new_path)
 
     if (!fs_drivers[mp->fs_id].ops.symlink)
         return -1;
-    return fs_drivers[mp->fs_id].ops.symlink(mp->fs_private, target, rel_new);
+    {
+        int pr = vfs_check_parent(abs_new, 2 | 1, NULL);
+        if (pr < 0)
+            return pr;
+    }
+    {
+        int r = fs_drivers[mp->fs_id].ops.symlink(mp->fs_private, target, rel_new);
+        if (r == 0)
+            vfs_assign_owner(mp, rel_new);
+        return r;
+    }
 }
 
 int fs_readlink(const char *path, char *buf, size_t bufsize)
@@ -1504,7 +1788,30 @@ int fs_chmod(const char *path, uint32_t mode)
 
     if (!fs_drivers[mp->fs_id].ops.chmod)
         return -1;
-    return fs_drivers[mp->fs_id].ops.chmod(mp->fs_private, rel, mode);
+    {
+        stat_t st;
+        if (vfs_stat_abs(abs, &st) < 0)
+            return -ENOENT;
+        if (current->fsuid != 0 && current->fsuid != st.uid)
+            return -EPERM;
+        if (current->fsuid != 0) {
+            /* Only the owner may set setuid/setgid; a non-root owner cannot
+             * give away group execute via setgid unless in that group. */
+            uint32_t gid_bits = 0;
+            if (mode & 02000) {
+                if (!vfs_cred_in_group(st.gid))
+                    mode &= ~(uint32_t)02000;
+            }
+            (void)gid_bits;
+        }
+        mode &= 07777;
+        uint32_t r = fs_drivers[mp->fs_id].ops.chmod(mp->fs_private, rel, mode);
+        if (r == 0 && current->fsuid != 0) {
+            /* chmod by a non-owner is impossible; owner may clear suid/sgid
+             * only - the driver stores exactly what we pass. */
+        }
+        return (int)r;
+    }
 }
 
 int fs_fchmod(int fd, uint32_t mode)
@@ -1516,7 +1823,16 @@ int fs_fchmod(int fd, uint32_t mode)
     if (file->pipe) return -1;
     if (!fs_drivers[file->fs_id].ops.fchmod)
         return -1;
-    return fs_drivers[file->fs_id].ops.fchmod(file->file_private, mode);
+    stat_t st;
+    if (fs_drivers[file->fs_id].ops.fstat &&
+        fs_drivers[file->fs_id].ops.fstat(file->file_private, &st) == 0) {
+        if (current->fsuid != 0 && current->fsuid != st.uid)
+            return -EPERM;
+        if (current->fsuid != 0 && (mode & 02000) &&
+            !vfs_cred_in_group(st.gid))
+            mode &= ~(uint32_t)02000;
+    }
+    return fs_drivers[file->fs_id].ops.fchmod(file->file_private, mode & 07777);
 }
 
 int fs_mknod(const char *path, uint32_t mode, uint32_t dev)
@@ -1531,7 +1847,22 @@ int fs_mknod(const char *path, uint32_t mode, uint32_t dev)
 
     if (!fs_drivers[mp->fs_id].ops.mknod)
         return -1;
-    return fs_drivers[mp->fs_id].ops.mknod(mp->fs_private, rel, mode, dev);
+    if (((mode & 0170000) == 0060000 || (mode & 0170000) == 0020000) &&
+        current->fsuid != 0)
+        return -EPERM;      /* device nodes require root (CAP_MKNOD) */
+    if (current->fsuid != 0)
+        mode &= ~(uint32_t)(04000 | 02000);  /* no setuid/setgid by non-root */
+    {
+        int pr = vfs_check_parent(abs, 2 | 1, NULL);
+        if (pr < 0)
+            return pr;
+    }
+    {
+        int r = fs_drivers[mp->fs_id].ops.mknod(mp->fs_private, rel, mode, dev);
+        if (r == 0)
+            vfs_assign_owner(mp, rel);
+        return r;
+    }
 }
 
 int fs_utime(const char *path, uint64_t atime, uint64_t mtime)
@@ -1546,6 +1877,15 @@ int fs_utime(const char *path, uint64_t atime, uint64_t mtime)
 
     if (!fs_drivers[mp->fs_id].ops.utime)
         return -1;
+    {
+        stat_t st;
+        if (vfs_stat_abs(abs, &st) == 0 && current->fsuid != 0 &&
+            current->fsuid != st.uid) {
+            /* Owner, or any user with write permission (explicit times). */
+            if (vfs_perm_check(&st, 2) < 0)
+                return -EACCES;
+        }
+    }
     return fs_drivers[mp->fs_id].ops.utime(mp->fs_private, rel, atime, mtime);
 }
 
@@ -1557,6 +1897,12 @@ int fs_futime(int fd, uint64_t atime, uint64_t mtime)
 
     open_file_t *file = fde->file;
     fs_ops_t *ops = fs_get_ops(file->fs_id);
+    if (ops && ops->fstat) {
+        stat_t st;
+        if (ops->fstat(file->file_private, &st) == 0 && current->fsuid != 0 &&
+            current->fsuid != st.uid && vfs_perm_check(&st, 2) < 0)
+            return -EACCES;
+    }
     if (ops && ops->futime)
         return ops->futime(file->file_private, atime, mtime);
     if (file->path[0])
@@ -1576,18 +1922,52 @@ int fs_chown(const char *path, int uid, int gid)
 
     if (!fs_drivers[mp->fs_id].ops.chown)
         return -ENOSYS;
-    return fs_drivers[mp->fs_id].ops.chown(mp->fs_private, rel, uid, gid);
+    {
+        stat_t st;
+        if (vfs_stat_abs(abs, &st) < 0)
+            return -ENOENT;
+        if (current->fsuid != 0) {
+            if (current->fsuid != st.uid)
+                return -EPERM;
+            if (uid != -1)
+                return -EPERM;           /* only root may change the owner */
+            if (gid != -1 && !vfs_cred_in_group((uint32_t)gid))
+                return -EPERM;           /* owner may only chgrp to own group */
+        }
+        int r = fs_drivers[mp->fs_id].ops.chown(mp->fs_private, rel, uid, gid);
+        if (r == 0)
+            /* chown clears setuid/setgid bits (no capability framework). */
+            (void)fs_drivers[mp->fs_id].ops.chmod(mp->fs_private, rel,
+                                                  st.mode & ~(uint32_t)(04000 | 02000));
+        return r;
+    }
 }
 
 int fs_fchown(int fd, int uid, int gid)
 {
     fd_entry_t *fde = find_fd_entry(fd);
-    if (!fde) return -EBADF;
+    if (!fde || !fde->file) return -EBADF;
+    if (fde->file->pipe || fde->file->fs_id < 0 ||
+        fde->file->fs_id >= MAX_MOUNT_POINTS)
+        return -EBADF;
 
     if (!fs_drivers[fde->file->fs_id].ops.fchown)
         return -ENOSYS;
-    return fs_drivers[fde->file->fs_id].ops.fchown(fde->file->file_private,
-                                                   uid, gid);
+    stat_t st;
+    if (fs_drivers[fde->file->fs_id].ops.fstat &&
+        fs_drivers[fde->file->fs_id].ops.fstat(fde->file->file_private, &st) == 0) {
+        if (current->fsuid != 0) {
+            if (current->fsuid != st.uid)
+                return -EPERM;
+            if (uid != -1)
+                return -EPERM;
+            if (gid != -1 && !vfs_cred_in_group((uint32_t)gid))
+                return -EPERM;
+        }
+    }
+    int r = fs_drivers[fde->file->fs_id].ops.fchown(fde->file->file_private,
+                                                    uid, gid);
+    return r;
 }
 
 int fs_statfs(const char *path, fs_statfs_t *buf)
@@ -1609,7 +1989,10 @@ int fs_fstatfs(int fd, fs_statfs_t *buf)
 {
     if (!buf) return -EINVAL;
     fd_entry_t *fde = find_fd_entry(fd);
-    if (!fde) return -EBADF;
+    if (!fde || !fde->file) return -EBADF;
+    if (fde->file->pipe || fde->file->fs_id < 0 ||
+        fde->file->fs_id >= MAX_MOUNT_POINTS)
+        return -EBADF;
 
     if (!fs_drivers[fde->file->fs_id].ops.statfs)
         return -ENOSYS;
@@ -1619,7 +2002,10 @@ int fs_fstatfs(int fd, fs_statfs_t *buf)
 int fs_fchdir(int fd)
 {
     fd_entry_t *fde = find_fd_entry(fd);
-    if (!fde) return -EBADF;
+    if (!fde || !fde->file) return -EBADF;
+    if (fde->file->pipe || fde->file->fs_id < 0 ||
+        fde->file->fs_id >= MAX_MOUNT_POINTS)
+        return -ENOTDIR;
 
     int fs_id = fde->file->fs_id;
 
@@ -1662,7 +2048,7 @@ int fs_close_range(unsigned int first, unsigned int last)
     list_head_t *pos, *tmp;
     list_for_each_safe(pos, tmp, &current->files) {
         fd_entry_t *fde = list_entry(pos, fd_entry_t, node);
-        if (fde->fd >= (int)first && fde->fd <= (int)last) {
+        if ((unsigned)fde->fd >= first && (unsigned)fde->fd <= last) {
             fs_close(fde->fd);
             closed++;
         }

@@ -47,7 +47,8 @@ int linux_open_flags_to_kernel(int flags)
     /* Flag semantics that the VFS cannot currently provide.  Reject rather
      * than silently changing the program's requested behavior.  O_TMPFILE
      * contains the O_DIRECTORY bit, so test the complete TMPFILE value. */
-    if (flags & (LINUX_O_PATH | LINUX_O_DIRECT | LINUX_O_NOFOLLOW) ||
+    /* O_NOFOLLOW is accepted: this VFS never follows symlinks. */
+    if (flags & (LINUX_O_PATH | LINUX_O_DIRECT) ||
         (flags & LINUX_O_TMPFILE) == LINUX_O_TMPFILE)
         return -EINVAL;
 

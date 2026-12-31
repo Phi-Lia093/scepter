@@ -193,3 +193,15 @@ Cursor/ANSI/termios (2026-12-31): graphics-console software cursor now blinks
 flow control/TIOCINQ/FIONREAD/TIOCOUTQ/TIOCSWINSZ+SIGWINCH/modem-line
 TIOCM*/TIOCGSOFTCAR/TIOCSSOFTCAR/TIOCGSID.  Screendumps verified the cursor
 toggles (384-byte cell diff every 500 ms); serial shell test still passes.
+
+
+Security pass (2026-12-31): DAC permission enforcement in VFS (fsuid/fsgid +
+supplementary groups, parent W|X, sticky bit, chmod/chown ownership, exec X,
+setuid/setgid exec + AT_SECURE, new inode ownership), credential transition
+fixes, kill permission, sigreturn CS/SS/EFLAGS hardening, mmap/mprotect fd
+access checks, pread/pwrite bounce buffers, kallsyms root-only, prlimit
+ownership, pipe fs_id guards, close_range unsigned compare, access() real IDs,
+path search checks.  Added su/sudo/login + /etc/passwd, group, shadow ($6$),
+sudoers (tools/mkusers.py) and setuid modes in mkimage.  tests/user/permtest
+(25 checks) PASS on serial console; su/sudo/login manual flows verified;
+serial_shell_test still passes.  See docs/security.md.

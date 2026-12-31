@@ -343,6 +343,21 @@ int send_signal_all(int signum)
     return matched;
 }
 
+/* POSIX signal permission: the sender may signal a process with the same
+ * real or effective UID, or root may signal anything.  SIGCONT is permitted
+ * within the same session. */
+static int kill_permitted(task_struct_t *t, int signum)
+{
+    if (current->euid == 0)
+        return 1;
+    if (current->euid == t->uid || current->uid == t->uid ||
+        current->euid == t->euid)
+        return 1;
+    if (signum == SIGCONT && t->sid != 0 && t->sid == current->sid)
+        return 1;
+    return 0;
+}
+
 /**
  * sys_kill - kill() syscall: send a signal to a process or process group.
  */
@@ -350,24 +365,75 @@ int sys_kill(int pid, int signum)
 {
     if (signum == 0) {
         /* kill(pid, 0) is an existence check: signal 0 never delivered. */
-        if (pid > 0)
-            return find_task_by_pid((uint32_t)pid) ? 0 : -ESRCH;
+        if (pid > 0) {
+            task_struct_t *t = find_task_by_pid((uint32_t)pid);
+            if (!t)
+                return -ESRCH;
+            return kill_permitted(t, signum) ? 0 : -EPERM;
+        }
         return 0;
     }
     if (signum < 1 || signum >= NSIG)
         return -EINVAL;
 
-    if (pid > 0)
+    if (pid > 0) {
+        task_struct_t *t = find_task_by_pid((uint32_t)pid);
+        if (!t)
+            return -ESRCH;
+        if (!kill_permitted(t, signum))
+            return -EPERM;
         return send_signal((uint32_t)pid, signum) < 0 ? -ESRCH : 0;
+    }
 
-    if (pid == 0)
-        return send_signal_group((int)current->pgid, signum) ? 0 : -ESRCH;
+    if (pid == 0) {
+        int ok = 0;
+        list_head_t *pos, *tl = task_list_head();
+        list_for_each(pos, tl) {
+            task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+            if (t->pid == 0 || (int)t->pgid != (int)current->pgid)
+                continue;
+            if (!kill_permitted(t, signum))
+                return -EPERM;
+            send_signal(t->pid, signum);
+            ok = 1;
+        }
+        return ok ? 0 : -ESRCH;
+    }
 
-    if (pid == -1)
-        return send_signal_all(signum) ? 0 : -ESRCH;
+    if (pid == -1) {
+        int ok = 0;
+        if (current->euid != 0) {
+            /* Unprivileged kill(-1): only processes we may signal; if none
+             * of the others are permitted that is not an error. */
+        }
+        list_head_t *pos, *tl = task_list_head();
+        list_for_each(pos, tl) {
+            task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+            if (t->pid == 0 || t->pid == 1)
+                continue;
+            if (current->euid != 0 && !kill_permitted(t, signum))
+                continue;
+            send_signal(t->pid, signum);
+            ok = 1;
+        }
+        return ok ? 0 : -ESRCH;
+    }
 
     /* pid < -1: process group -pid */
-    return send_signal_group(-pid, signum) ? 0 : -ESRCH;
+    {
+        int ok = 0;
+        list_head_t *pos, *tl = task_list_head();
+        list_for_each(pos, tl) {
+            task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+            if (t->pid == 0 || (int)t->pgid != -pid)
+                continue;
+            if (!kill_permitted(t, signum))
+                return -EPERM;
+            send_signal(t->pid, signum);
+            ok = 1;
+        }
+        return ok ? 0 : -ESRCH;
+    }
 }
 
 static int altstack_on(task_struct_t *task, uint32_t esp)
@@ -459,10 +525,14 @@ static void fill_sigcontext(struct linux_sigcontext *sc, registers_t *regs,
 static int restore_sigcontext(registers_t *regs,
                               const struct linux_sigcontext *sc)
 {
-    regs->gs = sc->gs;
-    regs->fs = sc->fs;
-    regs->es = sc->es;
-    regs->ds = sc->ds;
+    /* Security: never trust CS/SS/segment selectors or EFLAGS from the
+     * user-supplied sigcontext.  Force ring-3 selectors and a safe EFLAGS
+     * (no IOPL, VM, NT, RF), otherwise a crafted rt_sigreturn frame could
+     * iret to ring 0 or install I/O privilege level 3. */
+    regs->gs = 0x23;
+    regs->fs = 0x23;
+    regs->es = 0x23;
+    regs->ds = 0x23;
     regs->edi = sc->edi;
     regs->esi = sc->esi;
     regs->ebp = sc->ebp;
@@ -470,10 +540,10 @@ static int restore_sigcontext(registers_t *regs,
     regs->edx = sc->edx;
     regs->ecx = sc->ecx;
     REGS_IP(regs) = sc->eip;
-    REGS_CS(regs) = sc->cs;
-    REGS_FLAGS(regs) = sc->eflags;
+    REGS_CS(regs) = 0x1B;                 /* user code selector only */
+    REGS_FLAGS(regs) = (uint32_t)((sc->eflags & 0x00000DD5u) | 0x2u);
     REGS_USER_SP(regs) = sc->esp;
-    REGS_SS(regs) = sc->ss;
+    REGS_SS(regs) = 0x23;                 /* user data selector only */
     return (int)sc->eax;
 }
 

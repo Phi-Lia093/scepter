@@ -423,6 +423,8 @@ static int devfs_stat(void *fs_private, const char *path, stat_t *st)
         st->atime = 0;
         st->mtime = 0;
         st->mode  = 0755;
+        st->uid = 0;
+        st->gid = 0;
         return 0;
     }
 
@@ -436,6 +438,8 @@ static int devfs_stat(void *fs_private, const char *path, stat_t *st)
     st->atime = 0;
     st->mtime = 0;
     st->mode  = (node->type == DT_CHRDEV) ? 0600 : 0660;
+    st->uid = 0;
+    st->gid = 0;
     return 0;
 }
 
@@ -454,6 +458,8 @@ static int devfs_fstat(void *file_private, stat_t *st)
     st->atime = 0;
     st->mtime = 0;
     st->mode  = (node->type == DT_CHRDEV) ? 0600 : 0660;
+    st->uid = 0;
+    st->gid = 0;
     return 0;
 }
 

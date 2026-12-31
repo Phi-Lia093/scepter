@@ -465,6 +465,8 @@ static int procfs_stat(void *fs_private, const char *path, stat_t *st)
         st->size  = 0;
         st->inode = 1;
         st->mode  = 0555;
+    st->uid = 0;
+    st->gid = 0;
         return 0;
     }
 
@@ -473,7 +475,10 @@ static int procfs_stat(void *fs_private, const char *path, stat_t *st)
             st->type  = DT_REG;
             st->size  = 0;   /* generated on open */
             st->inode = (uint32_t)i + 1;
-            st->mode  = 0444;
+            /* Kernel symbol addresses are root-only (KASLR/gadget defense). */
+            st->mode  = (strcmp(name, "kallsyms") == 0) ? 0400 : 0444;
+    st->uid = 0;
+    st->gid = 0;
             return 0;
         }
     }
@@ -488,10 +493,14 @@ static int procfs_fstat(void *file_private, stat_t *st)
         st->type = DT_REG;
         st->size = f->len;
         st->mode = 0444;
+    st->uid = 0;
+    st->gid = 0;
     } else {
         st->type = DT_DIR;
         st->size = 0;
         st->mode = 0555;
+    st->uid = 0;
+    st->gid = 0;
     }
     st->inode = 1;
     return 0;

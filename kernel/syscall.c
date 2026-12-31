@@ -64,11 +64,8 @@ static int sys_open_kernel(const char *kernel_path, int flags, uint32_t mode)
             return -EEXIST;
     }
 
-    int need = (kflags & (O_WRONLY | O_RDWR)) ? 2 : 4;
-    int r = fs_access_perm(kernel_path, need);
-    if (r < 0 && r != -ENOENT)
-        return r;
-
+    /* Permission checks (read/write/execute, ownership) are enforced inside
+     * VFS fs_open(), which also handles the create-parent check. */
     mode &= ~current->umask;
 
     int fd = fs_open(kernel_path, kflags, mode);
@@ -703,6 +700,15 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
             return -EBADF;
         if (offset & 0xFFF)
             return -EINVAL;
+        /* Enforce the fd access mode: a read-only fd cannot back a writable
+         * shared mapping (which would write the file via page faults), and
+         * a write-only fd cannot back a readable mapping. */
+        int ffl = fs_fd_get_flags(fd);
+        if ((prot & LINUX_PROT_READ) && !(ffl & O_RDONLY))
+            return -EACCES;
+        if ((prot & LINUX_PROT_WRITE) && (flags & LINUX_MAP_SHARED) &&
+            !(ffl & O_WRONLY))
+            return -EACCES;
     }
 
     uint32_t map_addr;
@@ -809,6 +815,20 @@ static int sys_mprotect(uint32_t addr, size_t length, int prot)
     if (prot & LINUX_PROT_READ)  vm_flags |= VM_READ;
     if (prot & LINUX_PROT_WRITE) vm_flags |= VM_WRITE;
     if (prot & LINUX_PROT_EXEC)  vm_flags |= VM_EXEC;
+
+    /* Adding write permission to a shared file mapping requires the
+     * backing fd to have been opened writable. */
+    if (vm_flags & VM_WRITE) {
+        list_head_t *pos;
+        list_for_each(pos, &task->mm.vma_list) {
+            vma_t *v = list_entry(pos, vma_t, list);
+            if (v->vm_end <= start || v->vm_start >= end)
+                continue;
+            if (v->vm_file && v->vm_shared &&
+                !(v->vm_file->flags & O_WRONLY))
+                return -EACCES;
+        }
+    }
 
     return mm_protect_range(task, start, end, vm_flags);
 }
@@ -920,9 +940,12 @@ static int sys_mkdir_kernel(const char *kernel_path, uint32_t mode)
     if (mode == 0)
         mode = 0777;
     mode &= ~current->umask;
-    if (fs_mkdir(kernel_path, mode) < 0)
-        return -EEXIST;
-    return 0;
+    {
+        int r = fs_mkdir(kernel_path, mode);
+        if (r < 0)
+            return r < -1 ? r : -EEXIST;
+        return 0;
+    }
 }
 
 static int sys_mkdir(const char *user_path, uint32_t mode)
@@ -935,11 +958,9 @@ static int sys_mkdir(const char *user_path, uint32_t mode)
 
 static int sys_rmdir_kernel(const char *kernel_path)
 {
-    int r = fs_access_perm(kernel_path, 2);
+    int r = fs_rmdir(kernel_path);
     if (r < 0)
-        return r;
-    if (fs_rmdir(kernel_path) < 0)
-        return -ENOENT;
+        return r < -1 ? r : -ENOENT;
     return 0;
 }
 
@@ -953,12 +974,9 @@ static int sys_rmdir(const char *user_path)
 
 static int sys_unlink_kernel(const char *kernel_path)
 {
-    int r = fs_access_perm(kernel_path, 2);
+    int r = fs_unlink(kernel_path);
     if (r < 0)
-        return r;
-    r = fs_unlink(kernel_path);
-    if (r < 0)
-        return -ENOENT;
+        return r < -1 ? r : -ENOENT;
     return 0;
 }
 
@@ -972,14 +990,9 @@ static int sys_unlink(const char *user_path)
 
 static int sys_rename_kernel(const char *kernel_old, const char *kernel_new)
 {
-    int r = fs_access_perm(kernel_old, 2);
+    int r = fs_rename(kernel_old, kernel_new);
     if (r < 0)
-        return r;
-    r = fs_access_perm(kernel_new, 2);
-    if (r < 0 && r != -ENOENT)
-        return r;
-    if (fs_rename(kernel_old, kernel_new) < 0)
-        return -ENOENT;
+        return r < -1 ? r : -ENOENT;
     return 0;
 }
 
@@ -1027,7 +1040,14 @@ static int sys_truncate(const char *user_path, uint32_t length)
  */
 static int sys_access_kernel(const char *kernel_path, int mode)
 {
-    return fs_access_perm(kernel_path, mode & 7);
+    /* POSIX access(2) uses the real UID/GID, not effective/fs IDs. */
+    uint32_t sf = current->fsuid, sg = current->fsgid;
+    current->fsuid = current->uid;
+    current->fsgid = current->gid;
+    int r = fs_access_perm(kernel_path, mode & 7);
+    current->fsuid = sf;
+    current->fsgid = sg;
+    return r;
 }
 
 static int sys_access(const char *user_path, int mode)
@@ -1398,18 +1418,50 @@ static int sys_writev(int fd, struct iovec_k *user_vec, int count)
     return total;
 }
 
+/* pread/pwrite: use a kernel bounce buffer exactly like read/write so the
+ * filesystem never touches a raw user pointer (SMAP/COW safety). */
 static int sys_pread(int fd, void *buf, size_t count, uint32_t offset)
 {
     if (!valid_user_pointer(buf, count))
         return -EFAULT;
-    return fs_pread(fd, buf, count, offset);
+    char kbuf[4096];
+    size_t total = 0;
+    while (total < count) {
+        size_t chunk = count - total;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        int n = fs_pread(fd, kbuf, chunk, offset + (uint32_t)total);
+        if (n < 0)
+            return total > 0 ? (int)total : n;
+        if (n == 0)
+            break;
+        if (copy_to_user((char *)buf + total, kbuf, (size_t)n) < 0)
+            return total > 0 ? (int)total : -EFAULT;
+        total += (size_t)n;
+        if (n < (int)chunk)
+            break;
+    }
+    return (int)total;
 }
 
 static int sys_pwrite(int fd, const void *buf, size_t count, uint32_t offset)
 {
     if (!valid_user_pointer(buf, count))
         return -EFAULT;
-    return fs_pwrite(fd, buf, count, offset);
+    char kbuf[4096];
+    size_t total = 0;
+    while (total < count) {
+        size_t chunk = count - total;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        if (copy_from_user(kbuf, (const char *)buf + total, chunk) < 0)
+            return total > 0 ? (int)total : -EFAULT;
+        int n = fs_pwrite(fd, kbuf, chunk, offset + (uint32_t)total);
+        if (n < 0)
+            return total > 0 ? (int)total : n;
+        total += (size_t)n;
+        if (n < (int)chunk)
+            break;
+    }
+    return (int)total;
 }
 
 static int sys_ftruncate(int fd, uint32_t length)
@@ -1452,11 +1504,9 @@ static int sys_fdatasync(int fd)
 
 static int sys_link_kernel(const char *old_path, const char *new_path)
 {
-    int r = fs_access_perm(old_path, 2);
+    int r = fs_link(old_path, new_path);
     if (r < 0)
-        return r;
-    if (fs_link(old_path, new_path) < 0)
-        return -EEXIST;
+        return r < -1 ? r : -EEXIST;
     return 0;
 }
 
@@ -1513,11 +1563,9 @@ static int sys_readlink(const char *user_path, char *user_buf, size_t bufsize)
 
 static int sys_chmod_kernel(const char *path, uint32_t mode)
 {
-    int r = fs_access_perm(path, 2);
+    int r = fs_chmod(path, mode);
     if (r < 0)
-        return r;
-    if (fs_chmod(path, mode) < 0)
-        return -ENOENT;
+        return r < -1 ? r : -ENOENT;
     return 0;
 }
 
@@ -1531,8 +1579,9 @@ static int sys_chmod(const char *user_path, uint32_t mode)
 
 static int sys_fchmod(int fd, uint32_t mode)
 {
-    if (fs_fchmod(fd, mode) < 0)
-        return -EBADF;
+    int r = fs_fchmod(fd, mode);
+    if (r < 0)
+        return r < -1 ? r : -EBADF;
     return 0;
 }
 
@@ -2899,6 +2948,11 @@ int sys_prlimit64(int pid, int resource, void *new_limit, void *old_limit)
         target = find_task_by_pid((uint32_t)pid);
         if (!target)
             return -ESRCH;
+        /* Only the same user (real or effective UID) or root may inspect or
+         * change another process's resource limits. */
+        if (current->euid != 0 && target->uid != current->uid &&
+            target->euid != current->euid)
+            return -EPERM;
     }
 
     struct rlimit64_k nl;
@@ -3013,50 +3067,53 @@ int sys_reboot(uint32_t magic1, uint32_t magic2, uint32_t cmd, void *arg)
 int sys_setreuid(uint32_t ruid, uint32_t euid)
 {
     task_struct_t *t = current;
+    uint32_t nr = (ruid == 0xFFFFFFFFU) ? t->uid : ruid;
+    uint32_t ne = (euid == 0xFFFFFFFFU) ? t->euid : euid;
+    if (nr > 0xFFFFu || ne > 0xFFFFu)
+        return -EINVAL;
     if (t->euid != 0) {
-        if (ruid != 0xFFFFFFFFU && ruid != t->uid && ruid != t->euid &&
-            ruid != t->suid)
+        if (ruid != 0xFFFFFFFFU && ruid != t->uid && ruid != t->euid)
             return -EPERM;
-        if (euid != 0xFFFFFFFFU && euid != t->uid && euid != t->euid &&
-            euid != t->suid)
+        if (euid != 0xFFFFFFFFU && euid != t->uid && euid != t->suid)
             return -EPERM;
     }
-    if (ruid != 0xFFFFFFFFU) {
-        t->uid  = ruid;
-        if (euid == 0xFFFFFFFFU)
-            t->euid = ruid;
-    }
-    if (euid != 0xFFFFFFFFU)
-        t->euid = euid;
-    t->suid = t->euid;
+    t->uid = nr;
+    t->euid = ne;
+    t->fsuid = ne;
+    if (ruid != 0xFFFFFFFFU || euid != 0xFFFFFFFFU)
+        t->suid = ne;
     return 0;
 }
 
 int sys_setregid(uint32_t rgid, uint32_t egid)
 {
     task_struct_t *t = current;
-    if (t->egid != 0) {
-        if (rgid != 0xFFFFFFFFU && rgid != t->gid && rgid != t->egid &&
-            rgid != t->sgid)
+    uint32_t nr = (rgid == 0xFFFFFFFFU) ? t->gid : rgid;
+    uint32_t ne = (egid == 0xFFFFFFFFU) ? t->egid : egid;
+    if (nr > 0xFFFFu || ne > 0xFFFFu)
+        return -EINVAL;
+    if (t->euid != 0) {
+        if (rgid != 0xFFFFFFFFU && rgid != t->gid && rgid != t->egid)
             return -EPERM;
-        if (egid != 0xFFFFFFFFU && egid != t->gid && egid != t->egid &&
-            egid != t->sgid)
+        if (egid != 0xFFFFFFFFU && egid != t->gid && egid != t->sgid)
             return -EPERM;
     }
-    if (rgid != 0xFFFFFFFFU) {
-        t->gid  = rgid;
-        if (egid == 0xFFFFFFFFU)
-            t->egid = rgid;
-    }
-    if (egid != 0xFFFFFFFFU)
-        t->egid = egid;
-    t->sgid = t->egid;
+    t->gid = nr;
+    t->egid = ne;
+    t->fsgid = ne;
+    if (rgid != 0xFFFFFFFFU || egid != 0xFFFFFFFFU)
+        t->sgid = ne;
     return 0;
 }
 
 int sys_setresuid(uint32_t ruid, uint32_t euid, uint32_t suid)
 {
     task_struct_t *t = current;
+    uint32_t nr = (ruid == 0xFFFFFFFFU) ? t->uid : ruid;
+    uint32_t ne = (euid == 0xFFFFFFFFU) ? t->euid : euid;
+    uint32_t ns = (suid == 0xFFFFFFFFU) ? t->suid : suid;
+    if (nr > 0xFFFFu || ne > 0xFFFFu || ns > 0xFFFFu)
+        return -EINVAL;
     if (t->euid != 0) {
         if (ruid != 0xFFFFFFFFU && ruid != t->uid && ruid != t->euid &&
             ruid != t->suid)
@@ -3068,9 +3125,10 @@ int sys_setresuid(uint32_t ruid, uint32_t euid, uint32_t suid)
             suid != t->suid)
             return -EPERM;
     }
-    if (ruid != 0xFFFFFFFFU) t->uid  = ruid;
-    if (euid != 0xFFFFFFFFU) t->euid = euid;
-    if (suid != 0xFFFFFFFFU) t->suid = suid;
+    t->uid = nr;
+    t->euid = ne;
+    t->suid = ns;
+    t->fsuid = ne;
     return 0;
 }
 
@@ -3086,7 +3144,12 @@ int sys_getresuid(void *ruid, void *euid, void *suid)
 int sys_setresgid(uint32_t rgid, uint32_t egid, uint32_t sgid)
 {
     task_struct_t *t = current;
-    if (t->egid != 0) {
+    uint32_t nr = (rgid == 0xFFFFFFFFU) ? t->gid : rgid;
+    uint32_t ne = (egid == 0xFFFFFFFFU) ? t->egid : egid;
+    uint32_t ns = (sgid == 0xFFFFFFFFU) ? t->sgid : sgid;
+    if (nr > 0xFFFFu || ne > 0xFFFFu || ns > 0xFFFFu)
+        return -EINVAL;
+    if (t->euid != 0) {
         if (rgid != 0xFFFFFFFFU && rgid != t->gid && rgid != t->egid &&
             rgid != t->sgid)
             return -EPERM;
@@ -3097,9 +3160,10 @@ int sys_setresgid(uint32_t rgid, uint32_t egid, uint32_t sgid)
             sgid != t->sgid)
             return -EPERM;
     }
-    if (rgid != 0xFFFFFFFFU) t->gid  = rgid;
-    if (egid != 0xFFFFFFFFU) t->egid = egid;
-    if (sgid != 0xFFFFFFFFU) t->sgid = sgid;
+    t->gid = nr;
+    t->egid = ne;
+    t->sgid = ns;
+    t->fsgid = ne;
     return 0;
 }
 
@@ -3112,23 +3176,25 @@ int sys_getresgid(void *rgid, void *egid, void *sgid)
     return 0;
 }
 
+/* setfsuid/setfsgid: always return the previous filesystem ID; an
+ * unprivileged caller may only select one of its real/effective/saved IDs. */
 int sys_setfsuid(uint32_t uid)
 {
     uint32_t old = current->fsuid;
-    if (uid != current->uid && uid != current->euid &&
-        uid != current->suid && current->euid != 0)
-        return -EPERM;
-    current->fsuid = uid;
+    if (uid <= 0xFFFFu &&
+        (current->euid == 0 || uid == current->uid || uid == current->euid ||
+         uid == current->suid))
+        current->fsuid = uid;
     return (int)old;
 }
 
 int sys_setfsgid(uint32_t gid)
 {
     uint32_t old = current->fsgid;
-    if (gid != current->gid && gid != current->egid &&
-        gid != current->sgid && current->euid != 0)
-        return -EPERM;
-    current->fsgid = gid;
+    if (gid <= 0xFFFFu &&
+        (current->euid == 0 || gid == current->gid || gid == current->egid ||
+         gid == current->sgid))
+        current->fsgid = gid;
     return (int)old;
 }
 
@@ -3169,11 +3235,10 @@ int sys_setgroups(int size, void *user_list)
 
 int sys_chown_kernel(const char *path, uint32_t uid, uint32_t gid)
 {
-    if (current->euid != 0)
-        return -EPERM;
     int ruid = (uid == 0xFFFFFFFFU) ? -1 : (int)uid;
     int rgid = (gid == 0xFFFFFFFFU) ? -1 : (int)gid;
-    return fs_chown(path, ruid, rgid);
+    int r = fs_chown(path, ruid, rgid);
+    return r < 0 ? (r < -1 ? r : -EPERM) : 0;
 }
 
 int sys_chown(const char *user_path, uint32_t uid, uint32_t gid)
@@ -3195,11 +3260,10 @@ int sys_lchown(const char *user_path, uint32_t uid, uint32_t gid)
 
 int sys_fchown(int fd, uint32_t uid, uint32_t gid)
 {
-    if (current->euid != 0)
-        return -EPERM;
     int ruid = (uid == 0xFFFFFFFFU) ? -1 : (int)uid;
     int rgid = (gid == 0xFFFFFFFFU) ? -1 : (int)gid;
-    return fs_fchown(fd, ruid, rgid);
+    int r = fs_fchown(fd, ruid, rgid);
+    return r < 0 ? (r < -1 ? r : -EPERM) : 0;
 }
 
 /* ============================================================================
@@ -4023,6 +4087,8 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return rc < 0 ? rc : 0;
         }
         case SYS_KALLSYMS: {
+            if (current->euid != 0)
+                return -EPERM;
             char name[128];
             int r = copy_path_from_user((const char *)arg1, name, sizeof(name));
             if (r < 0)

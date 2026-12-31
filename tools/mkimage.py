@@ -287,10 +287,19 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
     # ---- root partition (ext2) ----
     root_size = PART2_SECTORS * SECTOR
     ext2 = Ext2Image(root_size, block_size=4096, inodes=4096)
-    for d in ("bin", "dev", "proc", "tmp", "etc", "boot", "root", "mnt"):
+    for d in ("bin", "dev", "proc", "tmp", "etc", "boot", "root", "mnt",
+              "home", "home/user"):
         ext2.mkdir(d, 0o755 if d not in ("tmp",) else 0o1777)
+    # Per-file mode/ownership policy (setuid helpers + secret files).
+    SPECIAL_MODES = {
+        "bin/su": 0o4755,
+        "bin/sudo": 0o4755,
+        "etc/shadow": 0o600,
+        "etc/sudoers": 0o440,
+    }
     for rel, data in _read_tree(crt_root):
-        ext2.add_file(rel, data, 0o755)
+        mode = SPECIAL_MODES.get(rel, 0o755 if (rel == "init" or rel.startswith("bin/")) else 0o644)
+        ext2.add_file(rel, data, mode)
     ext2_bytes = ext2.finalize()
     assert len(ext2_bytes) == root_size
 
