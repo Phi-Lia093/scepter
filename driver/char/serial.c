@@ -4,6 +4,7 @@
 
 #include "driver/char/serial.h"
 #include "driver/char/char.h"
+#include "driver/char/termios.h"
 #include "driver/pci/pci.h"
 #include "driver/acpi/acpi.h"
 #include "fs/devfs.h"
@@ -261,6 +262,98 @@ static int serial_write(int scnd_id, char c)
 /**
  * Character device operations
  */
+/* -------------------------------------------------------------------------
+ * Line configuration (baud, framing) and modem lines
+ * ------------------------------------------------------------------------- */
+
+static uint32_t serial_baud_for_code(uint32_t code)
+{
+    static const uint32_t tbl[16] = {
+        0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400,
+        4800, 9600, 19200, 38400
+    };
+    uint32_t v = code & 0x0F;
+    if (v < 16)
+        return tbl[v];
+    static const uint32_t ext[] = {
+        0, 57600, 115200, 230400, 460800, 500000, 576000, 921600,
+        1000000, 1152000, 1500000, 2000000, 3000000, 3500000, 4000000
+    };
+    uint32_t e = (code >> 12) & 0x0F;
+    if (e > 0 && e <= 14)
+        return ext[e];
+    return 0;
+}
+
+/* Program divisor latch and line control register from a POSIX c_cflag. */
+int serial_apply_termios(int port_id, uint32_t c_cflag)
+{
+    if (port_id < 0 || port_id >= serial_port_count)
+        return -1;
+    serial_port_t *port = &serial_ports[port_id];
+    if (!port->active || port->type == SERIAL_TYPE_MMIO)
+        return -1;
+    uint16_t base = port->io_port;
+    uint32_t baud = serial_baud_for_code(c_cflag & 0x100F);
+    if (baud == 0)
+        baud = 115200;
+    uint16_t div = (uint16_t)(115200u / baud);
+    if (div == 0)
+        div = 1;
+    uint8_t lcr = 0x03;                    /* 8N1 default */
+    uint32_t csize = c_cflag & CSIZE;
+    if (csize == CS5) lcr = 0x00;
+    else if (csize == CS6) lcr = 0x01;
+    else if (csize == CS7) lcr = 0x02;
+    else lcr = 0x03;
+    if (c_cflag & CSTOPB) lcr |= 0x04;
+    if (c_cflag & PARENB) {
+        lcr |= 0x08;
+        if (!(c_cflag & PARODD)) lcr |= 0x10;   /* even parity */
+    }
+    outb(base + SERIAL_LINE_CTRL, 0x80);   /* DLAB = 1 */
+    outb(base + SERIAL_DATA, (uint8_t)(div & 0xFF));
+    outb(base + SERIAL_INT_EN, (uint8_t)(div >> 8));
+    outb(base + SERIAL_LINE_CTRL, lcr);
+    return 0;
+}
+
+/* Modem control lines: update DTR/RTS; returns previous MCR. */
+int serial_set_modem(int port_id, int dtr, int rts)
+{
+    if (port_id < 0 || port_id >= serial_port_count)
+        return -1;
+    serial_port_t *port = &serial_ports[port_id];
+    if (!port->active || port->type == SERIAL_TYPE_MMIO)
+        return -1;
+    uint8_t mcr = 0x08;                    /* OUT2 */
+    if (dtr) mcr |= 0x01;
+    if (rts) mcr |= 0x02;
+    outb(port->io_port + SERIAL_MODEM_CTRL, mcr);
+    return mcr;
+}
+
+int serial_get_modem(int port_id, int *dtr, int *rts)
+{
+    if (port_id < 0 || port_id >= serial_port_count)
+        return -1;
+    serial_port_t *port = &serial_ports[port_id];
+    if (!port->active || port->type == SERIAL_TYPE_MMIO)
+        return -1;
+    uint8_t mcr = inb(port->io_port + SERIAL_MODEM_CTRL);
+    if (dtr) *dtr = (mcr & 0x01) != 0;
+    if (rts) *rts = (mcr & 0x02) != 0;
+    uint8_t msr = inb(port->io_port + SERIAL_MODEM_STATUS);
+    int bits = 0;
+    if (mcr & 0x01) bits |= TIOCM_DTR;
+    if (mcr & 0x02) bits |= TIOCM_RTS;
+    if (msr & 0x10) bits |= TIOCM_CTS;
+    if (msr & 0x20) bits |= TIOCM_DSR;
+    if (msr & 0x40) bits |= TIOCM_RI;
+    if (msr & 0x80) bits |= TIOCM_CD;
+    return bits;
+}
+
 static char_ops_t serial_ops = {
     .read  = serial_read,
     .write = serial_write,

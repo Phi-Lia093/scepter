@@ -28,7 +28,18 @@ typedef struct {
                        uint8_t fg, uint8_t bg);      /* draw one cell        */
     void (*set_cursor)(int col, int row);            /* position the cursor  */
     void (*cursor_enable)(int on);                   /* optional: show/hide  */
+    /* Optional extended cell writer: flags = TTY_STYLE_* bits.  When NULL,
+     * write_cell is used and only fg/bg colours are represented. */
+    void (*write_attr)(int col, int row, char c, uint8_t fg, uint8_t bg,
+                       uint8_t flags);
 } tty_backend_t;
+
+/* Cell style flags (text attributes beyond the 16 VGA colours). */
+#define TTY_STYLE_BOLD      0x01
+#define TTY_STYLE_DIM       0x02
+#define TTY_STYLE_UNDERLINE 0x04
+#define TTY_STYLE_ITALIC    0x08
+#define TTY_STYLE_BLINK     0x10
 
 /* Attach an output backend (replaces any previous one).  Grid dimensions are
  * taken from the backend. */

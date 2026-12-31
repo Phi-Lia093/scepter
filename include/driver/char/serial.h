@@ -77,4 +77,12 @@ void serial_tty_tick(void);     /* called from the PIT tick */
  */
 serial_port_t* serial_get_port(int port_id);
 
+/* Program UART baud/framing from a c_cflag (baud codes B0..B4000000 from
+ * <termios.h>, CS5..CS8, CSTOPB, PARENB/PARODD).  Returns 0 on success. */
+int serial_apply_termios(int port_id, uint32_t c_cflag);
+/* Set DTR/RTS modem lines; returns the MCR value. */
+int serial_set_modem(int port_id, int dtr, int rts);
+/* Read DTR/RTS state and MSR modem-status inputs as a TIOCM_* bitmask. */
+int serial_get_modem(int port_id, int *dtr, int *rts);
+
 #endif /* SERIAL_H */

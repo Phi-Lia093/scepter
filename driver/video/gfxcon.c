@@ -29,6 +29,7 @@ typedef struct {
     uint8_t ch;
     uint8_t fg;
     uint8_t bg;
+    uint8_t style;      /* TTY_STYLE_* attribute bits */
 } gfxcon_cell_t;
 
 static struct {
@@ -41,6 +42,7 @@ static struct {
     int cursor_on;
     int cursor_enabled; /* software cursor allowed (DECTCEM) */
     int blink_hidden;   /* blink phase: cursor temporarily hidden */
+    int blink_on;       /* 500 ms phase for blinking text attributes */
 } gfxcon;
 
 /* Render one cell; the software cursor (inverted colours) is drawn when the
@@ -54,18 +56,41 @@ static void gfxcon_render_cell(int col, int row)
     int show_cursor = gfxcon.cursor_on && gfxcon.cursor_enabled &&
                       !gfxcon.blink_hidden && gfxcon.cur_col == col &&
                       gfxcon.cur_row == row;
+    uint8_t style = cell->style;
+    uint8_t fg_idx = cell->fg & 0x0F;
+    uint8_t bg_idx = cell->bg & 0x0F;
 
-    uint32_t fg = gfxcon_palette[cell->fg & 0x0F];
-    uint32_t bg = gfxcon_palette[cell->bg & 0x0F];
+    /* bold: brighten a non-bright foreground colour */
+    if ((style & TTY_STYLE_BOLD) && fg_idx < 8)
+        fg_idx |= 8;
+    /* dim (faint): darken a bright foreground colour */
+    if (style & TTY_STYLE_DIM)
+        fg_idx &= 7;
+    /* blinking text: hide the glyph's foreground pixels during off phase */
+    int text_visible = !((style & TTY_STYLE_BLINK) && !gfxcon.blink_on);
+
+    uint32_t fg = gfxcon_palette[fg_idx];
+    uint32_t bg = gfxcon_palette[bg_idx];
     if (show_cursor) {
         uint32_t tmp = fg; fg = bg; bg = tmp;
     }
 
     for (int y = 0; y < FONT_H; y++) {
         uint8_t line = glyph[y];
-        for (int x = 0; x < FONT_W; x++)
-            fb_put_pixel(gfxcon.fb, x0 + x, y0 + y,
-                         (line & (0x80 >> x)) ? fg : bg);
+        /* italic: skew the glyph rows progressively to the right */
+        int skew = (style & TTY_STYLE_ITALIC) ? ((FONT_H - 1 - y) / 5) : 0;
+        for (int x = 0; x < FONT_W; x++) {
+            int lit = text_visible && (line & (0x80 >> x)) != 0;
+            if (style & TTY_STYLE_UNDERLINE) {
+                if (y >= FONT_H - 2)
+                    lit = text_visible;
+            }
+            int px = x + skew;
+            if (px < FONT_W)
+                fb_put_pixel(gfxcon.fb, x0 + px, y0 + y, lit ? fg : bg);
+            else
+                fb_put_pixel(gfxcon.fb, x0 + x, y0 + y, bg);
+        }
     }
 }
 
@@ -73,14 +98,22 @@ static void gfxcon_render_cell(int col, int row)
  * tty backend callbacks
  * ------------------------------------------------------------------------- */
 
-static void gfxcon_backend_write_cell(int col, int row, char c, uint8_t fg, uint8_t bg)
+static void gfxcon_backend_write_cell_attr(int col, int row, char c,
+                                           uint8_t fg, uint8_t bg,
+                                           uint8_t flags)
 {
     if (col < 0 || col >= gfxcon.cols || row < 0 || row >= gfxcon.rows)
         return;
     gfxcon.cells[row][col].ch = (uint8_t)c;
     gfxcon.cells[row][col].fg = fg;
     gfxcon.cells[row][col].bg = bg;
+    gfxcon.cells[row][col].style = flags;
     gfxcon_render_cell(col, row);
+}
+
+static void gfxcon_backend_write_cell(int col, int row, char c, uint8_t fg, uint8_t bg)
+{
+    gfxcon_backend_write_cell_attr(col, row, c, fg, bg, 0);
 }
 
 
@@ -91,6 +124,7 @@ static void gfxcon_backend_clear(void)
             gfxcon.cells[r][c].ch = ' ';
             gfxcon.cells[r][c].fg = 7;   /* light grey on black */
             gfxcon.cells[r][c].bg = 0;
+            gfxcon.cells[r][c].style = 0;
         }
     }
     fb_fill_rect(gfxcon.fb, 0, 0, (int)gfxcon.fb->width, (int)gfxcon.fb->height, 0);
@@ -117,6 +151,7 @@ static void gfxcon_backend_scroll(void)
         gfxcon.cells[gfxcon.rows - 1][c].ch = ' ';
         gfxcon.cells[gfxcon.rows - 1][c].fg = 7;
         gfxcon.cells[gfxcon.rows - 1][c].bg = 0;
+        gfxcon.cells[gfxcon.rows - 1][c].style = 0;
     }
 
     fb_scroll_lines(gfxcon.fb, FONT_H);
@@ -169,6 +204,19 @@ void gfxcon_cursor_tick(void)
     phase++;
     if ((phase % 50) == 0) {   /* 50 ticks at 100 Hz = 500 ms half-period */
         gfxcon.blink_hidden = !gfxcon.blink_hidden;
+        gfxcon.blink_on = !gfxcon.blink_on;
+        if (gfxcon.blink_on) {
+            /* text blinking phase toggles: repaint all cells with blink style */
+            for (int r = 0; r < gfxcon.rows; r++)
+                for (int c = 0; c < gfxcon.cols; c++)
+                    if (gfxcon.cells[r][c].style & TTY_STYLE_BLINK)
+                        gfxcon_render_cell(c, r);
+        } else {
+            for (int r = 0; r < gfxcon.rows; r++)
+                for (int c = 0; c < gfxcon.cols; c++)
+                    if (gfxcon.cells[r][c].style & TTY_STYLE_BLINK)
+                        gfxcon_render_cell(c, r);
+        }
         gfxcon_render_cell(gfxcon.cur_col, gfxcon.cur_row);
     }
 }
@@ -190,6 +238,7 @@ void gfxcon_init(const fb_info_t *fb)
     gfxcon.cursor_on = 1;
     gfxcon.cursor_enabled = 1;
     gfxcon.blink_hidden = 0;
+    gfxcon.blink_on = 1;
     gfxcon_render_cell(0, 0);
 }
 
@@ -250,6 +299,7 @@ void gfxcon_fill_tty_backend(tty_backend_t *be)
     be->write_cell = gfxcon_backend_write_cell;
     be->set_cursor = gfxcon_backend_set_cursor;
     be->cursor_enable = gfxcon_backend_cursor_enable;
+    be->write_attr = gfxcon_backend_write_cell_attr;
 }
 
 void gfxcon_import_textbuf(const uint16_t *buf, int w, int h,
@@ -268,6 +318,7 @@ void gfxcon_import_textbuf(const uint16_t *buf, int w, int h,
             gfxcon.cells[r][c].ch = (uint8_t)(cell & 0xFF);
             gfxcon.cells[r][c].fg = (uint8_t)((cell >> 8) & 0x0F);
             gfxcon.cells[r][c].bg = (uint8_t)((cell >> 12) & 0x0F);
+            gfxcon.cells[r][c].style = 0;
         }
     }
     for (int r = 0; r < gfxcon.rows; r++)

@@ -87,3 +87,36 @@ Cursor blink: `gfxcon_cursor_tick` is called from `timer_tick` (100 Hz); it
 toggles the software cursor every 50 ticks (500 ms) on the graphics console.
 Verified by two QEMU screendumps 0.25 s apart showing a 384-byte (8x16x3)
 cursor-cell difference.
+
+
+### Remaining terminal features (2026-12-31, second pass)
+
+- Extended SGR attributes: bold (brighten fg), faint/dim (`2`, darken fg),
+  italic (`3`, skewed glyph rows), underline (`4`, bottom two scanlines),
+  blink (`5/6`, 500 ms on/off phase from the timer tick), reverse (`7`);
+  resets `22/23/24/25/27` and default colours `39/49`.  The graphics console
+  keeps a per-cell style byte alongside the VGA character/attribute cell;
+  the VGA text backend ignores style bits it cannot represent in text cells.
+- Alternate screen buffers (`CSI ?47 h/l`, `?1047 h/l` (clear on enter),
+  `?1049 h/l` (save/restore cursor + clear alt on enter)); switching swaps
+  cell and style buffers and repaints; `?1048` saves/restores the cursor.
+- DCH/ICH (CSI P / @) now move both characters and style attributes and
+  immediately redraw the affected row on the active VT; ECH/erase helpers
+  draw directly too.
+- Scroll regions work in the VT cell model and are mirrored to the graphics
+  console: scrolling only moves rows inside the DECSTBM region and redraws
+  exactly those rows (no stale software-scroll on gfxcon).  Newline at the
+  bottom margin scrolls the active region.
+- Legacy `TCGETA/TCSETA/TCSETAW/TCSETAF` (struct `kernel_termio`, 8 control
+  chars mapped to VINTR/VQUIT/VERASE/VKILL/VEOF/VEOL/VMIN/VTIME) in both the
+  virtual tty and serial ttys.
+- Serial line programming from `c_cflag`: baud code (B0..B4000000) programs
+  the 16550 divisor latch; CS5-8, CSTOPB, PARENB/PARODD program the LCR;
+  TIOCMGET/TIOCMSET/TIOCMBIS/TIOCMBIC drive/read real UART MCR/MSR lines
+  (DTR, RTS, CTS, DSR, RI, DCD) on serial ttys (virtual ttys accept the
+  modem ioctls as no-ops).
+- Userland tests: tests/user/ttytest.c (TCGETA/TCSETA/TCSETAW/F, FIONREAD,
+  TIOCMGET DTR/RTS, B9600 baud round-trip over the serial shell) passes;
+  tests/user/ansitest.c exercises bold/dim/italic/underline/blink, DCH/ICH,
+  scroll region, alt screen, DSR/DA and cursor visibility on /dev/tty1 with
+  a screendump showing the styled colours.

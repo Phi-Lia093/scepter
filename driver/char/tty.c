@@ -46,7 +46,17 @@ typedef struct {
     int      param_count;
     int      current_param;
     uint8_t  bold;
+    uint8_t  dim;           /* SGR 2 faint */
+    uint8_t  underline;     /* SGR 4 underline */
+    uint8_t  italic;        /* SGR 3 italic */
+    uint8_t  blink;         /* SGR 5/6 blink */
     uint8_t  reverse;       /* SGR 7: swap fg/bg on output */
+    uint8_t *styles;        /* per-cell TTY_STYLE_* flags (cols*rows) */
+    uint16_t *alt_cells;    /* alternate screen buffer (?47/?1047/?1049) */
+    uint8_t  *alt_styles;
+    int       alt_active;
+    uint8_t  alt_saved_col, alt_saved_row;
+    uint8_t  alt_saved_valid;
     uint8_t  out_stopped;   /* IXON: output paused by VSTOP (^S) */
     uint8_t  cursor_visible;/* DECTCEM (CSI ?25 h/l) */
     uint8_t  saved_valid;
@@ -86,6 +96,10 @@ extern int copy_to_user(void *user_dst, const void *kernel_src, size_t n);
 extern int send_signal_group(int pgid, int signum);
 
 static void vt_clear(vt_t *v);
+static void vt_scroll_up(vt_t *v, int top, int bottom, int count);
+static void vt_scroll_down(vt_t *v, int top, int bottom, int count);
+static void vt_draw_cell(vt_t *v, int col, int row);
+static void vt_redraw_all(vt_t *v);
 static void vt_putchar(vt_t *v, char c);
 static void vt_puts_v(vt_t *v, const char *s);
 static void vt_update_cursor(vt_t *v);
@@ -102,22 +116,57 @@ static vt_t *vt_from_scnd(int scnd_id)
     return &vts[scnd_id];
 }
 
+static uint8_t vt_style_bits(const vt_t *v)
+{
+    uint8_t f = 0;
+    if (v->bold) f |= TTY_STYLE_BOLD;
+    if (v->dim) f |= TTY_STYLE_DIM;
+    if (v->underline) f |= TTY_STYLE_UNDERLINE;
+    if (v->italic) f |= TTY_STYLE_ITALIC;
+    if (v->blink) f |= TTY_STYLE_BLINK;
+    return f;
+}
+
+static uint16_t vt_pack_cell(char c, uint8_t fg, uint8_t bg)
+{
+    return (uint16_t)((uint8_t)c |
+        (uint16_t)(((fg & 0x0F) | ((bg & 0x0F) << 4)) << 8));
+}
+
 static void vt_resize(vt_t *v, int cols, int rows)
 {
     if (cols <= 0) cols = 80;
     if (rows <= 0) rows = 25;
     int total = cols * rows;
-    uint16_t *cells = (uint16_t *)kalloc((size_t)total * sizeof(uint16_t));
-    if (!cells)
+    uint16_t *main_cells = (uint16_t *)kalloc((size_t)total * sizeof(uint16_t));
+    uint8_t  *main_styles = (uint8_t *)kalloc((size_t)total);
+    uint16_t *alt_cells = (uint16_t *)kalloc((size_t)total * sizeof(uint16_t));
+    uint8_t  *alt_styles = (uint8_t *)kalloc((size_t)total);
+    if (!main_cells || !main_styles || !alt_cells || !alt_styles) {
+        if (main_cells) kfree(main_cells);
+        if (main_styles) kfree(main_styles);
+        if (alt_cells) kfree(alt_cells);
+        if (alt_styles) kfree(alt_styles);
         return;
+    }
     uint8_t fg = v ? (uint8_t)v->fg : (uint8_t)TTY_WHITE;
     uint8_t bg = v ? (uint8_t)v->bg : (uint8_t)TTY_BLACK;
-    uint16_t blank = (uint16_t)(fg | (bg << 4) | (0x07 << 8));
-    for (int i = 0; i < total; i++)
-        cells[i] = blank;
-    if (v->cells)
-        kfree(v->cells);
-    v->cells = cells;
+    uint16_t blank = vt_pack_cell(' ', fg, bg);
+    for (int i = 0; i < total; i++) {
+        main_cells[i] = blank; main_styles[i] = 0;
+        alt_cells[i] = blank;  alt_styles[i] = 0;
+    }
+    if (v->cells) kfree(v->cells);
+    if (v->styles) kfree(v->styles);
+    if (v->alt_cells) kfree(v->alt_cells);
+    if (v->alt_styles) kfree(v->alt_styles);
+    if (v->alt_active) {
+        v->cells = alt_cells; v->styles = alt_styles;
+        v->alt_cells = main_cells; v->alt_styles = main_styles;
+    } else {
+        v->cells = main_cells; v->styles = main_styles;
+        v->alt_cells = alt_cells; v->alt_styles = alt_styles;
+    }
     v->cols = cols;
     v->rows = rows;
     v->top_margin = 0;
@@ -126,19 +175,57 @@ static void vt_resize(vt_t *v, int cols, int rows)
     if (v->row >= rows) v->row = rows - 1;
 }
 
-static void vt_write_cell(vt_t *v, int col, int row, char c, uint8_t fg, uint8_t bg)
+/* Write one cell to the VT buffer; fg/bg are effective values (reverse
+ * already applied by the caller); `style` is the TTY_STYLE_* flags. */
+static void vt_store_cell(vt_t *v, int col, int row, char c, uint8_t fg,
+                          uint8_t bg, uint8_t style)
 {
     if (col < 0 || row < 0 || col >= v->cols || row >= v->rows || !v->cells)
         return;
-    if (v->reverse) {
-        uint8_t t = fg; fg = bg; bg = t;
+    int idx = row * v->cols + col;
+    v->cells[idx] = vt_pack_cell(c, fg, bg);
+    if (v->styles)
+        v->styles[idx] = style;
+}
+
+/* Draw one already-stored cell to the hardware backend. */
+static void vt_draw_cell(vt_t *v, int col, int row)
+{
+    if (vt_count <= 0 || v != &vts[active_vt] || !tty_be_ready || !v->cells)
+        return;
+    int idx = row * v->cols + col;
+    uint16_t cell = v->cells[idx];
+    uint8_t attr = (uint8_t)(cell >> 8);
+    uint8_t fg = attr & 0x0F, bg = (attr >> 4) & 0x0F;
+    uint8_t style = v->styles ? v->styles[idx] : 0;
+    if (tty_be.write_attr)
+        tty_be.write_attr(col, row, (char)(cell & 0xFF), fg, bg, style);
+    else
+        tty_be.write_cell(col, row, (char)(cell & 0xFF), fg, bg);
+}
+
+/* Repaint the whole visible VT buffer to the backend (no clear). */
+static void vt_redraw_all(vt_t *v)
+{
+    if (vt_count <= 0 || v != &vts[active_vt] || !tty_be_ready)
+        return;
+    for (int r = 0; r < v->rows; r++)
+        for (int c = 0; c < v->cols; c++)
+            vt_draw_cell(v, c, r);
+}
+
+static void vt_write_cell(vt_t *v, int col, int row, char c, uint8_t fg, uint8_t bg)
+{
+    uint8_t eff_fg = fg, eff_bg = bg;
+    if (v->reverse) { eff_fg = bg; eff_bg = fg; }
+    uint8_t style = vt_style_bits(v);
+    vt_store_cell(v, col, row, c, eff_fg, eff_bg, style);
+    if (vt_count > 0 && v == &vts[active_vt] && tty_be_ready) {
+        if (tty_be.write_attr)
+            tty_be.write_attr(col, row, c, eff_fg, eff_bg, style);
+        else
+            tty_be.write_cell(col, row, c, eff_fg, eff_bg);
     }
-    /* Low byte = character, high byte = VGA attribute: bits 0-3 foreground,
-     * bits 4-7 background (matches the hardware text buffer and gfxcon). */
-    v->cells[row * v->cols + col] =
-        (uint16_t)((uint8_t)c | (uint16_t)(((fg & 0x0F) | ((bg & 0x0F) << 4)) << 8));
-    if (vt_count > 0 && v == &vts[active_vt] && tty_be_ready)
-        tty_be.write_cell(col, row, c, fg, bg);
 }
 
 static void vt_update_cursor(vt_t *v)
@@ -164,9 +251,13 @@ static void vt_clear(vt_t *v)
     extern int kernel_vga_enabled;
     kernel_vga_enabled = 0;
     if (v->cells) {
-        uint16_t blank = (uint16_t)(' ' | (uint16_t)(((v->fg & 0x0F) | ((v->bg & 0x0F) << 4)) << 8));
-        for (int i = 0; i < v->cols * v->rows; i++)
+        uint8_t fg = (uint8_t)v->fg, bg = (uint8_t)v->bg;
+        if (v->reverse) { uint8_t t = fg; fg = bg; bg = t; }
+        uint16_t blank = vt_pack_cell(' ', fg, bg);
+        for (int i = 0; i < v->cols * v->rows; i++) {
             v->cells[i] = blank;
+            if (v->styles) v->styles[i] = 0;
+        }
     }
     vt_clear_hw(v);
     v->col = 0;
@@ -177,20 +268,12 @@ static void vt_clear(vt_t *v)
 static void vt_newline(vt_t *v)
 {
     v->col = 0;
-    v->row++;
-    if (v->row >= v->rows) {
-        if (tty_be_ready && v == &vts[active_vt])
-            tty_be.scroll();
-        if (v->cells && v->cols > 0 && v->rows > 1) {
-            int stride = v->cols * (int)sizeof(uint16_t);
-            memmove(v->cells, v->cells + v->cols,
-                    (size_t)stride * (size_t)(v->rows - 1));
-            uint16_t blank = (uint16_t)(' ' | (uint16_t)(((v->fg & 0x0F) | ((v->bg & 0x0F) << 4)) << 8));
-            for (int i = 0; i < v->cols; i++)
-                v->cells[(v->rows - 1) * v->cols + i] = blank;
-        }
-        v->row = v->rows - 1;
+    if (v->row < v->bottom_margin) {
+        v->row++;
+        return;
     }
+    /* At the bottom margin: scroll only the active scroll region. */
+    vt_scroll_up(v, v->top_margin, v->bottom_margin, 1);
 }
 
 /* Queue bytes into the VT's input side (terminal replies to DSR/DA). */
@@ -217,48 +300,80 @@ static uint16_t vt_blank_cell(vt_t *v)
     return (uint16_t)(' ' | (uint16_t)((fg & 0x0F) | ((bg & 0x0F) << 4)) << 8);
 }
 
+static uint8_t vt_blank_style(vt_t *v)
+{
+    return (uint8_t)(vt_style_bits(v) & (TTY_STYLE_BOLD | TTY_STYLE_DIM |
+                     TTY_STYLE_UNDERLINE | TTY_STYLE_ITALIC |
+                     TTY_STYLE_BLINK));
+}
+
+/* Scroll rows [top..bottom] up by `count` (blank rows at bottom); redraw the
+ * affected rows on the active VT. */
 static void vt_scroll_up(vt_t *v, int top, int bottom, int count)
 {
     if (count <= 0 || !v->cells)
         return;
+    if (top < 0) top = 0;
+    if (bottom >= v->rows) bottom = v->rows - 1;
+    if (top >= bottom)
+        return;
     if (count > bottom - top + 1)
         count = bottom - top + 1;
-    for (int r = top; r + count <= bottom; r++)
+    for (int r = top; r + count <= bottom; r++) {
         memcpy(&v->cells[r * v->cols], &v->cells[(r + count) * v->cols],
                (size_t)v->cols * sizeof(uint16_t));
-    for (int r = bottom - count + 1; r <= bottom; r++)
-        for (int c = 0; c < v->cols; c++)
-            v->cells[r * v->cols + c] = vt_blank_cell(v);
-    if (tty_be_ready && v == &vts[active_vt]) {
-        tty_be.clear();
-        for (int r = 0; r < v->rows; r++)
-            for (int c = 0; c < v->cols; c++) {
-                uint16_t cell = v->cells[r * v->cols + c];
-                uint8_t attr = (uint8_t)(cell >> 8);
-                tty_be.write_cell(c, r, (char)(cell & 0xFF), attr & 0x0F, (attr >> 4) & 0x0F);
-            }
+        if (v->styles)
+            memcpy(&v->styles[r * v->cols], &v->styles[(r + count) * v->cols],
+                   (size_t)v->cols);
     }
+    for (int r = bottom - count + 1; r <= bottom; r++)
+        for (int c = 0; c < v->cols; c++) {
+            v->cells[r * v->cols + c] = vt_blank_cell(v);
+            if (v->styles) v->styles[r * v->cols + c] = vt_blank_style(v);
+        }
+    if (v == &vts[active_vt] && tty_be_ready)
+        for (int r = top; r <= bottom; r++)
+            for (int c = 0; c < v->cols; c++)
+                vt_draw_cell(v, c, r);
 }
 
 static void vt_scroll_down(vt_t *v, int top, int bottom, int count)
 {
     if (count <= 0 || !v->cells)
         return;
+    if (top < 0) top = 0;
+    if (bottom >= v->rows) bottom = v->rows - 1;
+    if (top >= bottom)
+        return;
     if (count > bottom - top + 1)
         count = bottom - top + 1;
-    for (int r = bottom; r - count >= top; r--)
+    for (int r = bottom; r - count >= top; r--) {
         memcpy(&v->cells[r * v->cols], &v->cells[(r - count) * v->cols],
                (size_t)v->cols * sizeof(uint16_t));
+        if (v->styles)
+            memcpy(&v->styles[r * v->cols], &v->styles[(r - count) * v->cols],
+                   (size_t)v->cols);
+    }
     for (int r = top; r < top + count; r++)
-        for (int c = 0; c < v->cols; c++)
+        for (int c = 0; c < v->cols; c++) {
             v->cells[r * v->cols + c] = vt_blank_cell(v);
+            if (v->styles) v->styles[r * v->cols + c] = vt_blank_style(v);
+        }
+    if (v == &vts[active_vt] && tty_be_ready)
+        for (int r = top; r <= bottom; r++)
+            for (int c = 0; c < v->cols; c++)
+                vt_draw_cell(v, c, r);
 }
 
 static void vt_erase_cell(vt_t *v, int col, int row, int count)
 {
+    uint8_t fg = (uint8_t)v->fg, bg = (uint8_t)v->bg;
+    if (v->reverse) { uint8_t t = fg; fg = bg; bg = t; }
+    uint8_t style = vt_blank_style(v);
     for (int i = 0; i < count && col + i < v->cols; i++) {
-        uint8_t fg = (uint8_t)v->fg, bg = (uint8_t)v->bg;
-        vt_write_cell(v, col + i, row, ' ', fg, bg);
+        vt_store_cell(v, col + i, row, ' ', fg, bg, style);
+        if (v == &vts[active_vt] && tty_be_ready)
+            vt_draw_cell(v, col + i, row);
     }
 }
 
@@ -339,24 +454,44 @@ static void vt_execute_csi(vt_t *v, char command)
         break;
     case 'P':   /* DCH delete characters */
         n = param_or(v, 0, 1);
-        if (v->cells) {
+        if (v->cells && v->row < v->rows) {
+            uint16_t blank_cell = vt_blank_cell(v);
+            uint8_t blank_style = vt_blank_style(v);
+            int row = v->row;
             for (int c = v->col; c < v->cols; c++) {
-                if (c + n < v->cols)
-                    v->cells[v->row * v->cols + c] = v->cells[v->row * v->cols + c + n];
-                else
-                    v->cells[v->row * v->cols + c] = vt_blank_cell(v);
+                if (c + n < v->cols) {
+                    v->cells[row * v->cols + c] = v->cells[row * v->cols + c + n];
+                    if (v->styles)
+                        v->styles[row * v->cols + c] = v->styles[row * v->cols + c + n];
+                } else {
+                    v->cells[row * v->cols + c] = blank_cell;
+                    if (v->styles) v->styles[row * v->cols + c] = blank_style;
+                }
             }
+            if (v == &vts[active_vt] && tty_be_ready)
+                for (int c = v->col; c < v->cols; c++)
+                    vt_draw_cell(v, c, row);
         }
         break;
     case '@':   /* ICH insert characters */
         n = param_or(v, 0, 1);
-        if (v->cells) {
+        if (v->cells && v->row < v->rows) {
+            uint16_t blank_cell = vt_blank_cell(v);
+            uint8_t blank_style = vt_blank_style(v);
+            int row = v->row;
             for (int c = v->cols - 1; c >= v->col; c--) {
-                if (c - n >= v->col)
-                    v->cells[v->row * v->cols + c] = v->cells[v->row * v->cols + c - n];
-                else
-                    v->cells[v->row * v->cols + c] = vt_blank_cell(v);
+                if (c - n >= v->col) {
+                    v->cells[row * v->cols + c] = v->cells[row * v->cols + c - n];
+                    if (v->styles)
+                        v->styles[row * v->cols + c] = v->styles[row * v->cols + c - n];
+                } else {
+                    v->cells[row * v->cols + c] = blank_cell;
+                    if (v->styles) v->styles[row * v->cols + c] = blank_style;
+                }
             }
+            if (v == &vts[active_vt] && tty_be_ready)
+                for (int c = v->col; c < v->cols; c++)
+                    vt_draw_cell(v, c, row);
         }
         break;
     case 'X':   /* ECH erase chars */
@@ -422,8 +557,55 @@ static void vt_execute_csi(vt_t *v, char command)
                 int mode = v->params[i];
                 if (mode == 25) {                 /* DECTCEM show/hide cursor */
                     v->cursor_visible = (command == 'h');
-                } else if (mode == 1049 || mode == 47 || mode == 1047) {
-                    if (command == 'h') { vt_clear(v); }
+                } else if (mode == 47 || mode == 1047 || mode == 1049) {
+                    int enter = (command == 'h');
+                    if (mode == 1049) {
+                        if (enter) {
+                            /* save main-screen cursor, switch to blank alt */
+                            v->alt_saved_col = v->col;
+                            v->alt_saved_row = v->row;
+                            v->alt_saved_valid = 1;
+                            if (!v->alt_active) {
+                                uint16_t *tc = v->cells; v->cells = v->alt_cells; v->alt_cells = tc;
+                                uint8_t *ts = v->styles; v->styles = v->alt_styles; v->alt_styles = ts;
+                                v->alt_active = 1;
+                                vt_clear(v);
+                            }
+                            v->top_margin = 0; v->bottom_margin = v->rows - 1;
+                            v->row = 0; v->col = 0;
+                        } else if (v->alt_active) {
+                            uint16_t *tc = v->cells; v->cells = v->alt_cells; v->alt_cells = tc;
+                            uint8_t *ts = v->styles; v->styles = v->alt_styles; v->alt_styles = ts;
+                            v->alt_active = 0;
+                            if (v->alt_saved_valid) {
+                                v->col = v->alt_saved_col; v->row = v->alt_saved_row;
+                            }
+                            v->top_margin = 0; v->bottom_margin = v->rows - 1;
+                            vt_clear_hw(v);
+                            vt_redraw_all(v);
+                        }
+                    } else if (mode == 47 || mode == 1047) {
+                        if (enter && !v->alt_active) {
+                            uint16_t *tc = v->cells; v->cells = v->alt_cells; v->alt_cells = tc;
+                            uint8_t *ts = v->styles; v->styles = v->alt_styles; v->alt_styles = ts;
+                            v->alt_active = 1;
+                            if (mode == 1047) vt_clear(v);
+                            else vt_clear_hw(v), vt_redraw_all(v);
+                        } else if (!enter && v->alt_active) {
+                            uint16_t *tc = v->cells; v->cells = v->alt_cells; v->alt_cells = tc;
+                            uint8_t *ts = v->styles; v->styles = v->alt_styles; v->alt_styles = ts;
+                            v->alt_active = 0;
+                            vt_clear_hw(v);
+                            vt_redraw_all(v);
+                        }
+                    }
+                } else if (mode == 1048) {
+                    if (command == 'h') {
+                        v->alt_saved_col = v->col; v->alt_saved_row = v->row;
+                        v->alt_saved_valid = 1;
+                    } else if (v->alt_saved_valid) {
+                        v->col = v->alt_saved_col; v->row = v->alt_saved_row;
+                    }
                 } else if (mode == 7) {
                     /* DECAWM auto-wrap: not tracked separately; always on */
                 }
@@ -439,14 +621,27 @@ static void vt_execute_csi(vt_t *v, char command)
             static const uint8_t ansi_to_vga[] = {0,4,2,6,1,5,3,7};
             if (param == 0) {
                 v->fg = TTY_WHITE; v->bg = TTY_BLACK; v->bold = 0; v->reverse = 0;
+                v->dim = 0; v->italic = 0; v->underline = 0; v->blink = 0;
             } else if (param == 1) {
-                v->bold = 1;
+                v->bold = 1; v->dim = 0;
             } else if (param == 2) {
-                v->bold = 0;          /* faint: treat as normal intensity */
+                v->dim = 1; v->bold = 0;
+            } else if (param == 3) {
+                v->italic = 1;
+            } else if (param == 4) {
+                v->underline = 1;
+            } else if (param == 5 || param == 6) {
+                v->blink = 1;
             } else if (param == 7) {
                 v->reverse = 1;
             } else if (param == 22) {
-                v->bold = 0;
+                v->bold = 0; v->dim = 0;
+            } else if (param == 23) {
+                v->italic = 0;
+            } else if (param == 24) {
+                v->underline = 0;
+            } else if (param == 25) {
+                v->blink = 0;
             } else if (param == 27) {
                 v->reverse = 0;
             } else if (param == 39) {
@@ -888,6 +1083,38 @@ static int tty_write_cb(int scnd_id, char c)
     return 0;
 }
 
+/* Convert kernel termios <-> legacy termio (4.3BSD-style). */
+static void termios_to_termio(const struct kernel_termios *t,
+                              struct kernel_termio *to)
+{
+    static const uint8_t idx[TERMIO_NCC] = {
+        VINTR, VQUIT, VERASE, VKILL, VEOF, VEOL, VMIN, VTIME
+    };
+    to->c_iflag = (uint16_t)t->c_iflag;
+    to->c_oflag = (uint16_t)t->c_oflag;
+    to->c_cflag = (uint16_t)t->c_cflag;
+    to->c_lflag = (uint16_t)t->c_lflag;
+    to->c_line  = t->c_line;
+    for (int i = 0; i < TERMIO_NCC; i++)
+        to->c_cc[i] = t->c_cc[idx[i]];
+}
+
+static void termio_to_termios(struct kernel_termios *t,
+                              const struct kernel_termio *to)
+{
+    static const uint8_t idx[TERMIO_NCC] = {
+        VINTR, VQUIT, VERASE, VKILL, VEOF, VEOL, VMIN, VTIME
+    };
+    t->c_iflag = to->c_iflag;
+    t->c_oflag = to->c_oflag;
+    t->c_cflag = to->c_cflag;
+    t->c_lflag = to->c_lflag;
+    t->c_line  = to->c_line;
+    /* Preserve the modern c_cc entries not covered by termio. */
+    for (int i = 0; i < TERMIO_NCC; i++)
+        t->c_cc[idx[i]] = to->c_cc[i];
+}
+
 static int tty_ioctl_cb(int prim_id, int scnd_id, unsigned int command, uint32_t arg)
 {
     (void)prim_id;
@@ -910,6 +1137,25 @@ static int tty_ioctl_cb(int prim_id, int scnd_id, unsigned int command, uint32_t
             return -EFAULT;
         vt_reset_input(v);
         return 0;
+    case TCGETA: {
+        struct kernel_termio to;
+        memset(&to, 0, sizeof(to));
+        termios_to_termio(&v->termios, &to);
+        if (copy_to_user((void *)arg, &to, sizeof(to)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    case TCSETA:
+    case TCSETAW:
+    case TCSETAF: {
+        struct kernel_termio to;
+        if (copy_from_user(&to, (void *)arg, sizeof(to)) < 0)
+            return -EFAULT;
+        termio_to_termios(&v->termios, &to);
+        if (command == TCSETAF)
+            vt_reset_input(v);
+        return 0;
+    }
     case TIOCGWINSZ: {
         struct kernel_winsize ws = { (uint16_t)v->rows, (uint16_t)v->cols, 0, 0 };
         if (copy_to_user((void *)arg, &ws, sizeof(ws)) < 0)
@@ -1068,14 +1314,8 @@ void tty_switch_vt(int idx)
     if (tty_be_ready) {
         tty_be.clear();
         for (int r = 0; r < v->rows; r++)
-            for (int c = 0; c < v->cols; c++) {
-                uint16_t cell = v->cells ? v->cells[r * v->cols + c]
-                                         : (uint16_t)(' ' | (0x07 << 8));
-                uint8_t attr = (uint8_t)(cell >> 8);
-                tty_be.write_cell(c, r, (char)(cell & 0xFF),
-                                  (uint8_t)(attr & 0x0F),
-                                  (uint8_t)((attr >> 4) & 0x0F));
-            }
+            for (int c = 0; c < v->cols; c++)
+                vt_draw_cell(v, c, r);
     }
     vt_update_cursor(v);
     char_wakeup(3);

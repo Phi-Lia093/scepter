@@ -249,11 +249,16 @@ static int serial_tty_ioctl(int prim_id, int scnd_id, unsigned int command,
     case TCGETS:
         return copy_to_user((void *)arg, &s->termios, sizeof(s->termios)) < 0 ? -EFAULT : 0;
     case TCSETS:
-    case TCSETSW:
-        return copy_from_user(&s->termios, (void *)arg, sizeof(s->termios)) < 0 ? -EFAULT : 0;
+    case TCSETSW: {
+        if (copy_from_user(&s->termios, (void *)arg, sizeof(s->termios)) < 0)
+            return -EFAULT;
+        serial_apply_termios((int)(s - st), s->termios.c_cflag);
+        return 0;
+    }
     case TCSETSF:
         if (copy_from_user(&s->termios, (void *)arg, sizeof(s->termios)) < 0)
             return -EFAULT;
+        serial_apply_termios((int)(s - st), s->termios.c_cflag);
         serial_tty_reset(s);
         return 0;
     case TIOCGWINSZ: {
@@ -299,7 +304,122 @@ static int serial_tty_ioctl(int prim_id, int scnd_id, unsigned int command,
     }
     case TTY_IOCTL_CLEAR:
     case TIOCOUTQ:
+    case TCSBRK:
         return 0;
+    case TCSETA:
+    case TCSETAW:
+    case TCSETAF:
+    case TCGETA: {
+        struct kernel_termio to;
+        static const uint8_t idx[TERMIO_NCC] = {
+            VINTR, VQUIT, VERASE, VKILL, VEOF, VEOL, VMIN, VTIME
+        };
+        /* conversion (kept local to serial_tty.c to avoid shared globals) */
+        if (command == TCGETA) {
+            memset(&to, 0, sizeof(to));
+            to.c_iflag = (uint16_t)s->termios.c_iflag;
+            to.c_oflag = (uint16_t)s->termios.c_oflag;
+            to.c_cflag = (uint16_t)s->termios.c_cflag;
+            to.c_lflag = (uint16_t)s->termios.c_lflag;
+            to.c_line = s->termios.c_line;
+            for (int i = 0; i < TERMIO_NCC; i++)
+                to.c_cc[i] = s->termios.c_cc[idx[i]];
+            if (copy_to_user((void *)arg, &to, sizeof(to)) < 0)
+                return -EFAULT;
+            return 0;
+        }
+        if (copy_from_user(&to, (void *)arg, sizeof(to)) < 0)
+            return -EFAULT;
+        s->termios.c_iflag = to.c_iflag;
+        s->termios.c_oflag = to.c_oflag;
+        s->termios.c_cflag = to.c_cflag;
+        s->termios.c_lflag = to.c_lflag;
+        s->termios.c_line = to.c_line;
+        for (int i = 0; i < TERMIO_NCC; i++)
+            s->termios.c_cc[idx[i]] = to.c_cc[i];
+        serial_apply_termios((int)(s - st), s->termios.c_cflag);
+        if (command == TCSETAF)
+            serial_tty_reset(s);
+        return 0;
+    }
+    case TCFLSH:
+        if (arg == TCIFLUSH || arg == TCIOFLUSH)
+            serial_tty_reset(s);
+        return 0;
+    case TCXONC:
+        if (arg == TCOOFF || arg == TCOON || arg == TCIOFF || arg == TCION)
+            return 0;   /* no hardware flow control */
+        return -EINVAL;
+    case TIOCINQ: /* == FIONREAD */ {
+        int avail = 0;
+        if (s->line_ready) avail = s->line_len - s->line_pos;
+        else if (s->raw_pos < s->raw_len) avail = s->raw_len - s->raw_pos;
+        if (copy_to_user((void *)arg, &avail, sizeof(avail)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    case TIOCSWINSZ: {
+        struct kernel_winsize ws;
+        if (copy_from_user(&ws, (void *)arg, sizeof(ws)) < 0)
+            return -EFAULT;
+        if (ws.ws_row == 0 || ws.ws_col == 0)
+            return -EINVAL;
+        s->rows = ws.ws_row;
+        s->cols = ws.ws_col;
+        if (s->foreground_pgid > 0)
+            send_signal_group(s->foreground_pgid, SIGWINCH);
+        return 0;
+    }
+    case TIOCMGET:
+    case TIOCMSET:
+    case TIOCMBIS:
+    case TIOCMBIC: {
+        int port = (int)(s - st);
+        int cur = serial_get_modem(port, NULL, NULL);
+        if (cur < 0)
+            cur = 0;
+        if (command == TIOCMGET) {
+            if (copy_to_user((void *)arg, &cur, sizeof(cur)) < 0)
+                return -EFAULT;
+            return 0;
+        }
+        int bits;
+        int dtr, rts;
+        serial_get_modem(port, &dtr, &rts);
+        if (copy_from_user(&bits, (void *)arg, sizeof(bits)) < 0)
+            return -EFAULT;
+        if (command == TIOCMBIS) {
+            if (bits & TIOCM_DTR) dtr = 1;
+            if (bits & TIOCM_RTS) rts = 1;
+        } else if (command == TIOCMBIC) {
+            if (bits & TIOCM_DTR) dtr = 0;
+            if (bits & TIOCM_RTS) rts = 0;
+        } else {
+            dtr = (bits & TIOCM_DTR) ? 1 : 0;
+            rts = (bits & TIOCM_RTS) ? 1 : 0;
+        }
+        serial_set_modem(port, dtr, rts);
+        return 0;
+    }
+    case TIOCGSOFTCAR: {
+        int soft = (s->termios.c_cflag & CLOCAL) ? 1 : 0;
+        if (copy_to_user((void *)arg, &soft, sizeof(soft)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    case TIOCSSOFTCAR: {
+        int soft;
+        if (copy_from_user(&soft, (void *)arg, sizeof(soft)) < 0)
+            return -EFAULT;
+        if (soft) s->termios.c_cflag |= CLOCAL; else s->termios.c_cflag &= ~CLOCAL;
+        return 0;
+    }
+    case TIOCGSID: {
+        int sid = s->session;
+        if (copy_to_user((void *)arg, &sid, sizeof(sid)) < 0)
+            return -EFAULT;
+        return 0;
+    }
     default:
         return -ENOTTY;
     }
