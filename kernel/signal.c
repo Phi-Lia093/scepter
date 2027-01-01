@@ -394,6 +394,16 @@ int send_signal(uint32_t pid, int signum)
 {
     return send_signal_info(pid, signum, NULL);
 }
+int send_user_signal(uint32_t pid, int signum, int si_code)
+{
+    struct linux_siginfo si;
+    memset(&si, 0, sizeof(si));
+    si.si_signo = signum; si.si_errno = 0; si.si_code = si_code;
+    uint32_t *fx = (uint32_t *)si._sifields;
+    fx[0] = current ? current->pid : 0;
+    fx[1] = current ? current->uid : 0;
+    return send_signal_info(pid, signum, &si);
+}
 
 /**
  * send_signal_group - Send a signal to every member of a process group.
@@ -409,7 +419,7 @@ int send_signal_group(int pgid, int signum)
             continue;
         if ((int)t->pgid != pgid)
             continue;
-        send_signal(t->pid, signum);
+        send_user_signal(t->pid, signum, 0);
         matched = 1;
     }
     return matched;
@@ -427,7 +437,7 @@ int send_signal_all(int signum)
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         if (t->pid == 0)
             continue;
-        send_signal(t->pid, signum);
+        send_user_signal(t->pid, signum, 0);
         matched = 1;
     }
     return matched;
@@ -479,7 +489,7 @@ int sys_kill(int pid, int signum)
             if (u->pid == 0 || u->tgid != t->tgid ||
                 u->state == TASK_ZOMBIE)
                 continue;
-            if (send_signal(u->pid, signum) >= 0)
+            if (send_user_signal(u->pid, signum, 0) >= 0)
                 delivered = 1;
         }
         return delivered ? 0 : -ESRCH;
@@ -494,7 +504,7 @@ int sys_kill(int pid, int signum)
                 continue;
             if (!kill_permitted(t, signum))
                 return -EPERM;
-            send_signal(t->pid, signum);
+            send_user_signal(t->pid, signum, 0);
             ok = 1;
         }
         return ok ? 0 : -ESRCH;
@@ -513,7 +523,7 @@ int sys_kill(int pid, int signum)
                 continue;
             if (current->euid != 0 && !kill_permitted(t, signum))
                 continue;
-            send_signal(t->pid, signum);
+            send_user_signal(t->pid, signum, 0);
             ok = 1;
         }
         return ok ? 0 : -ESRCH;
@@ -529,7 +539,7 @@ int sys_kill(int pid, int signum)
                 continue;
             if (!kill_permitted(t, signum))
                 return -EPERM;
-            send_signal(t->pid, signum);
+            send_user_signal(t->pid, signum, 0);
             ok = 1;
         }
         return ok ? 0 : -ESRCH;

@@ -2699,7 +2699,7 @@ int sys_tkill(int tid, int sig)
         return -EPERM;
     if (sig == 0)
         return 0;
-    return send_signal((uint32_t)tid, sig) < 0 ? -ESRCH : 0;
+    return send_user_signal((uint32_t)tid, sig, -6) < 0 ? -ESRCH : 0; /* SI_TKILL */
 }
 
 int sys_tgkill(int tgid, int tid, int sig)
@@ -2714,7 +2714,7 @@ int sys_tgkill(int tgid, int tid, int sig)
         return -EPERM;
     if (sig == 0)
         return 0;
-    return send_signal((uint32_t)tid, sig) < 0 ? -ESRCH : 0;
+    return send_user_signal((uint32_t)tid, sig, -6) < 0 ? -ESRCH : 0; /* SI_TKILL */
 }
 
 int sys_rseq(void *rseq, uint32_t len, int flags, uint32_t sig)

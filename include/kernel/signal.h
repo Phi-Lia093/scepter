@@ -154,6 +154,7 @@ void do_signal(registers_t *regs);
  */
 int send_signal(uint32_t pid, int signum);
 int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info);
+int send_user_signal(uint32_t pid, int signum, int si_code);
 int signal_dequeue_siginfo(struct task_struct *task, int sig, struct linux_siginfo *out);
 
 /**
