@@ -15,6 +15,13 @@
 
 #define CG_MAX 64
 #define CGNS_MAX 64
+#define CGDEV_MAX 32
+typedef struct {
+    char type;       /* 'c', 'b' or 'a' */
+    int major;       /* -1 == * */
+    int minor;
+    int perm;        /* r=4 w=2 m=1 */
+} cgdev_rule_t;
 
 typedef struct {
     int used;
@@ -30,6 +37,8 @@ typedef struct {
     int frozen;
     uint32_t cpuset_cpus;
     uint32_t cpuset_mems;
+    int dev_count;
+    cgdev_rule_t dev_rules[CGDEV_MAX];
 } cg_node_t;
 
 typedef struct {
@@ -220,6 +229,9 @@ enum {
     CG_FILE_CPUSET_MEMS,
     CG_FILE_CPUSET_EFF_CPUS,
     CG_FILE_CPUSET_EFF_MEMS,
+    CG_FILE_DEV_ALLOW,
+    CG_FILE_DEV_DENY,
+    CG_FILE_DEV_LIST,
 };
 
 typedef struct {
@@ -246,6 +258,9 @@ static int cg_file_type(const char *name)
     if (!strcmp(name, "cpuset.mems")) return CG_FILE_CPUSET_MEMS;
     if (!strcmp(name, "cpuset.effective_cpus")) return CG_FILE_CPUSET_EFF_CPUS;
     if (!strcmp(name, "cpuset.effective_mems")) return CG_FILE_CPUSET_EFF_MEMS;
+    if (!strcmp(name, "devices.allow")) return CG_FILE_DEV_ALLOW;
+    if (!strcmp(name, "devices.deny")) return CG_FILE_DEV_DENY;
+    if (!strcmp(name, "devices.list")) return CG_FILE_DEV_LIST;
     return 0;
 }
 
@@ -265,6 +280,9 @@ static const char *cg_file_name(int t)
     case CG_FILE_CPUSET_MEMS: return "cpuset.mems";
     case CG_FILE_CPUSET_EFF_CPUS: return "cpuset.effective_cpus";
     case CG_FILE_CPUSET_EFF_MEMS: return "cpuset.effective_mems";
+    case CG_FILE_DEV_ALLOW: return "devices.allow";
+    case CG_FILE_DEV_DENY: return "devices.deny";
+    case CG_FILE_DEV_LIST: return "devices.list";
     }
     return "";
 }
@@ -309,6 +327,26 @@ static int cg_generate(cg_node_t *n, int ftype, cgbuf_t *b)
     case CG_FILE_CPUSET_MEMS:
     case CG_FILE_CPUSET_EFF_MEMS:
         cg_puts(b, (n->cpuset_mems & 1) ? "0\n" : "\n"); return 0;
+    case CG_FILE_DEV_ALLOW:
+    case CG_FILE_DEV_DENY:
+        return 0;
+    case CG_FILE_DEV_LIST: {
+        for (int i = 0; i < n->dev_count; i++) {
+            cgdev_rule_t *r = &n->dev_rules[i];
+            char ch[2] = { r->type, 0 };
+            cg_puts(b, ch); cg_puts(b, " ");
+            if (r->major < 0) cg_puts(b, "*:* ");
+            else {
+                cg_putu(b, (uint64_t)r->major); cg_puts(b, ":");
+                cg_putu(b, (uint64_t)r->minor); cg_puts(b, " ");
+            }
+            if (r->perm & 4) cg_puts(b, "r");
+            if (r->perm & 2) cg_puts(b, "w");
+            if (r->perm & 1) cg_puts(b, "m");
+            cg_puts(b, "\n");
+        }
+        return 0;
+    }
     }
     return -1;
 }
@@ -359,6 +397,22 @@ int cgroup_task_mems_allowed(task_struct_t *t)
     if (!t || !cg_ready) return 1;
     cg_node_t *n = cg_find_base(t->cgroup_id ? t->cgroup_id : 1);
     return n ? (n->cpuset_mems & 1) != 0 : 1;
+}
+
+int cgroup_device_check(char type, int major, int minor, int perm)
+{
+    if (!current || !cg_ready) return 1;
+    cg_node_t *n = cg_find_base(current->cgroup_id ? current->cgroup_id : 1);
+    if (!n) return 1;
+    for (int i = n->dev_count - 1; i >= 0; i--) {
+        cgdev_rule_t *r = &n->dev_rules[i];
+        if (r->type != 'a' && r->type != type) continue;
+        if (r->major >= 0 && r->major != major) continue;
+        if (r->minor >= 0 && r->minor != minor) continue;
+        if ((r->perm & perm) != perm) continue;
+        return (r->perm & 0x100) ? 1 : 0;
+    }
+    return 1;
 }
 
 static int cgfs_mount(int dev_id, int part_id, void **fs_private)
@@ -509,6 +563,41 @@ static int cgfs_write(void *fp, const void *buf, size_t count)
         n->cpu_shares = (uint32_t)v; return (int)count;
     }
     if (f->ftype == CG_FILE_MEM_LIMIT) { n->memory_limit = cg_parse_u64(tmp); return (int)count; }
+    if (f->ftype == CG_FILE_DEV_ALLOW || f->ftype == CG_FILE_DEV_DENY) {
+        if (n->dev_count >= CGDEV_MAX) return -ENOSPC;
+        cgdev_rule_t r; memset(&r, 0, sizeof(r));
+        r.type = tmp[0];
+        r.major = -1; r.minor = -1; r.perm = 0;
+        if (r.type == 'a') {
+            r.perm = 7;
+        } else if (r.type == 'c' || r.type == 'b') {
+            char *p2 = tmp + 1;
+            while (*p2 == ' ') p2++;
+            if (*p2 == '*') { p2++; if (*p2 == ':') p2++; if (*p2 == '*') p2++; }
+            else {
+                int maj = 0, min = 0;
+                while (*p2 >= '0' && *p2 <= '9') { maj = maj * 10 + (*p2 - '0'); p2++; }
+                if (*p2 != ':') return -EINVAL;
+                p2++;
+                if (*p2 == '*') { p2++; }
+                else {
+                    while (*p2 >= '0' && *p2 <= '9') { min = min * 10 + (*p2 - '0'); p2++; }
+                    r.minor = min;
+                }
+                r.major = maj;
+            }
+            while (*p2 == ' ') p2++;
+            while (*p2 == 'r' || *p2 == 'w' || *p2 == 'm') {
+                if (*p2 == 'r') r.perm |= 4;
+                else if (*p2 == 'w') r.perm |= 2;
+                else r.perm |= 1;
+                p2++;
+            }
+        } else return -EINVAL;
+        if (f->ftype == CG_FILE_DEV_ALLOW) r.perm |= 0x100;
+        n->dev_rules[n->dev_count++] = r;
+        return (int)count;
+    }
     if (f->ftype == CG_FILE_CPUSET_CPUS || f->ftype == CG_FILE_CPUSET_MEMS) {
         uint32_t mask;
         if (tmp[0] == 0) mask = 0;
@@ -609,7 +698,8 @@ static int cgfs_stat(void *fs_private, const char *path, stat_t *st)
                 ft == CG_FILE_CPU_SHARES || ft == CG_FILE_MEM_LIMIT ||
                 ft == CG_FILE_CLONE_CHILDREN || ft == CG_FILE_NOTIFY ||
                 ft == CG_FILE_RELEASE_AGENT || ft == CG_FILE_FREEZER ||
-                ft == CG_FILE_CPUSET_CPUS || ft == CG_FILE_CPUSET_MEMS) ? 0644 : 0444;
+                ft == CG_FILE_CPUSET_CPUS || ft == CG_FILE_CPUSET_MEMS ||
+                ft == CG_FILE_DEV_ALLOW || ft == CG_FILE_DEV_DENY) ? 0644 : 0444;
     return 0;
 }
 
@@ -645,6 +735,8 @@ static int cgfs_mkdir(void *fs_private, const char *path, uint32_t mode)
             cg_nodes[i].memory_limit = pn->memory_limit;
             cg_nodes[i].cpuset_cpus = pn->cpuset_cpus;
             cg_nodes[i].cpuset_mems = pn->cpuset_mems;
+            cg_nodes[i].dev_count = pn->dev_count;
+            memcpy(cg_nodes[i].dev_rules, pn->dev_rules, sizeof(pn->dev_rules));
             return 0;
         }
     }

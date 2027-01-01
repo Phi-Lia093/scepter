@@ -1,4 +1,5 @@
 #include "fs/devfs.h"
+#include "kernel/cgroup.h"
 #include "driver/block/block.h"
 #include "fs/fs.h"
 #include "driver/driver.h"
@@ -166,6 +167,19 @@ static int devfs_open(void *fs_private, const char *path, int flags,
     if (flags & O_DIRECTORY) {
         printk("[devfs] open: '%s' is not a directory\n", name);
         return -1;
+    }
+    {
+        int need = 0, acc = flags & O_ACCMODE;
+        if (acc == O_RDONLY) need = 4;
+        else if (acc == O_WRONLY) need = 2;
+        else need = 6;
+        if (!cgroup_device_check(node->type == DT_CHRDEV ? 'c' : 'b',
+                                 node->dev_id, node->minor, need)) {
+            printk("[devfs] cgroup devices deny: %s (%c %d:%d)\n",
+                   name, node->type == DT_CHRDEV ? 'c' : 'b',
+                   node->dev_id, node->minor);
+            return -1;
+        }
     }
 
     devfs_file_t *f = (devfs_file_t *)kalloc(sizeof(devfs_file_t));
