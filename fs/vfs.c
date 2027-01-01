@@ -2,6 +2,7 @@
 #include "fs/pipe.h"
 #include "net/socket.h"
 #include "kernel/sched.h"
+#include "kernel/event.h"
 #include "mm/slab.h"
 #include "lib/printk.h"
 #include "lib/string.h"
@@ -194,6 +195,8 @@ static open_file_t *alloc_open_file(int fs_id, void *fs_priv,
     file->refcount     = 1;
     file->pipe         = NULL;   /* not a pipe end unless fs_pipe sets it */
     file->socket       = NULL;
+    file->event        = NULL;
+    file->event_type   = 0;
     file->flock_type   = 0;
     file->flock_owner  = 0;
     INIT_LIST_HEAD(&file->locks);
@@ -210,7 +213,9 @@ static void open_file_put(open_file_t *file)
         /* Last reference - actually close the file */
         extern void locks_release_file(open_file_t *file);
         locks_release_file(file);
-        if (file->socket) {
+        if (file->event) {
+            event_close_obj(file->event, file->event_type);
+        } else if (file->socket) {
             sock_close(file->socket);
         } else if (file->pipe) {
             /* Pipe end: release our side; pipe frees itself when both
@@ -1099,6 +1104,26 @@ int fs_alloc_socket_fd(void *sock, int flags, int cloexec)
     return fde->fd;
 }
 
+int fs_alloc_event_fd(void *obj, int type, int flags, int cloexec)
+{
+    open_file_t *file = alloc_open_file(-1, NULL, NULL, flags);
+    if (!file) return -ENOMEM;
+    file->event = obj;
+    file->event_type = type;
+    fd_entry_t *fde = alloc_fd_entry(file);
+    if (!fde) { kfree(file); return -ENOMEM; }
+    fde->cloexec = cloexec ? 1 : 0;
+    return fde->fd;
+}
+
+void *fs_get_event_object(int fd, int *type)
+{
+    fd_entry_t *fde = find_fd_entry(fd);
+    if (!fde || !fde->file || !fde->file->event) return NULL;
+    if (type) *type = fde->file->event_type;
+    return fde->file->event;
+}
+
 int fs_read(int fd, void *buf, size_t count)
 {
     if (!buf) return -1;
@@ -1108,6 +1133,10 @@ int fs_read(int fd, void *buf, size_t count)
     
     open_file_t *file = fde->file;
     if ((file->flags & O_ACCMODE) == O_WRONLY) return -1;
+
+    if (file->event)
+        return event_read(file->event, file->event_type, buf, count,
+                          (file->flags & O_NONBLOCK) != 0);
 
     /* Pipe read (may block until data or EOF) */
     if (file->pipe) {
@@ -1148,6 +1177,10 @@ int fs_write(int fd, const void *buf, size_t count)
     if ((file->flags & O_ACCMODE) == O_RDONLY) {
         return -1;
     }
+
+    if (file->event)
+        return event_write(file->event, file->event_type, buf, count,
+                           (file->flags & O_NONBLOCK) != 0);
 
     /* Pipe write (may block until space or EPIPE) */
     if (file->pipe) {
@@ -1797,6 +1830,9 @@ int fs_poll(int fd)
         return POLLNVAL;
 
     open_file_t *file = fde->file;
+
+    if (file->event)
+        return event_poll_obj(file->event, file->event_type, file->flags);
 
     if (file->socket)
         return sock_poll(file->socket);

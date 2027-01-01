@@ -1,0 +1,354 @@
+/* Event objects: eventfd, epoll and timerfd (Phase 3B). */
+#include "kernel/event.h"
+#include "kernel/sched.h"
+#include "fs/fs.h"
+#include "uaccess.h"
+#include "errno.h"
+#include "timer.h"
+#include "lib/string.h"
+#include "lib/printk.h"
+#include "mm/slab.h"
+
+extern wait_queue_head_t select_wq;
+
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 02000000
+#endif
+#ifndef EFD_NONBLOCK
+#define EFD_NONBLOCK 0x800
+#define EFD_CLOEXEC  0x80000
+#define EFD_SEMAPHORE 1
+#endif
+#ifndef EPOLL_CTL_ADD
+#define EPOLL_CTL_ADD 1
+#define EPOLL_CTL_DEL 2
+#define EPOLL_CTL_MOD 3
+#endif
+
+typedef struct eventfd_obj {
+    uint64_t count;
+    uint32_t flags;
+    wait_queue_head_t wq;
+} eventfd_obj_t;
+
+typedef struct epoll_watch {
+    list_head_t node;
+    int fd;
+    uint32_t events;
+    uint64_t data;
+} epoll_watch_t;
+
+typedef struct epoll_obj {
+    list_head_t watches;
+} epoll_obj_t;
+
+typedef struct timerfd_obj {
+    int clockid;
+    uint32_t flags;
+    uint64_t next;
+    uint64_t interval;
+    wait_queue_head_t wq;
+} timerfd_obj_t;
+
+static uint64_t event_now_ns(int clockid)
+{
+    uint64_t ns = 0;
+    if (clockid == 1)
+        return clock_monotonic_ns();
+    (void)clock_get_ns(0, &ns);
+    return ns;
+}
+
+int sys_eventfd2(unsigned int initval, int flags)
+{
+    if (flags & ~(EFD_NONBLOCK | EFD_CLOEXEC | EFD_SEMAPHORE))
+        return -EINVAL;
+    eventfd_obj_t *e = (eventfd_obj_t *)kalloc(sizeof(*e));
+    if (!e) return -ENOMEM;
+    memset(e, 0, sizeof(*e));
+    e->count = initval;
+    e->flags = (uint32_t)flags;
+    init_waitqueue_head(&e->wq);
+    int oflags = O_RDWR | ((flags & EFD_NONBLOCK) ? O_NONBLOCK : 0);
+    int fd = fs_alloc_event_fd(e, EVENT_TYPE_EVENTFD, oflags,
+                               (flags & EFD_CLOEXEC) != 0);
+    if (fd < 0) { kfree(e); return fd; }
+    return fd;
+}
+
+int sys_eventfd(unsigned int initval, int flags)
+{
+    return sys_eventfd2(initval, flags & (EFD_NONBLOCK | EFD_CLOEXEC | EFD_SEMAPHORE));
+}
+
+#define U64MAX 0xFFFFFFFFFFFFFFFFULL
+
+int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
+{
+    if (type == EVENT_TYPE_EVENTFD) {
+        eventfd_obj_t *e = (eventfd_obj_t *)obj;
+        if (count < 8) return -EINVAL;
+        for (;;) {
+            if (e->count > 0) break;
+            if (nonblock) return -EAGAIN;
+            if (current->pending) return -EINTR;
+            sleep_on(&e->wq);
+        }
+        uint64_t v = (e->flags & EFD_SEMAPHORE) ? 1 : e->count;
+        e->count -= v;
+        memcpy(buf, &v, 8);
+        wake_up(&select_wq);
+        return 8;
+    }
+    if (type == EVENT_TYPE_TIMERFD) {
+        timerfd_obj_t *t = (timerfd_obj_t *)obj;
+        if (count < 8) return -EINVAL;
+        for (;;) {
+            if (t->next && event_now_ns(t->clockid) >= t->next) break;
+            if (nonblock) return -EAGAIN;
+            if (current->pending) return -EINTR;
+            sleep_on(&t->wq);
+        }
+        uint64_t now = event_now_ns(t->clockid), ticks = 1;
+        if (t->interval) ticks = 1 + (now - t->next) / t->interval;
+        if (t->interval) t->next += ticks * t->interval;
+        else t->next = 0;
+        memcpy(buf, &ticks, 8);
+        wake_up(&select_wq);
+        return 8;
+    }
+    return -EINVAL;
+}
+
+int event_write(void *obj, int type, const void *buf, size_t count, int nonblock)
+{
+    if (type != EVENT_TYPE_EVENTFD) return -EINVAL;
+    eventfd_obj_t *e = (eventfd_obj_t *)obj;
+    if (count < 8) return -EINVAL;
+    uint64_t v = 0;
+    memcpy(&v, buf, 8);
+    if (v == U64MAX) return -EINVAL;
+    if (e->count > U64MAX - v - 1) {
+        if (nonblock) return -EAGAIN;
+        for (;;) {
+            if (e->count <= U64MAX - v - 1) break;
+            if (current->pending) return -EINTR;
+            sleep_on(&e->wq);
+        }
+    }
+    e->count += v;
+    wake_up(&e->wq);
+    wake_up(&select_wq);
+    return 8;
+}
+
+int event_poll_obj(void *obj, int type, int flags)
+{
+    (void)flags;
+    if (type == EVENT_TYPE_EVENTFD) {
+        eventfd_obj_t *e = (eventfd_obj_t *)obj;
+        int r = 0;
+        if (e->count > 0) r |= POLLIN;
+        if (e->count < U64MAX - 1) r |= POLLOUT;
+        return r;
+    }
+    if (type == EVENT_TYPE_TIMERFD) {
+        timerfd_obj_t *t = (timerfd_obj_t *)obj;
+        if (t->next && event_now_ns(t->clockid) >= t->next) return POLLIN;
+        return 0;
+    }
+    if (type == EVENT_TYPE_EPOLL) return 0;
+    return 0;
+}
+
+void event_close_obj(void *obj, int type)
+{
+    if (!obj) return;
+    if (type == EVENT_TYPE_EVENTFD || type == EVENT_TYPE_TIMERFD ||
+        type == EVENT_TYPE_EPOLL) {
+        if (type == EVENT_TYPE_EPOLL) {
+            epoll_obj_t *e = (epoll_obj_t *)obj;
+            list_head_t *p, *n;
+            list_for_each_safe(p, n, &e->watches) {
+                epoll_watch_t *w = list_entry(p, epoll_watch_t, node);
+                list_del(&w->node);
+                kfree(w);
+            }
+        }
+        kfree(obj);
+    }
+}
+
+/* ---- epoll ---------------------------------------------------------------- */
+struct epoll_event_x {
+    uint32_t events;
+    uint64_t data;
+} __attribute__((packed));
+
+int sys_epoll_create1(int flags)
+{
+    if (flags & ~O_CLOEXEC) return -EINVAL;
+    epoll_obj_t *e = (epoll_obj_t *)kalloc(sizeof(*e));
+    if (!e) return -ENOMEM;
+    INIT_LIST_HEAD(&e->watches);
+    int fd = fs_alloc_event_fd(e, EVENT_TYPE_EPOLL, O_RDWR, flags & O_CLOEXEC);
+    if (fd < 0) { kfree(e); return fd; }
+    return fd;
+}
+int sys_epoll_create(int size)
+{
+    return size > 0 ? sys_epoll_create1(0) : -EINVAL;
+}
+
+int sys_epoll_ctl(int epfd, int op, int fd, void *uev)
+{
+    int type = 0;
+    epoll_obj_t *e = (epoll_obj_t *)fs_get_event_object(epfd, &type);
+    if (!e || type != EVENT_TYPE_EPOLL) return -EINVAL;
+    if (!fs_fd_valid(fd)) return -EBADF;
+    struct epoll_event_x ev;
+    if (op != EPOLL_CTL_DEL) {
+        if (!uev || copy_from_user(&ev, uev, sizeof(ev)) < 0) return -EFAULT;
+    } else {
+        memset(&ev, 0, sizeof(ev));
+    }
+    epoll_watch_t *w = NULL;
+    list_head_t *p;
+    list_for_each(p, &e->watches) {
+        epoll_watch_t *x = list_entry(p, epoll_watch_t, node);
+        if (x->fd == fd) { w = x; break; }
+    }
+    if (op == EPOLL_CTL_ADD) {
+        if (w) return -EEXIST;
+        w = (epoll_watch_t *)kalloc(sizeof(*w));
+        if (!w) return -ENOMEM;
+        w->fd = fd; w->events = ev.events; w->data = ev.data;
+        list_add_tail(&w->node, &e->watches);
+        return 0;
+    }
+    if (op == EPOLL_CTL_DEL) {
+        if (!w) return -ENOENT;
+        list_del(&w->node); kfree(w);
+        return 0;
+    }
+    if (op == EPOLL_CTL_MOD) {
+        if (!w) return -ENOENT;
+        w->events = ev.events; w->data = ev.data;
+        return 0;
+    }
+    return -EINVAL;
+}
+
+int sys_epoll_wait(int epfd, void *uevents, int maxevents, int timeout)
+{
+    if (maxevents <= 0 || maxevents > 1024) return -EINVAL;
+    if (!uevents || !valid_user_pointer(uevents, maxevents * sizeof(struct epoll_event_x)))
+        return -EFAULT;
+    int type = 0;
+    epoll_obj_t *e = (epoll_obj_t *)fs_get_event_object(epfd, &type);
+    if (!e || type != EVENT_TYPE_EPOLL) return -EINVAL;
+    uint64_t deadline = timeout > 0 ? clock_monotonic_ns() +
+                                      (uint64_t)timeout * 1000000ULL : 0;
+    for (;;) {
+        int n = 0;
+        list_head_t *p;
+        list_for_each(p, &e->watches) {
+            if (n >= maxevents) break;
+            epoll_watch_t *w = list_entry(p, epoll_watch_t, node);
+            if (!fs_fd_valid(w->fd)) continue;
+            int rev = fs_poll(w->fd) & (w->events | POLLERR | POLLHUP | POLLNVAL);
+            if (rev) {
+                struct epoll_event_x out;
+                out.events = (uint32_t)rev; out.data = w->data;
+                if (copy_to_user((char *)uevents + n * sizeof(out),
+                                 &out, sizeof(out)) < 0) return -EFAULT;
+                n++;
+            }
+        }
+        if (n) return n;
+        if (timeout == 0) return 0;
+        if (timeout > 0 && clock_monotonic_ns() >= deadline) return 0;
+        if (current->pending) return -EINTR;
+        sleep_on(&select_wq);
+    }
+}
+int sys_epoll_pwait(int epfd, void *events, int maxevents, int timeout,
+                    const void *sigmask)
+{
+    (void)sigmask;
+    return sys_epoll_wait(epfd, events, maxevents, timeout);
+}
+
+/* ---- timerfd -------------------------------------------------------------- */
+int sys_timerfd_create(int clockid, int flags)
+{
+    if (clockid != 0 && clockid != 1) return -EINVAL;
+    if (flags & ~(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
+    timerfd_obj_t *t = (timerfd_obj_t *)kalloc(sizeof(*t));
+    if (!t) return -ENOMEM;
+    memset(t, 0, sizeof(*t));
+    t->clockid = clockid; t->flags = (uint32_t)flags;
+    init_waitqueue_head(&t->wq);
+    int fd = fs_alloc_event_fd(t, EVENT_TYPE_TIMERFD,
+                               O_RDWR | (flags & O_NONBLOCK ? O_NONBLOCK : 0),
+                               (flags & O_CLOEXEC) != 0);
+    if (fd < 0) { kfree(t); return fd; }
+    return fd;
+}
+
+static int timerfd_clear_get(int fd, timerfd_obj_t **out)
+{
+    int type = 0;
+    timerfd_obj_t *t = (timerfd_obj_t *)fs_get_event_object(fd, &type);
+    if (!t || type != EVENT_TYPE_TIMERFD) return -EINVAL;
+    *out = t;
+    return 0;
+}
+
+int sys_timerfd_settime(int fd, int flags, void *unew, void *uold)
+{
+    timerfd_obj_t *t;
+    if (flags) return -EINVAL;
+    int r = timerfd_clear_get(fd, &t);
+    if (r < 0) return r;
+    if (!unew) return -EFAULT;
+    struct { int32_t sec, nsec; } it_interval, it_value, old_it, old_val;
+    if (copy_from_user(&it_interval, unew, 8) < 0) return -EFAULT;
+    if (copy_from_user(&it_value, (char *)unew + 8, 8) < 0) return -EFAULT;
+    uint64_t now = event_now_ns(t->clockid);
+    old_val.sec = t->next ? (int32_t)((t->next > now ? t->next - now : 0) / 1000000000ULL) : 0;
+    old_val.nsec = t->next ? (int32_t)((t->next > now ? t->next - now : 0) % 1000000000ULL) : 0;
+    old_it.sec = (int32_t)(t->interval / 1000000000ULL);
+    old_it.nsec = (int32_t)(t->interval % 1000000000ULL);
+    if (it_interval.sec < 0 || it_interval.nsec < 0 || it_interval.nsec >= 1000000000 ||
+        it_value.sec < 0 || it_value.nsec < 0 || it_value.nsec >= 1000000000)
+        return -EINVAL;
+    uint64_t iv = (uint64_t)it_interval.sec * 1000000000ULL + it_interval.nsec;
+    uint64_t vv = (uint64_t)it_value.sec * 1000000000ULL + it_value.nsec;
+    t->interval = iv;
+    t->next = vv ? now + vv : 0;
+    if (uold) {
+        char ob[16];
+        memcpy(ob, &old_it, 8); memcpy(ob + 8, &old_val, 8);
+        if (copy_to_user(uold, ob, 16) < 0) return -EFAULT;
+    }
+    return 0;
+}
+
+int sys_timerfd_gettime(int fd, void *uval)
+{
+    timerfd_obj_t *t;
+    int r = timerfd_clear_get(fd, &t);
+    if (r < 0) return r;
+    if (!uval) return -EFAULT;
+    struct { int32_t sec, nsec; } it, val;
+    uint64_t now = event_now_ns(t->clockid);
+    uint64_t rem = t->next > now ? t->next - now : 0;
+    it.sec = (int32_t)(t->interval / 1000000000ULL);
+    it.nsec = (int32_t)(t->interval % 1000000000ULL);
+    val.sec = (int32_t)(rem / 1000000000ULL);
+    val.nsec = (int32_t)(rem % 1000000000ULL);
+    char ob[16]; memcpy(ob, &it, 8); memcpy(ob + 8, &val, 8);
+    if (copy_to_user(uval, ob, 16) < 0) return -EFAULT;
+    return 0;
+}

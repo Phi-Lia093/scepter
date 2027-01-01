@@ -103,6 +103,6 @@ script; commit and push.
 
 - [x] Phase 1 — legacy/deprecated wrappers — implemented in commit for this phase; focused phase1test passed in QEMU.
 - [x] Phase 2 — memory/VFS/xattrs (dispatch + memory/file semantics; xattr/handle calls return EOPNOTSUPP where no inode xattr storage exists; tee/vmsplice are ENOSYS/EINVAL placeholders)
-- [x] Phase 3 — events/IPC/notifications dispatch surface (adapters for ppoll/pselect6/rt_sigqueueinfo/clock_settime/sched_setscheduler/ioprio/capget/process_vm_readv; epoll/eventfd/signalfd/timerfd/inotify/fanotify/AIO/keyctl/perf/mq/SysVIPC are explicit ENOSYS placeholders pending subsystem backends)
+- [x] Phase 3 — events/IPC/notifications dispatch surface (adapters for ppoll/pselect6/rt_sigqueueinfo/clock_settime/sched_setscheduler/ioprio/capget/process_vm_readv; eventfd/eventfd2, epoll_create/ctl/wait/pwait/create1 and timerfd_create/settime/gettime are implemented; signalfd/inotify/fanotify/AIO/keyctl/perf/mq/SysVIPC remain explicit ENOSYS placeholders)
 - [ ] Phase 4 — process/admin/remaining
 - [x] Phase 5 — final audit, tests, docs, commit/push

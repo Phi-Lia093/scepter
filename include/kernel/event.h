@@ -1,0 +1,28 @@
+#ifndef KERNEL_EVENT_H
+#define KERNEL_EVENT_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define EVENT_TYPE_EVENTFD 1
+#define EVENT_TYPE_EPOLL   2
+#define EVENT_TYPE_TIMERFD 3
+
+int event_read(void *obj, int type, void *buf, size_t count, int nonblock);
+int event_write(void *obj, int type, const void *buf, size_t count, int nonblock);
+int event_poll_obj(void *obj, int type, int flags);
+void event_close_obj(void *obj, int type);
+
+int sys_eventfd(unsigned int initval, int flags);
+int sys_eventfd2(unsigned int initval, int flags);
+int sys_epoll_create(int size);
+int sys_epoll_create1(int flags);
+int sys_epoll_ctl(int epfd, int op, int fd, void *event);
+int sys_epoll_wait(int epfd, void *events, int maxevents, int timeout);
+int sys_epoll_pwait(int epfd, void *events, int maxevents, int timeout,
+                    const void *sigmask);
+int sys_timerfd_create(int clockid, int flags);
+int sys_timerfd_settime(int fd, int flags, void *new_value, void *old_value);
+int sys_timerfd_gettime(int fd, void *value);
+
+#endif

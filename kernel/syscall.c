@@ -13,6 +13,7 @@
 #include "linux/statfs.h"
 #include "linux/dirent.h"
 #include "kernel/signal.h"
+#include "kernel/event.h"
 #include "linux/fcntl.h"
 #include "linux/stat.h"
 #include "linux/mman.h"
@@ -5181,8 +5182,6 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_QUERY_MODULE: case SYS_NFSSERVCTL: case SYS_GETPMSG:
         case SYS_PUTPMSG: case SYS_PIVOT_ROOT: case SYS_IO_SETUP: case SYS_IO_DESTROY:
         case SYS_IO_GETEVENTS: case SYS_IO_SUBMIT: case SYS_IO_CANCEL:
-        case SYS_EPOLL_CREATE: case SYS_EPOLL_CTL: case SYS_EPOLL_WAIT:
-        case SYS_EPOLL_PWAIT: case SYS_EPOLL_CREATE1:
         case SYS_TIMER_CREATE: case SYS_TIMER_SETTIME: case SYS_TIMER_GETTIME:
         case SYS_TIMER_GETOVERRUN: case SYS_TIMER_DELETE: case SYS_VSERVER:
         case SYS_MQ_OPEN: case SYS_MQ_UNLINK: case SYS_MQ_TIMEDSEND:
@@ -5190,11 +5189,21 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_KEXEC_LOAD: case SYS_WAITID: case SYS_ADD_KEY: case SYS_REQUEST_KEY:
         case SYS_KEYCTL: case SYS_INOTIFY_INIT: case SYS_INOTIFY_ADD_WATCH:
         case SYS_INOTIFY_RM_WATCH: case SYS_INOTIFY_INIT1: case SYS_SIGNALFD:
-        case SYS_SIGNALFD4: case SYS_TIMERFD_CREATE: case SYS_TIMERFD_SETTIME:
-        case SYS_TIMERFD_GETTIME: case SYS_EVENTFD: case SYS_EVENTFD2:
+        case SYS_SIGNALFD4:
         case SYS_PERF_EVENT_OPEN: case SYS_FANOTIFY_INIT: case SYS_FANOTIFY_MARK:
         case SYS_CLOCK_ADJTIME:
             return sys_phase3_unavailable();
+
+        case SYS_EVENTFD: return sys_eventfd(arg1, (int)arg2);
+        case SYS_EVENTFD2: return sys_eventfd2(arg1, (int)arg2);
+        case SYS_EPOLL_CREATE: return sys_epoll_create((int)arg1);
+        case SYS_EPOLL_CREATE1: return sys_epoll_create1((int)arg1);
+        case SYS_EPOLL_CTL: return sys_epoll_ctl((int)arg1, (int)arg2, (int)arg3, (void *)arg4);
+        case SYS_EPOLL_WAIT: return sys_epoll_wait((int)arg1, (void *)arg2, (int)arg3, (int)arg4);
+        case SYS_EPOLL_PWAIT: return sys_epoll_pwait((int)arg1, (void *)arg2, (int)arg3, (int)arg4, (void *)arg5);
+        case SYS_TIMERFD_CREATE: return sys_timerfd_create((int)arg1, (int)arg2);
+        case SYS_TIMERFD_SETTIME: return sys_timerfd_settime((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
+        case SYS_TIMERFD_GETTIME: return sys_timerfd_gettime((int)arg1, (void *)arg2);
 
         /* ---- Phase 4 remaining legacy calls ---- */
         case SYS_USTAT: return sys_ustat_legacy(arg1, (void *)arg2);

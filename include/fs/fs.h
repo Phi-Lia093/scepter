@@ -240,6 +240,8 @@ typedef struct open_file {
     int          refcount;      /* number of fd_entry's referencing this   */
     struct pipe *pipe;          /* non-NULL if this is a pipe end          */
     void        *socket;        /* non-NULL for an AF_INET socket fd       */
+    void        *event;         /* eventfd/epoll/timerfd object            */
+    int          event_type;    /* EVENT_TYPE_* when event != NULL         */
     int          flock_type;    /* LOCK_SH / LOCK_EX / 0 if not held       */
     uint32_t     flock_owner;   /* pid that holds the flock lock           */
     list_head_t  locks;         /* fcntl record locks (list of flock_rec)  */
@@ -329,6 +331,8 @@ int fs_pipe(int fds[2]);
 
 /** Install an already-created socket object as a new file descriptor. */
 int fs_alloc_socket_fd(void *sock, int flags, int cloexec);
+int fs_alloc_event_fd(void *obj, int type, int flags, int cloexec);
+void *fs_get_event_object(int fd, int *type);
 
 /** Close an open fd. */
 int fs_close(int fd);
