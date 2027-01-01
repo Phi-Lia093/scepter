@@ -110,11 +110,12 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
 See [linux-cap.md](linux-cap.md) for the x86 UAPI support audit (what the
 vendored Linux headers promise versus what this kernel implements).
 
-`AF_INET`/`AF_INET6` TCP, UDP and raw sockets, `AF_PACKET`,
-`AF_NETLINK/NETLINK_ROUTE` dumps and `AF_UNIX` `socketpair` are implemented
-through both `socketcall` and direct syscalls; `sendmmsg`/`recvmmsg` are
-implemented for `mmsghdr` arrays.  IPv6 transport is loopback-only, netlink is
-read-only, and AF_UNIX supports socketpair only; see [net.md](net.md). No
+`AF_INET`/`AF_INET6` TCP, UDP and raw sockets, `AF_PACKET` with classic BPF/
+fanout/TPACKET_V1 rings, `AF_NETLINK/NETLINK_ROUTE` dumps and basic setters,
+and `AF_UNIX` socketpair/named stream sockets are implemented through both
+`socketcall` and direct syscalls; `sendmmsg`/`recvmmsg` work for `mmsghdr`
+arrays.  IPv6 has Ethernet NDP/SLAAC/DHCPv6, while the subsystem still has
+documented compatibility gaps (see [net.md](net.md)). No
 `futex`, System V IPC, POSIX
 message queues, AIO, `epoll`/`eventfd`/`timerfd`/`signalfd`,
 `inotify`/`fanotify`, `openat2`, `seccomp`, `bpf`, `keyctl`, `arch_prctl`,

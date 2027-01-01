@@ -10,6 +10,8 @@
 #include "net/socket.h"
 #include "fs/fs.h"
 #include "mm/slab.h"
+#include "mm/buddy.h"
+#include "paging.h"
 #include "kernel/sched.h"
 #include "uaccess.h"
 #include "errno.h"
@@ -56,6 +58,48 @@ static socket_t g_sockets[SOCK_MAX];
 static uint16_t g_next_port = 40000;
 static uint32_t g_socket_serial;
 
+#define UNIX_NAMED_MAX 32
+typedef struct { int used; char path[108]; socket_t *socket; } unix_named_t;
+static unix_named_t g_unix_named[UNIX_NAMED_MAX];
+
+static unix_named_t *unix_named_find(const char *path)
+{
+    for (int i = 0; i < UNIX_NAMED_MAX; i++)
+        if (g_unix_named[i].used && strcmp(g_unix_named[i].path, path) == 0)
+            return &g_unix_named[i];
+    return NULL;
+}
+
+static void unix_named_unbind(socket_t *s)
+{
+    for (int i = 0; i < UNIX_NAMED_MAX; i++)
+        if (g_unix_named[i].used && g_unix_named[i].socket == s)
+            g_unix_named[i].used = 0;
+}
+
+static int unix_path_copy(const void *addr, uint32_t len, char out[108])
+{
+    if (!addr || len < 2)
+        return -EINVAL;
+    struct sockaddr_un u;
+    memset(&u, 0, sizeof(u));
+    uint32_t n = len < sizeof(u) ? len : sizeof(u);
+    if (copy_from_user(&u, addr, n) < 0)
+        return -EFAULT;
+    if (u.sun_family != AF_UNIX)
+        return -EAFNOSUPPORT;
+    if (u.sun_path[0] == 0)
+        return -EOPNOTSUPP;       /* abstract names not implemented */
+    int nul = 0;
+    for (int i = 0; i < 108; i++)
+        if (u.sun_path[i] == 0) { nul = 1; break; }
+    if (!nul)
+        return -ENAMETOOLONG;
+    memcpy(out, u.sun_path, 108);
+    return 0;
+}
+
+static int sock_packet_tx_ring_flush(socket_t *s);
 static int sock_send_kernel(socket_t *s, open_file_t *file,
                             const uint8_t *buf, uint32_t len, int flags,
                             const sock_peer_t *dst, int have_dst);
@@ -131,6 +175,10 @@ static void sock_slot_destroy(socket_t *s)
         kfree(s->ooo_buf);
     if (s->ooo_valid)
         kfree(s->ooo_valid);
+    if (s->filter_insns)
+        kfree(s->filter_insns);
+    if (s->ring_mem)
+        page_free(s->ring_mem);
     memset(s, 0, sizeof(*s));
 }
 
@@ -253,6 +301,13 @@ socket_t *sock_alloc(int domain, int type, int protocol, int *err_out)
             s->snd_ssthresh = 65535;
             s->mss_peer = SOCK_TCP_MSS;
             s->rcv_wscale = 3;
+            s->keepalive_idle = 7200;
+            s->keepalive_intvl = 75;
+            s->keepalive_cnt = 9;
+            s->cc_algo = 1;
+            s->rack_rtt_min = 20;
+            s->rack_rtt = 100;
+            s->last_activity = net_now_ticks();
         } else if (kind == SOCK_KIND_UNIX) {
             s->rx_buf = (uint8_t *)kalloc(SOCK_TCP_RX_BUF);
             if (!s->rx_buf) {
@@ -275,6 +330,7 @@ void sock_close(void *sock)
         return;
 
     if (s->kind == SOCK_KIND_UNIX) {
+        unix_named_unbind(s);
         sock_slot_destroy(s);
         return;
     }
@@ -316,7 +372,8 @@ int sock_poll(void *sock)
         return POLLERR | POLLHUP;
     if (s->kind == SOCK_KIND_UNIX) {
         int mask = 0;
-        if (s->rx_len > 0 || s->rx_eof)
+        if (s->rx_len > 0 || s->rx_eof ||
+            (s->tcp_state == TCP_LISTEN && s->accept_count > 0))
             mask |= POLLIN;
         if (s->peer && !s->peer->rx_eof)
             mask |= POLLOUT;
@@ -554,8 +611,11 @@ int sock_write(void *sock, const void *buf, size_t count, int flags)
         return sock_send_kernel(s, NULL, (const uint8_t *)buf,
                                 (uint32_t)count, flags, &dst, 1);
     }
-    if (s->kind == SOCK_KIND_PACKET)
+    if (s->kind == SOCK_KIND_PACKET) {
+        if (s->ring_tx)
+            return sock_packet_tx_ring_flush(s);
         return -EDESTADDRREQ;
+    }
     if (s->kind == SOCK_KIND_NETLINK) {
         int r = sock_netlink_handle(s, (const uint8_t *)buf, (uint32_t)count);
         return r < 0 ? r : (int)count;
@@ -593,6 +653,113 @@ void sock_raw_deliver(net_iface_t *iface, const uint8_t src_ip[4],
     }
 }
 
+static uint32_t bpf_ld(const uint8_t *p, uint32_t k, uint32_t n, int *ok)
+{
+    *ok = 1;
+    if (k + n > 65535) { *ok = 0; return 0; }
+    if (n == 1) return p[k];
+    if (n == 2) return net_rd16(p + k);
+    return net_rd32(p + k);
+}
+
+/* Small classic-BPF interpreter.  It covers the common seccomp/tcpdump-style
+ * loads, ALU ops, jumps and RET K/A forms used by socket filters. */
+static uint32_t sock_bpf_run(const struct sock_filter *f, uint16_t flen,
+                             const uint8_t *data, uint32_t len)
+{
+    uint32_t A = 0, X = 0, M[16];
+    int pc = 0;
+    memset(M, 0, sizeof(M));
+    while (pc < (int)flen) {
+        const struct sock_filter *ins = &f[pc];
+        uint16_t c = ins->code;
+        uint32_t k = ins->k;
+        int ok = 1;
+        uint32_t val;
+        switch (c) {
+        case 0x00: A = k; break;                         /* LD IMM */
+        case 0x20:                                           /* LD W ABS */
+            val = bpf_ld(data, k, 4, &ok); if (!ok) return 0; A = val; break;
+        case 0x28:                                           /* LD H ABS */
+            val = bpf_ld(data, k, 2, &ok); if (!ok) return 0; A = val; break;
+        case 0x30:                                           /* LD B ABS */
+            if (k >= len) return 0; A = data[k]; break;
+        case 0x40:
+            val = bpf_ld(data, X + k, 4, &ok); if (!ok) return 0; A = val; break;
+        case 0x48:
+            val = bpf_ld(data, X + k, 2, &ok); if (!ok) return 0; A = val; break;
+        case 0x50:
+            if (X + k >= len) return 0; A = data[X + k]; break;
+        case 0x60: A = M[k & 15]; break;                  /* LD MEM */
+        case 0x80: A = len; break;                       /* LD LEN */
+        case 0x02: M[k & 15] = A; break;                  /* ST */
+        case 0x03: M[k & 15] = X; break;                  /* STX */
+        case 0x07: X = A; break;                          /* TAX */
+        case 0x87: A = X; break;                          /* TXA */
+        case 0x04: A += k; break;
+        case 0x14: A -= k; break;
+        case 0x24: A *= k; break;
+        case 0x34: if (!k) return 0; A /= k; break;
+        case 0x44: A |= k; break;
+        case 0x54: A &= k; break;
+        case 0x64: A <<= (k & 31); break;
+        case 0x74: A >>= (k & 31); break;
+        case 0x84: A = (uint32_t)-(int32_t)A; break;
+        case 0x0c: A += X; break;
+        case 0x1c: A -= X; break;
+        case 0x2c: A *= X; break;
+        case 0x3c: if (!X) return 0; A /= X; break;
+        case 0x4c: A |= X; break;
+        case 0x5c: A &= X; break;
+        case 0x6c: A <<= (X & 31); break;
+        case 0x7c: A >>= (X & 31); break;
+        case 0x05: pc += (int)k; continue;                /* JA */
+        case 0x15: pc += (A == k) ? ins->jt : ins->jf; continue;
+        case 0x25: pc += (A > k) ? ins->jt : ins->jf; continue;
+        case 0x35: pc += (A >= k) ? ins->jt : ins->jf; continue;
+        case 0x45: pc += (A & k) ? ins->jt : ins->jf; continue;
+        case 0x1d: pc += (A == X) ? ins->jt : ins->jf; continue;
+        case 0x2d: pc += (A > X) ? ins->jt : ins->jf; continue;
+        case 0x3d: pc += (A >= X) ? ins->jt : ins->jf; continue;
+        case 0x4d: pc += (A & X) ? ins->jt : ins->jf; continue;
+        case 0x06: return k;                              /* RET K */
+        case 0x16: return A;                              /* RET A */
+        default: return 0;                                /* unsupported */
+        }
+        pc++;
+    }
+    return 0;
+}
+
+static void packet_ring_deliver(socket_t *s, const uint8_t *frame, uint32_t len)
+{
+    if (!s->ring_mem || s->ring_tx || !s->ring_frame_size || !s->ring_frame_nr)
+        return;
+    uint32_t fpb = s->ring_block_size / s->ring_frame_size;
+    if (!fpb) return;
+    for (uint32_t slot = 0; slot < s->ring_frame_nr; slot++) {
+        uint32_t block = slot / fpb, frame_idx = slot % fpb;
+        uint32_t off = block * s->ring_block_size + frame_idx * s->ring_frame_size;
+        if (off + sizeof(struct tpacket_hdr) > s->ring_len)
+            break;
+        struct tpacket_hdr *h = (struct tpacket_hdr *)((uint8_t *)s->ring_mem + off);
+        if (h->tp_status != TP_STATUS_KERNEL)
+            continue;
+        uint32_t room = s->ring_frame_size - 32;
+        if (len > room) len = room;
+        memcpy((uint8_t *)h + 32, frame, len);
+        h->tp_len = len;
+        h->tp_snaplen = len;
+        h->tp_mac = 32;
+        h->tp_net = 32 + (s->type == SOCK_RAW ? 14 : 0);
+        h->tp_sec = net_now_ticks() / 100;
+        h->tp_usec = (net_now_ticks() % 100) * 10000;
+        h->tp_status = TP_STATUS_USER;
+        wake_all();
+        return;
+    }
+}
+
 void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len)
 {
     if (!iface || iface->type != NET_IFACE_ETHERNET || !frame || len < 14)
@@ -604,6 +771,7 @@ void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len)
         return;
     uint16_t etype = net_rd16(frame + 12);
     uint16_t proto_be = (uint16_t)((etype >> 8) | (etype << 8));
+    uint32_t fanout_pick = (uint32_t)net_now_ticks();
     for (int i = 0; i < SOCK_MAX; i++) {
         socket_t *s = &g_sockets[i];
         if (!s->used || s->kind != SOCK_KIND_PACKET)
@@ -617,6 +785,28 @@ void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len)
         uint32_t n = len - off;
         if (n > SOCK_DGRAM_MAX)
             n = SOCK_DGRAM_MAX;
+        if (s->filter_len &&
+            sock_bpf_run(s->filter_insns, s->filter_len, frame + off, n) == 0)
+            continue;
+        if (s->fanout_id) {
+            /* Round-robin among sockets in the same fanout group. */
+            int group_count = 0, group_pos = 0;
+            for (int j = 0; j < SOCK_MAX; j++) {
+                socket_t *q = &g_sockets[j];
+                if (q->used && q->kind == SOCK_KIND_PACKET &&
+                    q->fanout_id == s->fanout_id) {
+                    if (q == s) group_pos = group_count;
+                    group_count++;
+                }
+            }
+            if (group_count && (fanout_pick % (uint32_t)group_count) !=
+                               (uint32_t)group_pos)
+                continue;
+        }
+        if (s->ring_mem) {
+            packet_ring_deliver(s, frame, len);
+            continue;
+        }
         if (s->rxq_count >= SOCK_UDP_Q)
             continue;
         sock_dgram_t *d = &s->rxq[s->rxq_tail];
@@ -987,6 +1177,8 @@ int sock_udp6_sendto(socket_t *s, const void *data, uint32_t len,
 static int sock_packet_send(socket_t *s, const uint8_t *buf, uint32_t len,
                             const void *user_addr, uint32_t alen)
 {
+    if (s->ring_tx && (!user_addr || alen == 0))
+        return sock_packet_tx_ring_flush(s);
     struct sockaddr_ll ll;
     if (!user_addr || alen < sizeof(ll) ||
         copy_from_user(&ll, user_addr, sizeof(ll)) < 0)
@@ -1022,6 +1214,49 @@ static int sock_packet_send(socket_t *s, const uint8_t *buf, uint32_t len,
     }
     int r = net_transmit(iface, frame, flen);
     return r < 0 ? r : (int)len;
+}
+
+int sock_mmap(void *sock, uint32_t length, uint32_t *phys)
+{
+    socket_t *s = (socket_t *)sock;
+    if (!s || s->kind != SOCK_KIND_PACKET || !s->ring_mem || !phys)
+        return -EINVAL;
+    if (length > s->ring_len)
+        return -EINVAL;
+    *phys = s->ring_phys;
+    return 0;
+}
+
+static int sock_packet_tx_ring_flush(socket_t *s)
+{
+    if (!s || !s->ring_mem || !s->ring_tx || !s->ring_frame_size)
+        return -EINVAL;
+    net_iface_t *iface = (s->ifindex > 0 && s->ifindex <= net_iface_count()) ?
+                         net_get_iface(s->ifindex - 1) : net_get_iface(1);
+    if (!iface)
+        return -ENODEV;
+    uint32_t fpb = s->ring_block_size / s->ring_frame_size;
+    int count = 0;
+    for (uint32_t slot = 0; slot < s->ring_frame_nr; slot++) {
+        uint32_t off = (slot / fpb) * s->ring_block_size +
+                       (slot % fpb) * s->ring_frame_size;
+        if (off + 32 > s->ring_len)
+            break;
+        struct tpacket_hdr *h = (struct tpacket_hdr *)((uint8_t *)s->ring_mem + off);
+        if (h->tp_status != TP_STATUS_SEND_REQUEST)
+            continue;
+        uint32_t n = h->tp_snaplen ? h->tp_snaplen : h->tp_len;
+        if (n > s->ring_frame_size - 32)
+            n = s->ring_frame_size - 32;
+        if (n > 14) {
+            net_transmit(iface, (uint8_t *)h + 32, n);
+            count++;
+        }
+        h->tp_status = TP_STATUS_AVAILABLE;
+    }
+    if (count)
+        wake_all();
+    return count;
 }
 
 int sock_sys_socket(int domain, int type, int protocol)
@@ -1102,7 +1337,31 @@ int sock_sys_bind(int fd, const void *addr, uint32_t len)
     if (!s)
         return err;
     int r;
-    if (s->kind == SOCK_KIND_RAW_ICMP) {
+    if (s->kind == SOCK_KIND_UNIX) {
+        char path[108];
+        r = unix_path_copy(addr, len, path);
+        if (r == 0) {
+            if (s->bound) {
+                r = -EINVAL;
+            } else if (unix_named_find(path)) {
+                r = -EADDRINUSE;
+            } else {
+                for (int i = 0; i < UNIX_NAMED_MAX; i++) {
+                    if (!g_unix_named[i].used) {
+                        g_unix_named[i].used = 1;
+                        memcpy(g_unix_named[i].path, path, 108);
+                        g_unix_named[i].socket = s;
+                        memcpy(s->unix_path, path, 108);
+                        s->bound = 1;
+                        r = 0;
+                        break;
+                    }
+                    if (i == UNIX_NAMED_MAX - 1)
+                        r = -ENOSPC;
+                }
+            }
+        }
+    } else if (s->kind == SOCK_KIND_RAW_ICMP) {
         r = 0;
     } else if (s->kind == SOCK_KIND_NETLINK) {
         struct sockaddr_nl nl;
@@ -1188,6 +1447,41 @@ int sock_sys_connect(int fd, const void *addr, uint32_t len)
     socket_t *s = sock_from_fd(fd, &file, &err);
     if (!s)
         return err;
+    if (s->kind == SOCK_KIND_UNIX) {
+        char path[108];
+        int r = unix_path_copy(addr, len, path);
+        if (r < 0) {
+            fs_file_put(file);
+            return r;
+        }
+        unix_named_t *b = unix_named_find(path);
+        if (!b || b->socket == s) {
+            fs_file_put(file);
+            return -ENOENT;
+        }
+        socket_t *listener = b->socket;
+        if (listener->tcp_state != TCP_LISTEN ||
+            listener->accept_count >= listener->backlog) {
+            fs_file_put(file);
+            return -ECONNREFUSED;
+        }
+        socket_t *server = sock_alloc(AF_UNIX, SOCK_STREAM, 0, &err);
+        if (!server) {
+            fs_file_put(file);
+            return err;
+        }
+        s->peer = server;
+        server->peer = s;
+        s->connected = 1;
+        server->connected = 1;
+        listener->accept_q[listener->accept_tail] = server;
+        listener->accept_tail = (listener->accept_tail + 1) % SOCK_TCP_BACKLOG;
+        listener->accept_count++;
+        server->parent = listener;
+        wake_all();
+        fs_file_put(file);
+        return 0;
+    }
     if (s->kind == SOCK_KIND_NETLINK) {
         struct sockaddr_nl nl;
         if (!addr || len < sizeof(nl)) {
@@ -1353,6 +1647,20 @@ int sock_sys_listen(int fd, int backlog)
     if (!s)
         return err;
     int r = 0;
+    if (s->kind == SOCK_KIND_UNIX) {
+        if (!s->bound) {
+            r = -EINVAL;
+        } else {
+            if (backlog <= 0) backlog = 1;
+            if (backlog > SOCK_TCP_BACKLOG) backlog = SOCK_TCP_BACKLOG;
+            s->backlog = backlog;
+            s->tcp_state = TCP_LISTEN;
+            s->accept_head = s->accept_tail = s->accept_count = 0;
+            r = 0;
+        }
+        fs_file_put(file);
+        return r;
+    }
     if (s->kind != SOCK_KIND_TCP) {
         r = -EOPNOTSUPP;
     } else if (s->tcp_state != TCP_CLOSED && s->tcp_state != TCP_LISTEN) {
@@ -1379,7 +1687,8 @@ int sock_sys_accept4(int fd, void *addr, uint32_t *len, int flags)
     socket_t *s = sock_from_fd(fd, &file, &err);
     if (!s)
         return err;
-    if (s->kind != SOCK_KIND_TCP || s->tcp_state != TCP_LISTEN) {
+    if ((s->kind != SOCK_KIND_TCP && s->kind != SOCK_KIND_UNIX) ||
+        s->tcp_state != TCP_LISTEN) {
         fs_file_put(file);
         return -EINVAL;
     }
@@ -1420,7 +1729,30 @@ int sock_sys_accept4(int fd, void *addr, uint32_t *len, int flags)
     }
     if (addr && len) {
         int r;
-        if (child->domain == AF_INET6) {
+        if (child->domain == AF_UNIX) {
+            struct sockaddr_un u;
+            memset(&u, 0, sizeof(u));
+            u.sun_family = AF_UNIX;
+            /* Named listener path identifies the server side of the accepted
+             * connection; peers have no bound name yet. */
+            memcpy(u.sun_path, s->unix_path, 108);
+            uint32_t cap = 0;
+            if (copy_from_user(&cap, len, sizeof(cap)) < 0) {
+                fs_file_put(file);
+                return -EFAULT;
+            }
+            uint32_t n = cap < sizeof(u) ? cap : sizeof(u);
+            if (n && copy_to_user(addr, &u, n) < 0) {
+                fs_file_put(file);
+                return -EFAULT;
+            }
+            uint32_t actual = sizeof(u);
+            if (copy_to_user(len, &actual, sizeof(actual)) < 0) {
+                fs_file_put(file);
+                return -EFAULT;
+            }
+            r = 0;
+        } else if (child->domain == AF_INET6) {
             sock_peer_t p;
             memset(&p, 0, sizeof(p));
             p.family = AF_INET6;
@@ -1447,6 +1779,22 @@ int sock_sys_getsockname(int fd, void *addr, uint32_t *len)
     socket_t *s = sock_from_fd(fd, NULL, &err);
     if (!s)
         return err;
+    if (s->domain == AF_UNIX) {
+        struct sockaddr_un u;
+        memset(&u, 0, sizeof(u));
+        u.sun_family = AF_UNIX;
+        memcpy(u.sun_path, s->unix_path, 108);
+        uint32_t cap = 0;
+        if (!len || copy_from_user(&cap, len, sizeof(cap)) < 0)
+            return -EFAULT;
+        uint32_t n = cap < sizeof(u) ? cap : sizeof(u);
+        if (n && copy_to_user(addr, &u, n) < 0)
+            return -EFAULT;
+        uint32_t actual = sizeof(u);
+        if (copy_to_user(len, &actual, sizeof(actual)) < 0)
+            return -EFAULT;
+        return 0;
+    }
     if (s->domain == AF_INET6) {
         sock_peer_t p;
         memset(&p, 0, sizeof(p));
@@ -1976,6 +2324,37 @@ int sock_sys_setsockopt(int fd, int level, int optname,
         case SO_BROADCAST:
             s->broadcast = val ? 1 : 0;
             return 0;
+        case SO_ATTACH_FILTER: {
+            if (!optval || optlen < sizeof(struct sock_fprog))
+                return -EINVAL;
+            struct sock_fprog fp;
+            if (copy_from_user(&fp, optval, sizeof(fp)) < 0)
+                return -EFAULT;
+            if (fp.len == 0) {
+                if (s->filter_insns) kfree(s->filter_insns);
+                s->filter_insns = NULL;
+                s->filter_len = 0;
+                return 0;
+            }
+            if (fp.len > 64)
+                return -EINVAL;
+            struct sock_filter *nf = (struct sock_filter *)kalloc(fp.len * 8);
+            if (!nf)
+                return -ENOMEM;
+            if (copy_from_user(nf, fp.filter, fp.len * 8) < 0) {
+                kfree(nf);
+                return -EFAULT;
+            }
+            if (s->filter_insns) kfree(s->filter_insns);
+            s->filter_insns = nf;
+            s->filter_len = fp.len;
+            return 0;
+        }
+        case SO_DETACH_FILTER:
+            if (s->filter_insns) kfree(s->filter_insns);
+            s->filter_insns = NULL;
+            s->filter_len = 0;
+            return 0;
         case SO_RCVBUF:
             if (val < 4096) val = 4096;
             if (val > 65536) val = 65536;
@@ -1987,6 +2366,11 @@ int sock_sys_setsockopt(int fd, int level, int optname,
             s->sndbuf = (uint32_t)val;
             return 0;
         case SO_KEEPALIVE:
+            s->keepalive_on = val ? 1 : 0;
+            s->last_activity = net_now_ticks();
+            s->keepalive_probes = 0;
+            s->keepalive_at = 0;
+            return 0;
         case SO_DEBUG:
         case SO_DONTROUTE:
         case SO_OOBINLINE:
@@ -2023,15 +2407,82 @@ int sock_sys_setsockopt(int fd, int level, int optname,
             s->tcp_nodelay = val ? 1 : 0;
             return 0;
         }
-        if (optname == TCP_MAXSEG || optname == TCP_KEEPIDLE ||
-            optname == TCP_KEEPINTVL || optname == TCP_KEEPCNT)
+        if ((optname == TCP_KEEPIDLE || optname == TCP_KEEPINTVL ||
+             optname == TCP_KEEPCNT) && optlen >= sizeof(int)) {
+            if (!optval || copy_from_user(&val, optval, sizeof(val)) < 0)
+                return -EFAULT;
+            if (val <= 0)
+                return -EINVAL;
+            if (optname == TCP_KEEPIDLE) s->keepalive_idle = (uint32_t)val;
+            else if (optname == TCP_KEEPINTVL) s->keepalive_intvl = (uint32_t)val;
+            else s->keepalive_cnt = (uint32_t)val;
+            return 0;
+        }
+        if (optname == 13 && optval && optlen > 1) { /* TCP_CONGESTION */
+            char name[16];
+            uint32_t n = optlen < sizeof(name) - 1 ? optlen : sizeof(name) - 1;
+            if (copy_from_user(name, optval, n) < 0)
+                return -EFAULT;
+            name[n] = 0;
+            if (strncmp(name, "cubic", 5) == 0 ||
+                strncmp(name, "bic", 3) == 0) {
+                s->cc_algo = 1;
+                return 0;
+            }
+            if (strncmp(name, "reno", 4) == 0) {
+                s->cc_algo = 0;
+                return 0;
+            }
+            return -ENOPROTOOPT;
+        }
+        if (optname == TCP_MAXSEG)
             return 0;
         return -ENOPROTOOPT;
     }
     if (level == IPPROTO_IPV6 || level == IPPROTO_ICMPV6)
         return 0;                 /* hop-limit/interface/filter options */
-    if (level == SOL_PACKET)
+    if (level == SOL_PACKET) {
+        if (optname == PACKET_FANOUT && optlen >= sizeof(int)) {
+            int arg;
+            if (!optval || copy_from_user(&arg, optval, sizeof(arg)) < 0)
+                return -EFAULT;
+            s->fanout_id = (uint32_t)(arg & 0xffff);
+            s->fanout_mode = (uint32_t)((uint32_t)arg >> 16);
+            return 0;
+        }
+        if (optname == PACKET_VERSION)
+            return 0;
+        if (optname == PACKET_RX_RING || optname == PACKET_TX_RING) {
+            if (s->kind != SOCK_KIND_PACKET || optlen < sizeof(struct tpacket_req))
+                return -EINVAL;
+            struct tpacket_req r;
+            if (copy_from_user(&r, optval, sizeof(r)) < 0)
+                return -EFAULT;
+            if (!r.tp_block_size || !r.tp_block_nr || !r.tp_frame_size ||
+                !r.tp_frame_nr || r.tp_frame_size > r.tp_block_size ||
+                r.tp_frame_size < 64)
+                return -EINVAL;
+            uint32_t total = r.tp_block_size * r.tp_block_nr;
+            if (total > (1u << 20) || r.tp_frame_nr > 4096)
+                return -EINVAL;
+            void *mem = page_alloc(total);
+            if (!mem)
+                return -ENOMEM;
+            memset(mem, 0, total);
+            if (s->ring_mem)
+                page_free(s->ring_mem);
+            s->ring_mem = mem;
+            s->ring_phys = VIRT_TO_PHYS(mem);
+            s->ring_len = total;
+            s->ring_block_size = r.tp_block_size;
+            s->ring_block_nr = r.tp_block_nr;
+            s->ring_frame_size = r.tp_frame_size;
+            s->ring_frame_nr = r.tp_frame_nr;
+            s->ring_tx = (optname == PACKET_TX_RING);
+            return 0;
+        }
         return 0;
+    }
     return -ENOPROTOOPT;
 }
 

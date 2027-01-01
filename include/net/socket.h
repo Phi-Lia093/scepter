@@ -53,6 +53,15 @@
 #define SO_BROADCAST    6
 #define SO_SNDBUF       7
 #define SO_RCVBUF       8
+#define SO_ATTACH_FILTER 26
+#define SO_DETACH_FILTER 27
+
+#define PACKET_RX_RING  5
+#define PACKET_VERSION  10
+#define PACKET_TX_RING  13
+#define PACKET_FANOUT   18
+#define TPACKET_V1      0
+
 #define SO_KEEPALIVE    9
 #define SO_OOBINLINE    10
 #define SO_NO_CHECK     11
@@ -172,6 +181,12 @@ struct sockaddr_ll {
     uint8_t  sll_addr[8];
 };
 
+struct sockaddr_un {
+    uint16_t sun_family;
+    char     sun_path[108];
+};
+
+
 struct iovec;
 
 struct msghdr {
@@ -274,6 +289,44 @@ struct ifconf {
 #define RTPROT_KERNEL   2
 #define RTN_UNICAST     1
 
+/* Classic BPF (socket filter) ABI */
+struct sock_filter {
+    uint16_t code;
+    uint8_t  jt;
+    uint8_t  jf;
+    uint32_t k;
+};
+
+struct sock_fprog {
+    uint16_t             len;
+    struct sock_filter  *filter;
+};
+
+/* Packet mmap ring request (subset of Linux tpacket_req) */
+struct tpacket_req {
+    uint32_t tp_block_size;
+    uint32_t tp_block_nr;
+    uint32_t tp_frame_size;
+    uint32_t tp_frame_nr;
+};
+
+#define TP_STATUS_KERNEL      0
+#define TP_STATUS_USER        1
+#define TP_STATUS_COPY        2
+#define TP_STATUS_LOSING      4
+#define TP_STATUS_SEND_REQUEST 1
+#define TP_STATUS_AVAILABLE   0
+
+struct tpacket_hdr {
+    uint32_t tp_status;
+    uint32_t tp_len;
+    uint32_t tp_snaplen;
+    uint16_t tp_mac;
+    uint16_t tp_net;
+    uint32_t tp_sec;
+    uint32_t tp_usec;
+};
+
 struct sockaddr_nl {
     uint16_t nl_family;
     uint16_t nl_pad;
@@ -309,6 +362,16 @@ struct ifaddrmsg {
     uint8_t  ifa_flags;
     uint8_t  ifa_scope;
     uint32_t ifa_index;
+};
+
+struct ndmsg {
+    uint8_t  ndm_family;
+    uint8_t  ndm_pad1;
+    uint16_t ndm_pad2;
+    int32_t  ndm_ifindex;
+    uint16_t ndm_state;
+    uint8_t  ndm_flags;
+    uint8_t  ndm_type;
 };
 
 struct rtmsg {
@@ -443,6 +506,20 @@ typedef struct socket {
     struct socket *peer;          /* AF_UNIX socketpair peer */
     int          ifindex;         /* AF_PACKET bound ifindex (0 = all) */
     uint16_t     packet_proto;    /* AF_PACKET sll_protocol (network order) */
+    char         unix_path[108];  /* named AF_UNIX bind path */
+    uint32_t     fanout_id;
+    uint32_t     fanout_mode;
+    struct sock_filter *filter_insns;
+    uint16_t     filter_len;
+    void        *ring_mem;
+    uint32_t     ring_phys;
+    uint32_t     ring_len;
+    uint32_t     ring_block_size;
+    uint32_t     ring_block_nr;
+    uint32_t     ring_frame_size;
+    uint32_t     ring_frame_nr;
+    uint32_t     ring_head;
+    int          ring_tx;
     uint32_t     nl_pid;          /* AF_NETLINK local port id */
     uint32_t     nl_groups;       /* AF_NETLINK multicast groups */
 
@@ -479,6 +556,39 @@ typedef struct socket {
     uint8_t     *ooo_buf;
     uint8_t     *ooo_valid;
 
+    /* TCP timestamps/PAWS, keepalive, delayed ACK, SACK recovery, RACK,
+     * CUBIC/BIC congestion control and pacing state. */
+    uint8_t      ts_ok;
+    uint8_t      ts_recent_ok;
+    uint32_t     ts_recent;
+    uint32_t     ts_last_ack_sent;
+    uint32_t     peer_tsval;
+    uint32_t     peer_tsecr;
+    uint8_t      peer_ts_seen;
+    uint8_t      delayed_ack_pending;
+    uint32_t     ack_due_at;
+    uint8_t      keepalive_on;
+    uint32_t     keepalive_idle;
+    uint32_t     keepalive_intvl;
+    uint32_t     keepalive_cnt;
+    uint8_t      keepalive_probes;
+    uint32_t     last_activity;
+    uint32_t     keepalive_at;
+    uint32_t     sack_start[4];
+    uint32_t     sack_end[4];
+    uint8_t      sack_count;
+    uint32_t     rack_end_seq;
+    uint32_t     rack_xmit_tick;
+    uint32_t     rack_rtt_min;
+    uint32_t     rack_rtt;
+    uint32_t     rack_timer_at;
+    uint8_t      cc_algo;
+    uint32_t     cubic_wmax;
+    uint32_t     cubic_k;
+    uint32_t     cubic_epoch;
+    uint32_t     cubic_origin;
+    uint32_t     pacing_next;
+
     /* IPv6 endpoint addresses (AF_INET6 sockets). */
     uint8_t      local_ip6[16];
     uint8_t      remote_ip6[16];
@@ -486,6 +596,7 @@ typedef struct socket {
 
 /* ---- socket layer, implemented in net/socket.c ---- */
 void sock_close(void *sock);
+int  sock_mmap(void *sock, uint32_t length, uint32_t *phys);
 int  sock_read(void *sock, void *buf, size_t count, int flags);
 int  sock_write(void *sock, const void *buf, size_t count, int flags);
 int  sock_poll(void *sock);

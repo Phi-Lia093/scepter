@@ -1269,6 +1269,8 @@ int fs_mmap(int fd, uint32_t length, uint32_t *phys)
     if (!fde || !fde->file) return -1;
     
     open_file_t *file = fde->file;
+    if (file->socket)
+        return sock_mmap(file->socket, length, phys);
     if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
         return -1;
 

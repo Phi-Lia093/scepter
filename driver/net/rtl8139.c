@@ -278,8 +278,11 @@ static void rtl8139_init_device(pci_device_t *dev)
     rtl_outw(RTL_REG_IntrMask, RTL_IMR_DEFAULT);
     irq_register_named(dev->interrupt_line, rtl8139_irq, "rtl8139");
 
-    /* Send DHCPDISCOVER now; the reply is processed when interrupts start. */
+    /* Send DHCPDISCOVER / RS / DHCPv6 Solicit now; replies are processed
+     * when interrupts start. */
     net_dhcp_start(&g_iface);
+    net_ndp_start(&g_iface);
+    net_dhcp6_start(&g_iface);
 
     uint16_t bmsr = rtl_inw(RTL_REG_BMSR);
     printk("[RTL8139] %02x:%02x.%x eth0 MAC %02x:%02x:%02x:%02x:%02x:%02x"

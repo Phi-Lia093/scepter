@@ -121,6 +121,30 @@ static void arp_learn(const uint8_t ip[4], const uint8_t mac[6], uint32_t now)
     arp_flush_pending(ip, mac);
 }
 
+int net_arp_get(int index, uint8_t ip[4], uint8_t mac[6], uint32_t *expires)
+{
+    uint32_t now = net_now_ticks();
+    int seen = 0;
+    for (int i = 0; i < ARP_CACHE_SIZE; i++) {
+        if (!g_cache[i].used)
+            continue;
+        if ((int32_t)(g_cache[i].expires - now) <= 0) {
+            g_cache[i].used = 0;
+            continue;
+        }
+        if (seen != index) {
+            seen++;
+            continue;
+        }
+        memcpy(ip, g_cache[i].ip, 4);
+        memcpy(mac, g_cache[i].mac, 6);
+        if (expires)
+            *expires = g_cache[i].expires;
+        return 1;
+    }
+    return 0;
+}
+
 void net_arp_timer_tick(void)
 {
     uint32_t now = net_now_ticks();

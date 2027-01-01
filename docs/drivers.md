@@ -111,7 +111,7 @@ copy. Filesystem metadata and data therefore observe coherent cached reads.
 | ATAPI CD | Bus-master DMA | PIO | I/O error |
 | AHCI | PCI SATA controller (requires TSC), IRQ completion | Polled completion when IRQ is unusable; disabled without TSC | no AHCI disks |
 | Floppy | FDC DMA channel 2, polled FDC | media is probed lazily per drive | no media/controller |
-| Network | RTL8139 via PCI, loopback, AF_INET/AF_INET6/IPv4/ICMP/UDP/TCP, AF_PACKET, NETLINK_ROUTE dumps | Loopback is always present; DHCP starts automatically | no additional NIC drivers, Ethernet IPv6/NDP/SLAAC, packet mmap/fanout or netlink write API |
+| Network | RTL8139 PCI Ethernet, loopback, IPv4/IPv6, NDP/SLAAC/DHCPv6, TCP with advanced recovery/timing, AF_PACKET rings/BPF/fanout, rtnetlink get/set, named AF_UNIX | Loopback is always present; DHCPv4/DHCPv6/RS start automatically | no additional NIC drivers; IPv6 forwarding/DAD/IA_PD, full Linux TCP/RACK/CC framework and non-route netlink remain out of scope |
 | ACPI shutdown | FADT PM1a/PM1b S5 write | Halts if PM1 is unavailable | manual power-off |
 | Console output | Active display (graphics console or VGA text) plus serial | Serial-only once userspace `tty_clear` claims VGA | - |
 

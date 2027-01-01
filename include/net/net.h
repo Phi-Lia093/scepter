@@ -58,6 +58,10 @@ typedef struct net_iface {
     uint8_t         gw[4];
     uint8_t         dns[4];
     uint8_t         ip6[16];      /* IPv6 link-local address (EUI-64 / ::1) */
+    uint8_t         ip6_global[16]; /* SLAAC or DHCPv6 global address */
+    uint8_t         ip6_gw[16];     /* IPv6 default router */
+    uint8_t         ip6_dns[16];    /* DHCPv6 DNS server (first) */
+    uint8_t         ip6_prefix_len; /* prefix length of ip6_global */
     uint32_t        mtu;
     uint32_t        type;
     uint32_t        flags;
@@ -72,6 +76,7 @@ typedef struct net_iface {
 int net_arp_send_frame(net_iface_t *iface, const uint8_t next_hop[4],
                          const uint8_t *frame, uint32_t len);
 void net_arp_timer_tick(void);
+int net_arp_get(int index, uint8_t ip[4], uint8_t mac[6], uint32_t *expires);
 
 
 /* Raw-frame userspace ABI retained for compatibility; Linux AF_PACKET is a
@@ -149,6 +154,16 @@ int net_ipv4_send(const uint8_t src[4], const uint8_t dst[4],
 
 /* ---- IPv6 routing / transmit (net/ipv6.c) ---- */
 int net_route6(const uint8_t dst[16], net_iface_t **out);
+int net_ipv6_src_for(net_iface_t *iface, const uint8_t dst[16], uint8_t src[16]);
+void net_ndp_start(net_iface_t *iface);
+void net_ndp_rx(net_iface_t *iface, const uint8_t src[16],
+                const uint8_t dst[16], const uint8_t *data, uint32_t len);
+void net_ndp_timer_tick(void);
+void net_dhcp6_start(net_iface_t *iface);
+void net_dhcp6_rx(net_iface_t *iface, const uint8_t src[16],
+                  const uint8_t *data, uint32_t len);
+void net_dhcp6_timer_tick(void);
+int net_ndp_lookup(net_iface_t *iface, const uint8_t addr[16], uint8_t mac[6]);
 int net_ipv6_send_on(net_iface_t *iface, const uint8_t src[16],
                      const uint8_t dst[16], uint8_t nexthdr,
                      const void *payload, uint32_t len);

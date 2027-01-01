@@ -217,6 +217,8 @@ uint16_t net_checksum_pseudo(const uint8_t src[4], const uint8_t dst[4],
 void net_timer_tick(void)
 {
     net_dhcp_timer_tick();
+    net_ndp_timer_tick();
+    net_dhcp6_timer_tick();
     net_tcp_timer_tick();
     sock_timer_tick();
 }

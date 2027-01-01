@@ -1,9 +1,10 @@
 # Networking
 
 This chapter is the networking reference for Scepter.  It was split out of
-[drivers.md](drivers.md).  The implementation is a single-CPU IPv4/IPv6
-stack with a Linux i386 socket ABI, Ethernet/loopback interfaces, ARP, ICMP,
-UDP, TCP, a kernel DHCPv4 client, userland DNS and BusyBox HTTPS.
+[drivers.md](drivers.md).  The implementation is a single-CPU IPv4/IPv6 host
+stack with a Linux i386 socket ABI, Ethernet/loopback interfaces, ARP/NDP,
+ICMP/ICMPv6, UDP, TCP, DHCPv4/DHCPv6, SLAAC, AF_PACKET, NETLINK_ROUTE, named
+AF_UNIX sockets and BusyBox HTTPS.
 
 ## 1. Overview
 
@@ -11,15 +12,20 @@ UDP, TCP, a kernel DHCPv4 client, userland DNS and BusyBox HTTPS.
 userspace:  ping, ping6, nslookup, wget (HTTP/HTTPS), ip, ifconfig, udhcpc
               | Linux i386 socket syscalls / socketcall / VFS read-write-poll
 net/socket.c  AF_INET/AF_INET6 TCP, UDP, raw ICMP/ICMPv6/raw IPv4
-              AF_PACKET (DGRAM/RAW), AF_NETLINK (NETLINK_ROUTE), AF_UNIX socketpair
+              AF_PACKET DGRAM/RAW + RX/TX rings + classic BPF + fanout
+              AF_NETLINK NETLINK_ROUTE dumps and basic setters
+              AF_UNIX socketpair and named filesystem-path stream sockets
 net/tcp.c     TCP: handshake, data, FIN/RST, OOO reassembly, SACK/WS/MSS,
-              NewReno-style congestion window, retransmission timers
-net/udp.c     IPv4 UDP + DHCP port demux          net/udp6.c  IPv6 UDP
+              timestamps/PAWS, keepalive, delayed ACK, selective retransmit,
+              RACK timer, CUBIC-style congestion control and pacing
+net/udp.c     IPv4 UDP + DHCP port demux          net/udp6.c  IPv6 UDP/DHCPv6
 net/dhcp.c    DHCPv4 DISCOVER/OFFER/REQUEST/ACK + timer retry
+net/dhcp6.c   DHCPv6 IA_NA Solicit/Advertise/Request/Reply client
+net/ndp.c     NDP NS/NA, RS/RA, router discovery and SLAAC
 net/icmp.c    IPv4 echo/raw ICMP                   net/icmp6.c ICMPv6 echo/raw ICMPv6
 net/ipv4.c    IPv4 checksum, routing, fragmentation/reassembly, forwarding
-net/ipv6.c    IPv6 header, checksum, routing and loopback transport
-net/netlink.c rtnetlink link/address/route dumps
+net/ipv6.c    IPv6 header, routing, checksum and Ethernet/loopback transport
+net/netlink.c rtnetlink link/address/route/neighbor messages
 net/arp.c     ARP cache, request/reply, pending-frame queue
 net/net.c     interface registry, checksums, timer dispatch
 net/loopback.c  lo (127.0.0.1/8, ::1/128)
@@ -31,426 +37,296 @@ are the only userspace networking interface.
 
 ## 2. Interfaces and packet path
 
-`net/net.c` keeps a static registry of up to eight `net_iface_t` records.  Each
-record has a name, MAC, IPv4 address/netmask/gateway, DNS server learned from
-DHCP, IPv6 address, MTU, flags, statistics, a driver transmit callback and a
-raw-frame RX queue.  `lo` is registered first and is always up.  `rtl8139_init()`
-registers `eth0` for a PCI 10EC:8139 device, enables I/O and bus mastering,
-allocates the 8 KiB RX ring and four TX buffers, registers the PCI IRQ handler,
-and starts the kernel DHCP client.  The driver skips devices with an invalid
-I/O BAR or all-zero MAC instead of registering a phantom interface.
+`net/net.c` keeps up to eight `net_iface_t` records.  Each has name, MAC,
+IPv4 address/netmask/gateway, DNS server, IPv6 link-local/global addresses,
+IPv6 gateway/DNS, MTU, flags, statistics, a transmit callback and a raw RX
+queue.  `lo` has `127.0.0.1/8` and `::1/128`.  `rtl8139_init()` registers
+`eth0` for a 10EC:8139 device, sets up the 8 KiB RX ring, four TX buffers and
+PCI IRQ, derives the modified-EUI-64 link-local address `fe80::...`, starts
+DHCPv4, sends a Router Solicitation and starts DHCPv6.  Devices with an invalid
+I/O BAR or all-zero MAC are skipped.
 
-RX path:
+RX path: the RTL8139 IRQ drains frames and calls `net_rx()`.  `net_rx()`
+updates statistics, taps every Ethernet frame into AF_PACKET, and passes it to
+protocol demux: ARP (`0x0806`), IPv4 (`0x0800`), IPv6 (`0x86DD`).  IPv4
+validates the header, reassembles fragments and dispatches ICMP, UDP, TCP or
+generic raw IPv4 sockets.  IPv6 validates its 40-byte header, walks
+hop-by-hop/routing/destination extension headers and dispatches ICMPv6
+(including NDP echo and control messages), UDP or TCP.  Loopback feeds raw
+IPv4/IPv6 packets back into `net_rx()`.
 
-1. The RTL8139 IRQ handler drains the DMA ring and calls `net_rx(iface, ...)`.
-2. `net_rx()` updates statistics, taps every Ethernet frame into the
-   `AF_PACKET` receive path, and passes the frame to protocol demux.
-3. Ethernet frames addressed to this MAC, broadcast or multicast are
-   dispatched: `0x0806` to ARP, `0x0800` to IPv4, `0x86DD` to IPv6.
-4. IPv4 validates the header checksum and destination, handles fragments,
-   then dispatches ICMP, UDP, TCP or raw IPv4 sockets.  Loopback transmits a
-   raw IPv4 packet straight back into `net_rx()`.
-5. IPv6 validates the 40-byte header, walks hop-by-hop/routing/destination
-   extension headers and dispatches ICMPv6, UDP or TCP.  `::1` is delivered
-   through loopback.
+Only RTL8139, loopback and a single host interface are supported.  There are
+no NE2000/3c90x/e1000, VLAN, bridge, bonding, multicast-snooping or offload
+drivers.
 
-TX path: protocol code calls `net_ipv4_send_on()`/`net_ipv6_send_on()`.
-IPv4 adds its 20-byte header and checksum.  Loopback transmits the IP packet
-directly.  Ethernet resolves the next hop through ARP, or uses broadcast for
-`255.255.255.255`, the subnet broadcast address and multicast.  The RTL8139
-callback copies the frame into a TX descriptor and starts DMA.
+## 3. ARP and IPv4
 
-The RTL8139 driver supports only the 10EC:8139/8139-compatible PCI function.
-There are no NE2000, 3c90x or e1000 drivers.  There is no VLAN, bridge,
-multicast-subscription or offload support.
+`net/arp.c` has a 16-entry ARP cache (120 s TTL) and 16 pending frames.  It
+learns from ARP requests/replies, answers requests for the interface address,
+and queues frames until a reply arrives.  `ip neigh` uses the cache through
+rtnetlink.  `net_route()` chooses a connected subnet, then the default gateway.
+IPv4 supports fragmentation/reassembly (four slots, 30 s timeout, byte-validity
+bitmap, out-of-order and overlapping fragments; options are stripped on
+reassembly).  Transmission does not fragment larger packets.  Forwarding is
+enabled only by `ip_forward=1` on the kernel command line; it decrements TTL,
+drops TTL-0 and over-MTU packets, and does not generate ICMP errors or
+refragment.  The single-NIC SLIRP test does not exercise two-network transit.
 
-## 3. ARP and IPv4 routing
+## 4. IPv6, NDP, SLAAC and DHCPv6
 
-`net/arp.c` has a 16-entry ARP cache with a 120-second TTL and a 16-entry
-pending-frame queue.  It learns sender mappings from ARP requests and replies.
-A request for the interface's IPv4 address receives an ARP reply.  When IPv4
-needs a MAC not in the cache, the complete Ethernet frame is queued and an
-ARP request is broadcast; the queue is flushed when the reply arrives.  Pending
-frames expire after three seconds.  Broadcast frames bypass ARP.
+`net/ipv6.c` implements the 40-byte IPv6 header, RFC 8200 pseudo-header
+checksum, loopback delivery and Ethernet IPv6 routing.  Source selection uses
+the link-local address for link-local/multicast destinations and the configured
+global address for global traffic.  Routing uses on-link prefixes and the
+learned IPv6 default router.
 
-`net_route()` selects a connected subnet first and then the gateway of the
-first configured interface.  There is no policy routing, source routing or
-multiple routing tables.
+`net/ndp.c` implements host-side RFC 4861 discovery:
 
-## 4. IPv4 fragmentation, reassembly and forwarding
+- Neighbor Solicitation/Advertisement (types 135/136) with source/target
+  link-layer options and a 16-entry neighbor cache;
+- Router Solicitation (133) and Router Advertisement (134) parsing, including
+  source link-layer option and Router Lifetime for the default router;
+- SLAAC from Prefix Information options (type 3): a /64 prefix is combined
+  with the interface's EUI-64 identifier to form `ip6_global`, and RDNSS
+  (type 25) is stored as the IPv6 DNS server;
+- a periodic RS retry timer, and NS/NA answers for local addresses.
 
-`net/ipv4.c` supports IPv4 fragmentation and reassembly:
+Ethernet IPv6 send uses the multicast mapping `33:33:xx:xx:xx:xx` for
+multicast, or the NDP cache for unicast next hops.  An unresolved unicast
+neighbor causes an NS to be sent and the packet to be dropped with
+`-EHOSTUNREACH` (there is no pending IPv6 neighbor queue yet).
 
-- non-fragmented packets go directly to protocol delivery;
-- up to four fragmented datagrams can be in flight at once; entries are keyed
-  by source, destination, ID and protocol, and expire after 30 seconds;
-- a byte-validity bitmap accepts fragments in any order and overlapping
-  fragments;
-- IPv4 options in non-first fragments are ignored; reassembled packets use a
-  standard 20-byte header with the first fragment's source, destination,
-  protocol, ID and TTL;
-- IPv4 options processing, multicast routing and ICMP redirect handling are
-  not implemented.
+`net/dhcp6.c` is a stateful IA_NA client.  It sends Solicit to
+`ff02::1:2` with a DUID-LL client ID, IA_NA, ORO and Rapid Commit; parses
+Advertise into a server ID/offered address; sends Request; and on Reply
+installs the IAADDR as `ip6_global` (/64) and stores the first DHCPv6 DNS
+server.  Solicit/Request retry five times.  It does not implement T1/T2 renewal,
+multiple IA_NA/IA_PD, address lifetime expiry or binding to multiple interfaces.
 
-Transmit-side fragmentation is not exposed to applications: TCP/UDP calls
-that exceed the interface MTU receive `-EMSGSIZE`.
+Remaining IPv6 limits are explicit: no DAD, no IPv6 forwarding, no IPv6
+fragment reassembly, no DHCPv6 prefix delegation, no RFC-complete RA option
+processing, no MLD/multicast routing and no policy routing.  QEMU SLIRP in the
+validation environment provides no IPv6 router/DHCPv6 server, so NDP/SLAAC/
+DHCPv6 compile and boot paths were checked, while live IPv6 validation uses
+`::1` loopback and the link-local/global address reporting paths.
 
-IPv4 forwarding is enabled by adding `ip_forward=1` to the kernel command
-line (`g_boot_info->cmdline`).  It is off by default.  A packet whose
-destination is not local is routed to the outbound interface, its TTL is
-decremented, and it is re-transmitted with a new IPv4 header.  Packets with
-TTL 0 are dropped (no ICMP Time Exceeded is generated).  Forwarded packets
-larger than the outbound MTU are dropped rather than refragmented.  Actual
-transit testing needs at least two interfaces or a second network peer; the
-single-NIC QEMU user-net validation image exercises the compile/link path and
-normal local delivery, not two-network forwarding.
+## 5. ICMPv6, UDP, raw sockets
 
-## 5. IPv6
+`net/icmp6.c` answers echo requests and delivers raw ICMPv6.  It verifies
+ICMPv6 checksums and fills a zeroed checksum on raw ICMPv6 sends (needed by
+BusyBox ping6).  NDP control messages are passed to `net_ndp_rx()` before
+ordinary echo/raw handling.
 
-`net/ipv6.c` implements the 40-byte IPv6 header, the RFC 8200 pseudo-header
-checksum (32-bit length, next-header and 16-byte addresses), source/destination
-validation and loopback delivery for `::1`.  `lo` is configured with
-`::1/128`; `eth0` receives an RFC 4291 modified-EUI-64 link-local address
-`fe80::...` derived from its MAC address, and `ip addr`/rtnetlink reports it.
+`net/udp.c` validates IPv4 UDP length/checksum; port 68 is owned by the kernel
+DHCPv4 client.  UDP sockets have eight-entry queues of up to 1600-byte
+datagrams, optional checksum, ephemeral ports and immediate allocation when
+binding port 0.  `net/udp6.c` provides IPv6 UDP with mandatory checksums; port
+546 is handed to the kernel DHCPv6 client.  Raw IPv4 sockets accept generic
+protocol numbers, receive the IPv4 header plus payload and send payload with a
+kernel header (`IP_HDRINCL` is accepted but not implemented as caller-header
+mode).  This is not a complete Linux raw-packet API.
 
-Implemented IPv6 transports:
+## 6. TCP features
 
-- ICMPv6 echo request/reply (type 128/129) and raw ICMPv6 delivery for `ping6`;
-  like Linux, raw ICMPv6 hardware receives the ICMPv6 message without the IPv6
-  header, whereas raw IPv4 receives the IPv4 header;
-- UDPv6 with mandatory checksums (port 546 DHCPv6 is not implemented);
-- TCPv6 through the same state machine as IPv4, with pseudo-header checksums.
+`net/tcp.c` has the usual CLOSED/LISTEN/SYN_SENT/SYN_RCVD/ESTABLISHED/
+FIN_WAIT_1/2/CLOSE_WAIT/TIME_WAIT/LAST_ACK/CLOSING state machine, three-way
+handshake, FIN/RST, retransmission, OOO reassembly, SACK-permitted negotiation
+and one-block SACK emission, receive window scaling, MSS negotiation and a
+32 KiB receive/transmit ring.
 
-Current IPv6 limitations are important:
+Added features:
 
-- transport is loopback-only (`::1`).  `net_route6()` has no Ethernet route
-  and `net_ipv6_send_on()` returns `-ENETUNREACH` on Ethernet interfaces;
-- NDP (Neighbor Discovery), SLAAC, router advertisements, DHCPv6, IPv6
-  forwarding, IPv6 multicast membership and IPv6 fragmentation/reassembly are
-  not implemented;
-- extension headers for hop-by-hop, routing and destination options are
-  skipped; a Fragment header causes the packet to be dropped;
-- `ip -6 route`/`ip -6 addr add` configuration writes are not implemented.
+- **Timestamps/PAWS:** SYN/SYN-ACK and data/ACK segments carry the 32-bit
+  timestamp option when negotiated; `ts_recent` is updated from incoming
+  timestamps and older-timestamp segments are dropped by a PAWS check.
+  Timestamp values use the 100 Hz kernel tick, not a wall-clock millisecond
+  clock, so this is a compact RFC 7323 approximation rather than bit-exact
+  Linux behavior.
+- **Keepalive:** `SO_KEEPALIVE` enables probes after `TCP_KEEPIDLE` seconds;
+  `TCP_KEEPINTVL` and `TCP_KEEPCNT` are stored and used.  Probes are one-byte-
+  before-sequence ACKs from the retransmission timer; failure aborts with
+  `ETIMEDOUT`.
+- **Delayed ACK policy:** one in-order short segment schedules an ACK after
+  40 ms; a second segment, out-of-order data, full-MSS data, FIN or a receive
+  window update sends an immediate ACK.
+- **SACK selective retransmission:** SACK blocks in incoming ACKs are parsed
+  and stored.  Three duplicate ACKs trigger retransmission of only the holes
+  not covered by SACK blocks, rather than always retransmitting from `snd_una`.
+- **RACK-style loss detection:** the last newly sent segment end and its send
+  tick are recorded; an advancing ACK that does not cover it starts a short
+  RACK timer, on expiry holes are selectively retransmitted.  This is a
+  single-timer RACK approximation, not the full Linux RACK scoreboard.
+- **CUBIC/BIC-style congestion control:** the default is CUBIC (`cc_algo=1`);
+  `TCP_CONGESTION` accepts `cubic`, `bic` (same implementation) and `reno`.
+  CUBIC keeps a congestion epoch, Wmax and integer K from
+  `cbrt(Wmax*(1-beta)/C)` and grows `cwnd` from the cubic curve after the
+  epoch; slow start, 0.7 reduction, three-duplicate-ACK fast retransmit and
+  timeout reset are implemented with integer arithmetic.
+- **Pacing:** a per-socket pacing gate permits at most four new segments per
+  10 ms tick and resumes from the timer.  This is coarse burst pacing, not
+  Linux FQ/packet scheduler pacing.
 
-The link-local address is visible for diagnostics, but ping6/wget do not use
-it to reach external hosts; external DNS resolution prefers IPv4 because
-BusyBox is built with `CONFIG_FEATURE_PREFER_IPV4_ADDRESS=y`.
+Limits: no ECN, TLP, full RACK/PRR, SACK scoreboard recovery, accurate RTT
+sampling, FIN retransmit variants, window probing beyond the one-byte fallback
+or TCP-AO; delayed ACK and keepalive are simplified.  The design remains
+single-CPU and fixed-buffer.
 
-## 6. ICMPv6, UDP and IPv4 raw sockets
+## 7. Linux socket ABI
 
-`net/icmp6.c` answers ICMPv6 echo requests for local addresses and delivers
-raw ICMPv6 messages.  ICMPv6 checksums are verified; a raw ICMPv6 send with a
-zeroed checksum has it filled in by the kernel, which is what BusyBox `ping6`
-expects.
-
-`net/udp.c` validates IPv4 UDP length and optional checksum.  Destination port
-68 is kept by the kernel DHCP client; all other datagrams are queued for a
-matching UDP socket.  UDP sockets support `bind`, `connect`, `sendto`/`send`,
-`recvfrom`/`recv`, a per-socket queue of eight datagrams (up to 1600 bytes
-each), source address reporting and automatic ephemeral ports starting above
-32768.  Binding port 0 gives an allocated ephemeral port immediately, as Linux
-does.  `net/udp6.c` provides the equivalent IPv6 path with checksums required
-by RFC 8200.
-
-`SOCK_RAW` for IPv4 accepts generic protocol numbers in addition to ICMP.  Raw
-IPv4 receive delivers the IPv4 header followed by the payload to sockets whose
-protocol matches.  Raw IPv4 send prepends a kernel IPv4 header with the
-socket's protocol; `IP_HDRINCL` is accepted as an option but does not turn on
-Linux's caller-supplied-header mode.  This is sufficient for tools that use
-raw sockets as a root capability and for ICMP/TCP/UDP observability; it is not
-a complete Linux raw-packet API.
-
-## 7. TCP and advanced TCP features
-
-`net/tcp.c` implements the CLOSED, LISTEN, SYN_SENT, SYN_RCVD, ESTABLISHED,
-FIN_WAIT_1/2, CLOSE_WAIT, CLOSING, LAST_ACK and TIME_WAIT states.  It supports
-active and passive open, the three-way handshake, in-order and out-of-order
-receive, retransmission, RST and FIN in both directions, and TIME_WAIT cleanup.
-
-Advanced behavior added on top of the original subset:
-
-- **Out-of-order reassembly:** each TCP socket has a 32 KiB OOO buffer with a
-  byte-validity bitmap.  Duplicate bytes are trimmed, overlapping fragments are
-  merged, and contiguous data is moved into the receive ring as gaps close.
-- **SACK:** SYN/SYN-ACK advertises SACK-permitted.  Incoming SACK-permitted is
-  parsed.  Pure ACKs from the receiver carry one SACK block describing the
-  first contiguous out-of-order range when one exists.  Incoming SACK blocks
-  are not yet used to drive selective retransmission; sender recovery uses
-  cumulative ACKs and fast retransmit from duplicate ACKs.
-- **Window scaling:** SYN/SYN-ACK advertises receive window scale 3; the
-  peer's scale option is parsed and applied to the peer window.
-- **MSS negotiation:** the peer MSS option is parsed and clamped to
-  536..1460; SYN advertises 1460.
-- **Congestion control:** a NewReno-style `snd_cwnd`/`snd_ssthresh` pair
-  implements slow start and congestion avoidance, three-duplicate-ACK fast
-  retransmit and timeout backoff reset.  It is deliberately simple: there is
-  no SACK-based recovery, no CUBIC/BIC, no pacing, no ECN, no ABC, no RACK
-  or TLP.
-- **Window updates:** reading data frees receive space and sends an ACK with
-  the updated window, so a peer that filled the 32 KiB window can resume.
-- **Zero-window probing:** a blocked sender retries a one-byte probe from the
-  retransmission timer when the peer window is zero.
-
-TCP still has no timestamps/PAWS, keepalive probes, delayed-ACK policy beyond
-one ACK per data segment, urgent data, receive SACK selective retransmit,
-window coalescing, TOE/offload, or full Linux congestion-control selection.
-The MSS is capped at 1460 and there is no path-MTU discovery.
-
-## 8. Linux socket ABI
-
-The i386 syscall surface is implemented in `net/socket.c` and dispatched from
-`kernel/syscall.c`:
+Implemented in `net/socket.c`, dispatched by `kernel/syscall.c`:
 
 | Number(s) | Calls |
 | --- | --- |
-| 102 | legacy `socketcall` with the six-word argument vector |
+| 102 | legacy `socketcall` |
 | 337 | `recvmmsg` |
 | 345 | `sendmmsg` |
 | 359 | `socket` |
-| 360 | `socketpair` (AF_UNIX SOCK_STREAM) |
+| 360 | `socketpair` |
 | 361–364 | `bind`, `connect`, `listen`, `accept4` |
 | 365–368 | `getsockopt`, `setsockopt`, `getsockname`, `getpeername` |
 | 369–373 | `sendto`, `sendmsg`, `recvfrom`, `recvmsg`, `shutdown` |
 
-`socketcall` numbers 1–20 map to the same handlers.  `sendmmsg` and
-`recvmmsg` take Linux `mmsghdr` arrays (up to 1024 entries), return the number
-of completed messages and write `msg_len`.  `recvmmsg` accepts a timeout
-pointer for ABI compatibility but ignores the timeout; the first receive can
-block and subsequent entries use nonblocking probing.  `recvmmsg_time64` is
-not a separate handler.
+`socketcall` 1–20 map to the same handlers.  Families/types:
 
-Supported address families and types:
+- `AF_INET`: TCP stream, UDP datagram, raw ICMP or generic IPv4 raw;
+- `AF_INET6`: TCP stream, UDP datagram, raw ICMPv6;
+- `AF_PACKET`: DGRAM/RAW, root-only;
+- `AF_NETLINK`: DGRAM/RAW `NETLINK_ROUTE`;
+- `AF_UNIX`: `SOCK_STREAM` socketpair and named path bind/connect/listen/accept;
+  named datagrams and filesystem inode semantics are not implemented.
 
-- `AF_INET`: `SOCK_STREAM` TCP, `SOCK_DGRAM` UDP, `SOCK_RAW` ICMP or generic
-  IPv4 protocol (root required for raw).
-- `AF_INET6`: `SOCK_STREAM` TCP, `SOCK_DGRAM` UDP, `SOCK_RAW` ICMPv6 (root
-  required).  IPv6 transport is loopback-only as described above.
-- `AF_PACKET`: `SOCK_DGRAM`/`SOCK_RAW`, root required; see section 9.
-- `AF_NETLINK`: `SOCK_DGRAM`/`SOCK_RAW` with `NETLINK_ROUTE`; see section 10.
-- `AF_UNIX`: only `socketpair(AF_UNIX, SOCK_STREAM, 0, sv)`; named filesystem
-  bind/connect and SOCK_DGRAM socketpairs are not implemented.
-- Other families return `-EAFNOSUPPORT`; unsupported type/protocol pairs
-  return `-EPROTONOSUPPORT`.
+The i386 struct layouts and CLOEXEC/NONBLOCK semantics are as documented in
+the header.  `socketpair` uses 32 KiB bidirectional rings.  Named AF_UNIX uses
+a fixed 32-entry kernel registry keyed by `sockaddr_un.sun_path`; binding a path
+does not create a filesystem inode, so permissions, `stat`, `unlink` and
+abstract names are absent.  `sendmmsg`/`recvmmsg` accept arrays up to 1024;
+`recvmmsg` accepts but ignores its timeout.
 
-The Linux i386 structures are 32-bit layouts: `sockaddr_in` is 16 bytes,
-`sockaddr_in6` is 28 bytes, `ifreq` is 32 bytes, the `ifconf` pair is 8 bytes,
-the `msghdr` has six fields ending in `msg_flags`, and `iovec` entries are
-pointer/length pairs.  `socket()` honors `SOCK_CLOEXEC` and `SOCK_NONBLOCK`;
-`accept4()` honors the same flags.  `fcntl(F_SETFL, O_NONBLOCK)` changes
-blocking behavior.  `dup*` and fork share the socket object.
+Options include SOL_SOCKET reuse/buffer/broadcast/keepalive/filter options,
+SOL_PACKET rings/fanout/version, IPPROTO_IP/IPv6/ICMPv6 no-ops, IPPROTO_TCP
+`TCP_NODELAY`, `TCP_MAXSEG`, keepalive values, `TCP_CONGESTION`, and
+`SO_ATTACH_FILTER`/`SO_DETACH_FILTER`.  Network ioctls include the
+`SIOCGIF*`/setters used by ifconfig, TXQLEN, route/neighbor ioctls are absent;
+ethtool is absent.
 
-`socketpair` creates two connected AF_UNIX stream endpoints with 32 KiB
-bidirectional rings.  Closing the last reference to one endpoint sets EOF on
-the peer and wakes poll waiters.  It is the mechanism used by BusyBox internal
-TLS to communicate between `wget` and its TLS child process.
+## 8. AF_PACKET, BPF, fanout and packet rings
 
-Supported socket options include the `SOL_SOCKET` reuse/buffer/broadcast/no-op
-flags, `IPPROTO_IP` TOS/TTL/multicast no-ops, `IPPROTO_TCP` `TCP_NODELAY` and
-keepalive/MSS no-ops, `IPPROTO_IPV6`/`IPPROTO_ICMPV6` no-ops, and `SOL_PACKET`
-no-ops.  Socket timeouts are accepted but not enforced in wait loops.
+`net/socket.c` implements AF_PACKET DGRAM/RAW bind, sendto and receive.  The
+RX tap sees every incoming Ethernet frame; DGRAM strips the 14-byte header,
+RAW keeps it; `sockaddr_ll` carries protocol/ifindex/pkttype/source MAC.
+`sendto` uses `sll_addr`/`sll_protocol` and prepends the Ethernet header for
+DGRAM.
 
-Network ioctls include `SIOCGIFCONF`, `SIOCGIFINDEX`, `SIOCGIFHWADDR`,
-`SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`, `SIOCGIFDSTADDR`,
-`SIOCGIFFLAGS`, `SIOCGIFMTU`, `SIOCGIFTXQLEN`, the root-only setters
-`SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFFLAGS`, `SIOCSIFMTU`,
-`SIOCSIFTXQLEN`, and `SIOCGIFCONF`.  `ifconfig` and BusyBox `ip` use these.
-Route/neighbor ioctls (`SIOCADDRT`/`SIOCDELRT`), ethtool and packet mmap
-ioctls are not implemented.
+Additional packet features:
 
-## 9. AF_PACKET
+- **classic BPF filters:** `SO_ATTACH_FILTER` copies a `sock_fprog` of up to
+  64 `sock_filter` instructions; delivery runs a classic-BPF interpreter
+  covering common absolute/indirect loads, ALU K/X operations, jumps and
+  `RET K`/`RET A`.  Unsupported opcodes drop the frame.  This is a practical
+  socket-filter subset, not all eBPF or all classic opcodes.
+- **fanout:** `PACKET_FANOUT` stores a group ID/mode.  Frames are delivered to
+  one socket of the group chosen by a tick-based round-robin; modes are
+  accepted but not differentiated (no queue-to-CPU hashing).
+- **RX/TX rings and mmap:** `PACKET_RX_RING`/`PACKET_TX_RING` allocate a
+  physically contiguous ring up to 1 MiB with `tpacket_req`; `mmap()` on the
+  packet socket maps it through the new `fs_mmap` socket hook.  The RX ring
+  fills `tpacket_hdr` TPACKET_V1-style slots with a 32-byte metadata header
+  and frame bytes, and TX-RING `send()` flushes slots marked
+  `TP_STATUS_SEND_REQUEST` through the interface.  This is a single-version
+  V1 subset: no TPACKET_V3 block timeouts, no ring retirement, no
+  `PACKET_AUXDATA`, no checksum/offload metadata, no TPACKET_V2/V3, and no
+  outgoing-frame tap.
 
-`net/socket.c` and the `net_rx()` tap implement `AF_PACKET` with
-`SOCK_DGRAM` and `SOCK_RAW`, root-only as on Linux:
+## 9. AF_NETLINK / rtnetlink
 
-- `socket(AF_PACKET, SOCK_DGRAM, htons(proto))` queues the payload after the
-  14-byte Ethernet header; `SOCK_RAW` queues the complete Ethernet frame;
-- a socket can bind a `sockaddr_ll` with `sll_ifindex` and `sll_protocol`;
-  protocol 0 receives all EtherTypes, `ETH_P_ALL`/`htons(ETH_P_ALL)` matches
-  all, and an Ethernet protocol filters the tap;
-- received datagrams carry `sockaddr_ll` metadata: family, protocol, ifindex,
-  hardware type, packet type, address length and source MAC; the receive queue
-  has eight entries of up to 1600 bytes;
-- `sendto` accepts `sockaddr_ll`; `SOCK_DGRAM` prepends the Ethernet header
-  using the sender interface MAC and `sll_addr` (broadcast when no address),
-  `SOCK_RAW` transmits the supplied frame unchanged;
-- `SO_BROADCAST` and common `SOL_PACKET` option settings are accepted.
+`net/netlink.c` implements `NETLINK_ROUTE` socket bind/auto port IDs, dumps
+and basic setters:
 
-This is enough for BusyBox `udhcpc`: the validation boot ran
-`udhcpc -i eth0 -q -n -t 3 -T 2 -s /bin/true` and obtained a lease from the
-QEMU DHCP server through AF_PACKET.  The kernel DHCP client remains the
-automatic boot-time configurator.
+- `RTM_GETLINK` -> `RTM_NEWLINK` (name, type, index, flags, MTU, MAC,
+  broadcast, TXQLEN, operstate/linkmode/qdisc) + `NLMSG_DONE`;
+- `RTM_GETADDR` -> IPv4 addresses, `::1` and link-local/global IPv6 addresses;
+- `RTM_GETROUTE` -> connected IPv4 routes and default gateway;
+- `RTM_GETNEIGH` -> ARP cache entries with `ndmsg`/NDA_DST/NDA_LLADDR;
+- `RTM_NEWADDR`/`RTM_DELADDR` set/clear a primary IPv4 or IPv6 address;
+- `RTM_SETLINK` sets up/down flags and MTU;
+- `RTM_NEWROUTE`/`RTM_DELROUTE` add/remove the default IPv4 gateway.
 
-Not implemented: `PACKET_MMAP`/TPACKET rings, `PACKET_FANOUT`, `PACKET_RX_RING`,
-packet TX vnet headers, BPF filters and Ethernet bonding.  Packet sockets see
-incoming frames only; they do not tap outgoing frames.
+`ip link`, `ip addr`, `ip route` and `ip neigh` all work.  Not implemented:
+secondary/multiple addresses per interface, non-default static routes, policy
+routing tables, multipath, nexthop objects, traffic control, ethtool, address
+labels/lifetimes, neighbor add/delete and other netlink families.
 
-## 10. AF_NETLINK / rtnetlink
+## 10. DHCPv4, DNS and TLS
 
-`net/netlink.c` implements `AF_NETLINK` `SOCK_RAW`/`SOCK_DGRAM` for
-`NETLINK_ROUTE`.  A process binds a `sockaddr_nl` (an explicit `nl_pid` or an
-auto-assigned unique port ID), then sends `nlmsghdr` requests:
+Kernel DHCPv4 (DISCOVER/OFFER/REQUEST/ACK with retries and QEMU SLIRP
+fallback) starts in `rtl8139_init()`.  `udhcpc` can also use AF_PACKET/raw-IP;
+the validation boot obtained `10.0.2.15` from `10.0.2.2`.  No default udhcpc
+script is installed.
 
-- `RTM_GETLINK` dumps `RTM_NEWLINK` messages with IFLA_IFNAME, IFLA_MTU,
-  IFLA_ADDRESS, IFLA_BROADCAST, IFLA_TXQLEN, IFLA_OPERSTATE, IFLA_LINKMODE
-  and IFLA_QDISC, followed by `NLMSG_DONE`;
-- `RTM_GETADDR` dumps IPv4 addresses plus the configured IPv6 `::1` and
-  link-local addresses, with IFA_ADDRESS/IFA_LOCAL/IFA_LABEL/IFA_BROADCAST;
-- `RTM_GETROUTE` dumps connected routes and the default gateway route;
-- `RTM_GETNEIGH` returns an empty dump (the ARP cache is not exported yet);
-- unknown or write request types return `NLMSG_ERROR` with `-EOPNOTSUPP`.
+`/etc/resolv.conf` is seeded with `nameserver 10.0.2.3` and `/etc/hosts` has
+localhost/Scepter entries.  DNS uses libc resolver over UDP.  The kernel stores
+DHCPv4/IPv6 DNS addresses for diagnostics; a generic DHCP client rewriting
+`/etc/resolv.conf` is absent.
 
-The BusyBox `ip` applet validated this: `ip link`, `ip addr` and `ip route`
-print the loopback and eth0 configuration, IPv4 addresses, IPv6 loopback and
-link-local addresses and the connected/default IPv4 routes.  Netlink write
-operations (`RTM_NEWADDR`, `RTM_NEWROUTE`, `RTM_SETLINK`, etc.), neighbor
-dumps and non-route netlink families are not implemented.
+BusyBox builds with internal TLS (`CONFIG_TLS=y`,
+`CONFIG_FEATURE_WGET_HTTPS=y`) and the external OpenSSL helper disabled.
+`wget https://...` uses internal TLS over the AF_UNIX socketpair.  BusyBox
+prints `TLS certificate validation not implemented`: the internal TLS provides
+encryption/session framing but no CA-chain or hostname verification.  No CA
+bundle or OpenSSL binary is installed.  Users should not treat this HTTPS
+implementation as authenticated.
 
-## 11. DHCP and DNS
+## 11. Initialization/timers and validation
 
-DHCPv4 is a kernel client for the first Ethernet interface.  `rtl8139_init()`
-starts it immediately after registering the IRQ.  The client broadcasts a
-BOOTREQUEST DHCPDISCOVER with a broadcast reply flag, records the offered
-address, server ID, subnet mask, router and DNS server, then sends DHCPREQUEST
-and applies the ACK.  Options 1 (netmask), 3 (router), 6 (DNS), 51 (lease) and
-54 (server ID) are parsed.  NAK restarts discovery.  DISCOVER/REQUEST are
-retried from the 100 Hz timer tick.  If no server answers after eight one-second
-attempts, the client applies the deterministic QEMU SLIRP fallback
-`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`.  Lease renewal/T1/T2 and
-unicast server-ID routing are not implemented; a lease is used until the
-interface is reset.
+`net_init()` initializes packet pool/sockets/loopback before `rtl8139_init()`.
+The timer tick drives DHCPv4, RS/NDP, DHCPv6, TCP retransmit/pacing/RACK/
+keepalive/delayed-ACK, TIME_WAIT and socket cleanup.
 
-Because AF_PACKET and the raw IPv4 ioctl socket now exist, BusyBox `udhcpc`
-can also operate; the validation boot used `udhcpc -q -n -s /bin/true` and it
-obtained `10.0.2.15` from `10.0.2.2`.  The kernel client continues to own UDP
-port 68 at boot.  There is no installed `/usr/share/udhcpc/default.script`,
-so udhcpc is useful as a client test rather than a replacement for the seeded
-configuration.
-
-DNS itself is the normal Linux model: userspace uses libc's resolver over UDP
-sockets.  The image seeds `/etc/resolv.conf` with `nameserver 10.0.2.3` (QEMU
-SLIRP DNS) and `/etc/hosts` with localhost/Scepter entries, so BusyBox
-`nslookup`, `wget` and `ping6` resolve names through the stack.  The address
-learned from DHCP option 6 is stored on `net_iface_t.dns` for kernel
-diagnostics; a generic userland DHCP client that rewrites `/etc/resolv.conf` is
-not present.
-
-## 12. BusyBox TLS / HTTPS
-
-BusyBox is built with its built-in TLS implementation
-(`CONFIG_TLS=y`, `CONFIG_FEATURE_WGET_HTTPS=y`).  The external `openssl`
-command helper is deliberately disabled
-(`# CONFIG_FEATURE_WGET_OPENSSL is not set`) so `wget https://...` uses the
-internal TLS engine and the AF_UNIX socketpair transport, rather than requiring
-an OpenSSL binary in the guest image.  No OpenSSL executable or CA bundle is
-installed in the Scepter image.
-
-Validation used a live external fetch:
-
-```text
-wget -T 15 -O- https://example.com
-```
-
-which connected to port 443, printed BusyBox's note
-
-```text
-wget: note: TLS certificate validation not implemented
-```
-
-and returned the complete example.com HTML body.  This is encryption without
-certificate-chain or hostname verification: BusyBox's internal TLS implements
-the TLS handshake and record layer, not certificate validation.  Users must
-not treat HTTPS from this image as authenticated against a CA.  A local
-self-signed HTTPS server can also be used for transport testing.  BusyBox's
-`--no-check-certificate` option is accepted; internal TLS sets the same
-non-validating behavior in `spawn_ssl_client()`.
-
-## 13. Initialization and timer integration
-
-`kernel_main()` calls `net_init()` before `rtl8139_init()`.  `net_init()`
-initializes the packet pool, socket table and loopback interface.  The NIC
-driver then registers `eth0` with its IPv4/IPv6 link-local state and calls
-`net_dhcp_start()`.  CPU interrupts are still disabled at this point, so the
-offered DHCP reply is processed after interrupts are enabled.
-
-`kernel/timer.c` calls `net_timer_tick()` from every scheduler tick.  That
-function drives DHCP retry, TCP retransmission/congestion/state timeouts,
-TIME_WAIT expiry and orphaned socket cleanup.  Socket waiters are woken through
-the existing VFS select/poll wait queue; blocking calls recheck and return
-`-EINTR` when a signal is pending.
-
-## 14. Validation
-
-The networking build is exercised with the normal QEMU user-net device:
-
-```sh
-make image INITRAMFS=build/initramfs.cpio.gz CMDLINE=console=ttyS0
-# or: make run HEADLESS=1 TIMEOUT=20 SERIAL_CONSOLE=1
-```
-
-Serial-console checks:
+Validation commands and observed results:
 
 ```text
 ifconfig
 ping -c 2 10.0.2.2
 ping6 -c 2 ::1
 nslookup example.com
-ip link
-ip addr
-ip route
+ip link / ip addr / ip route / ip neigh
 wget -qO- http://10.0.2.2:18080/hello.txt
 wget -T 15 -O- https://example.com
 udhcpc -i eth0 -q -n -t 3 -T 2 -s /bin/true
 ```
 
-Observed on validation boots:
+Observed: IPv4 ping 2/2, IPv6 ping6 2/2, DNS answers, `ip addr` showing
+IPv4/::1/link-local, `ip route` showing 10.0.2.0/24 + default, `ip neigh`
+showing 10.0.2.2 REACHABLE, HTTP body and HTTPS example.com HTML, DHCPv4 lease,
+and a 60,000-byte HTTP file whose guest MD5 matched the host
+`3e81f56c58e34fb79584488a1969c94a`.
 
-- DHCP kernel log: `eth0 bound ip=10.0.2.15 mask=255.255.255.0
-  gw=10.0.2.2 dns=10.0.2.3`.
-- `ifconfig`: eth0 and lo with the DHCP address and loopback configuration.
-- `ping -c 2 10.0.2.2`: 2 transmitted, 2 received, 0% loss.
-- `ping6 -c 2 ::1`: 2 transmitted, 2 received, 0% loss.
-- `nslookup example.com`: IPv4 and IPv6 answers from 10.0.2.3.
-- `ip link` / `ip addr`: loopback and eth0, IPv4 addresses, `::1/128` and
-  `fe80::.../64` (qlen 1000, no ioctl warning).
-- `ip route`: `10.0.2.0/24 dev eth0` and `default via 10.0.2.2 dev eth0`.
-- `wget -qO- http://10.0.2.2:18080/hello.txt`: HTTP 200 and the complete body.
-- `wget -T 15 -O- https://example.com`: TLS handshake and complete HTML body
-  (with the certificate-validation note above).
-- 60,000-byte HTTP body: `wc -c` = 60000 and guest `md5sum` matched the host
-  MD5 `3e81f56c58e34fb79584488a1969c94a`; this exercises receive-window
-  updates and out-of-order buffering state across a large transfer.
-- `udhcpc -i eth0 -q -n -t 3 -T 2 -s /bin/true`: broadcast discover, select
-  and lease of `10.0.2.15` from `10.0.2.2`, proving the AF_PACKET/raw-IP path.
-- A temporary userland test (`nettest3`, not shipped) reported `ALL_OK` for:
-  AF_UNIX socketpair read/write, three-message sendmmsg/recvmmsg over IPv4
-  UDP loopback, IPv6 UDP loopback, IPv6 TCP accept/read/write, and AF_PACKET
-  SOCK_DGRAM bind plus sendto on eth0.
+A temporary `nettest6` (not shipped) reported `ALL_OK` for named AF_UNIX
+bind/listen/connect/accept/read/write, AF_PACKET fanout setsockopt, classic
+BPF attach, RX_RING and TX_RING setsockopt and mmap, TX ring flush/send, and
+TCP keepalive/CUBIC setsockopt values.  The CPU model matrix (`make matrix
+TIMEOUT=12`) is run separately.  NDP/SLAAC/DHCPv6 are compile/boot validated;
+live IPv6 router/DHCPv6 exchange needs a network with an IPv6 RA/DHCPv6 server
+(QEMU user-net SLIRP does not provide one here).
 
-The multi-CPU model matrix (`make matrix TIMEOUT=12`) is run separately; the
-driver guard for an unbacked/invalid RTL8139 BAR keeps non-network matrix boots
-from registering a phantom eth0.  IPv4 forwarding and reassembly are compiled
-and linked but are not directly exercised by the single-NIC QEMU SLIRP test;
-see section 4.
-
-## 15. Source map
+## 12. Source map
 
 | File | Responsibility |
 | --- | --- |
-| `include/net/net.h` | interface model, IPv4/IPv6 core/checksum/routing declarations |
-| `include/net/socket.h` | Linux i386 socket, sockaddr, netlink and packet ABI; socket state |
-| `net/net.c` | interfaces, packet pool, timer dispatch, checksum helpers |
-| `net/arp.c` | ARP cache, replies, pending frames |
-| `net/ipv4.c` | routing, IPv4 RX/TX, fragmentation/reassembly, forwarding |
-| `net/ipv6.c` | IPv6 header/checksum/routing and loopback transport |
-| `net/icmp.c` | IPv4 echo responder, raw ICMP delivery |
-| `net/icmp6.c` | ICMPv6 echo responder, raw ICMPv6 delivery |
-| `net/udp.c` | IPv4 UDP RX, DHCP port interception |
-| `net/udp6.c` | IPv6 UDP RX |
-| `net/dhcp.c` | DHCPv4 client and retries |
-| `net/tcp.c` | TCP state machine, timers, OOO/SACK/WS/MSS, congestion window |
-| `net/socket.c` | sockets, syscalls, VFS bridge, AF_UNIX/AF_PACKET/AF_NETLINK, mmsg |
-| `net/netlink.c` | NETLINK_ROUTE link/address/route dumps |
-| `net/loopback.c` | loopback interface (`127.0.0.1`, `::1`) |
-| `driver/net/rtl8139.c` | PCI RTL8139 NIC and IPv6 link-local address setup |
-| `tools/build_busybox.sh` | BusyBox Clang pointer-init workaround in copied source |
-| `tools/mkusers.sh` | `/etc/resolv.conf` and `/etc/hosts` seeds |
+| `include/net/net.h` | interfaces, IPv4/IPv6 core/routing/NDP declarations |
+| `include/net/socket.h` | Linux i386 ABI, packet/netlink/unix structs and socket state |
+| `net/net.c` | interfaces, packet pool, timer dispatch, checksums |
+| `net/arp.c` | ARP cache/replies/pending queue, neighbor enumeration |
+| `net/ipv4.c` | IPv4 RX/TX, fragmentation/reassembly, forwarding |
+| `net/ipv6.c` | IPv6 header/checksum/routing and Ethernet/loopback TX |
+| `net/ndp.c` | NDP NS/NA, RS/RA, neighbor cache, SLAAC |
+| `net/icmp.c`, `net/icmp6.c` | echo responders and raw ICMP delivery |
+| `net/udp.c`, `net/udp6.c` | UDP RX, DHCPv4/v6 port interception |
+| `net/dhcp.c`, `net/dhcp6.c` | DHCPv4 and DHCPv6 clients |
+| `net/tcp.c` | TCP state machine, advanced recovery/timing/congestion |
+| `net/socket.c` | sockets, syscalls, VFS bridge, AF_UNIX/PACKET/NETLINK, BPF/rings |
+| `net/netlink.c` | rtnetlink dumps and setters |
+| `net/loopback.c` | loopback (`127.0.0.1`, `::1`) |
+| `driver/net/rtl8139.c` | PCI RTL8139, IPv6 link-local setup |
+| `fs/vfs.c` | socket mmap hook |
+| `tools/build_busybox.sh`, `tools/mkusers.sh` | BusyBox pointer workaround, DNS seeds |

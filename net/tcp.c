@@ -24,6 +24,7 @@ extern void vfs_poll_wakeup(void);
 static int seq_lt(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
 static int seq_le(uint32_t a, uint32_t b) { return (int32_t)(a - b) <= 0; }
 static int seq_gt(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
+static int seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
 
 static uint32_t tcp_rto(uint32_t retry)
 {
@@ -89,6 +90,20 @@ static void tcp_parse_options(socket_t *s, const uint8_t *opts, uint32_t len)
             s->snd_wscale = shift;
         } else if (kind == 4 && olen == 2) {
             s->sack_ok = 1;
+        } else if (kind == 8 && olen == 10) {
+            s->peer_tsval = net_rd32(opts + i + 2);
+            s->peer_tsecr = net_rd32(opts + i + 6);
+            s->peer_ts_seen = 1;
+            s->ts_ok = 1;
+        } else if (kind == 5 && olen >= 10 && ((olen - 2) % 8) == 0) {
+            s->sack_count = 0;
+            uint32_t n = (olen - 2) / 8;
+            if (n > 4) n = 4;
+            for (uint32_t b = 0; b < n; b++) {
+                s->sack_start[b] = net_rd32(opts + i + 2 + b * 8);
+                s->sack_end[b] = net_rd32(opts + i + 6 + b * 8);
+            }
+            s->sack_count = (uint8_t)n;
         }
         i += olen;
     }
@@ -152,23 +167,139 @@ static void tcp_ooo_store(socket_t *s, uint32_t seq,
 }
 
 static int tcp_send_segment(socket_t *s, uint8_t flags, uint32_t seq,
+                            uint32_t ack, const uint8_t *data, uint32_t len);
+
+static void tcp_congestion_event(socket_t *s, uint32_t now)
+{
+    uint32_t mss = tcp_effective_mss(s);
+    uint32_t old = s->snd_cwnd ? s->snd_cwnd : 4 * mss;
+    if (s->cc_algo == 1) {             /* CUBIC-style epoch */
+        s->cubic_wmax = old;
+        s->cubic_epoch = now;
+        s->cubic_origin = old;
+        /* K = cbrt(Wmax*(1-beta)/C) in integer seconds (C=0.4, beta=0.7). */
+        uint32_t wm = old / mss;
+        uint32_t k = 0;
+        for (uint32_t cand = 1; cand <= 64; cand++) {
+            uint64_t cube = (uint64_t)cand * cand * cand * 4u;
+            if (cube >= (uint64_t)wm * 3u) { k = cand; break; }
+        }
+        s->cubic_k = k;
+        s->snd_ssthresh = old - old * 3u / 10u;
+        if (s->snd_ssthresh < 2u * mss)
+            s->snd_ssthresh = 2u * mss;
+        s->snd_cwnd = s->snd_ssthresh;
+    } else {
+        s->snd_ssthresh = old / 2u;
+        if (s->snd_ssthresh < 2u * mss)
+            s->snd_ssthresh = 2u * mss;
+        s->snd_cwnd = s->snd_ssthresh;
+    }
+}
+
+static void tcp_cc_on_ack(socket_t *s, uint32_t data_acked, uint32_t now)
+{
+    uint32_t mss = tcp_effective_mss(s);
+    if (!data_acked)
+        return;
+    if (s->snd_cwnd < s->snd_ssthresh) {
+        s->snd_cwnd += data_acked < mss ? data_acked : mss;
+    } else if (s->cc_algo == 1 && s->cubic_wmax) {
+        uint32_t t = (now - s->cubic_epoch) / 100u; /* seconds (100 Hz) */
+        int64_t d = (int64_t)t - (int64_t)s->cubic_k;
+        int64_t cube = d * d * d;
+        int64_t target_mss = (int64_t)(s->cubic_wmax / mss) +
+                             cube * 4 / 10;
+        if (target_mss < 1) target_mss = 1;
+        uint32_t target = (uint32_t)target_mss * mss;
+        if (target > s->snd_cwnd)
+            s->snd_cwnd = target;
+        else if (t > s->cubic_k && target > s->cubic_origin)
+            s->snd_cwnd = target;
+    } else {
+        uint32_t inc = (mss * mss) / (s->snd_cwnd ? s->snd_cwnd : mss);
+        if (!inc) inc = 1;
+        s->snd_cwnd += inc;
+    }
+    if (s->snd_cwnd > 65535)
+        s->snd_cwnd = 65535;
+}
+
+static void tcp_retransmit_holes(socket_t *s)
+{
+    uint32_t mss = tcp_effective_mss(s);
+    uint32_t base = s->snd_una;
+    uint32_t issued = s->snd_nxt - base;
+    if (!issued)
+        return;
+    /* Sort the small SACK block list. */
+    for (int i = 0; i < (int)s->sack_count; i++)
+        for (int j = i + 1; j < (int)s->sack_count; j++)
+            if (seq_gt(s->sack_start[j], s->sack_start[i])) {
+                uint32_t a = s->sack_start[i], b = s->sack_start[j];
+                s->sack_start[i] = b; s->sack_start[j] = a;
+                a = s->sack_end[i]; b = s->sack_end[j];
+                s->sack_end[i] = b; s->sack_end[j] = a;
+            }
+    uint32_t pos = base;
+    uint32_t end_all = base + issued;
+    for (int b = 0; b <= (int)s->sack_count; b++) {
+        uint32_t stop = end_all;
+        uint32_t block_end = end_all;
+        if (b < (int)s->sack_count) {
+            uint32_t bs = s->sack_start[b], be = s->sack_end[b];
+            if (seq_le(bs, base)) {
+                if (seq_gt(be, pos)) pos = be > end_all ? end_all : be;
+                continue;
+            }
+            if (seq_lt(bs, end_all)) stop = bs;
+            if (seq_lt(be, end_all)) block_end = be;
+        }
+        while (seq_lt(pos, stop)) {
+            uint32_t off = pos - base;
+            if (off >= s->tx_len)
+                break;
+            uint32_t n = stop - pos;
+            if (n > mss) n = mss;
+            if (n > s->tx_len - off) n = s->tx_len - off;
+            if (!n) break;
+            tcp_send_segment(s, TCP_ACK | TCP_PSH, pos, s->rcv_nxt,
+                             s->tx_buf + off, n);
+            pos += n;
+        }
+        if (b < (int)s->sack_count && seq_gt(block_end, pos))
+            pos = block_end;
+    }
+}
+
+static int tcp_send_segment(socket_t *s, uint8_t flags, uint32_t seq,
                             uint32_t ack, const uint8_t *data, uint32_t len)
 {
     if (!s || !s->iface)
         return -ENETUNREACH;
+    if (flags & TCP_ACK)
+        s->delayed_ack_pending = 0;
     uint32_t hlen = 20;
-    uint8_t options[20];
+    uint8_t options[40];
     memset(options, 0, sizeof(options));
     uint32_t olen = 0;
+    uint32_t tsval = net_now_ticks();
     if (flags & TCP_SYN) {
-        options[0] = 2; options[1] = 4;
-        net_wr16(options + 2, SOCK_TCP_MSS);
-        options[4] = 4; options[5] = 2;       /* SACK permitted */
-        options[6] = 1;                       /* NOP */
-        options[7] = 3; options[8] = 3; options[9] = s->rcv_wscale;
-        options[10] = 1; options[11] = 1;     /* pad to 12 */
-        olen = 12;
-    } else if (s->sack_ok && (flags & TCP_ACK) && len == 0) {
+        options[olen++] = 2; options[olen++] = 4;
+        net_wr16(options + olen, SOCK_TCP_MSS); olen += 2; /* MSS */
+        options[olen++] = 4; options[olen++] = 2;          /* SACK permitted */
+        options[olen++] = 3; options[olen++] = 3;
+        options[olen++] = s->rcv_wscale;                   /* window scale */
+        options[olen++] = 1;                               /* NOP */
+    }
+    if (s->ts_ok && olen + 12 <= 40) {
+        options[olen++] = 1; options[olen++] = 1;
+        options[olen++] = 8; options[olen++] = 10;
+        net_wr32(options + olen, tsval); olen += 4;
+        net_wr32(options + olen, s->ts_recent); olen += 4;
+        s->ts_last_ack_sent = tsval;
+    }
+    if (s->sack_ok && (flags & TCP_ACK) && len == 0 && olen + 12 <= 40) {
         int start = -1, end = -1;
         for (uint32_t i = 1; i < SOCK_TCP_RX_BUF; i++)
             if (s->ooo_valid[i]) { start = (int)i; break; }
@@ -176,18 +307,19 @@ static int tcp_send_segment(socket_t *s, uint8_t flags, uint32_t seq,
             end = start;
             while (end < SOCK_TCP_RX_BUF && s->ooo_valid[end])
                 end++;
-            options[0] = 1; options[1] = 1;
-            options[2] = 5; options[3] = 10;  /* one SACK block */
-            net_wr32(options + 4, s->rcv_nxt + (uint32_t)start);
-            net_wr32(options + 8, s->rcv_nxt + (uint32_t)end);
-            olen = 12;
+            options[olen++] = 1; options[olen++] = 1;
+            options[olen++] = 5; options[olen++] = 10;
+            net_wr32(options + olen, s->rcv_nxt + (uint32_t)start); olen += 4;
+            net_wr32(options + olen, s->rcv_nxt + (uint32_t)end); olen += 4;
         }
     }
+    while (olen & 3u)
+        options[olen++] = 1;
     hlen = 20 + olen;
     uint32_t mss = tcp_effective_mss(s);
     if (len > mss)
         return -EMSGSIZE;
-    uint8_t seg[40 + SOCK_TCP_MSS];
+    uint8_t seg[60 + SOCK_TCP_MSS];
     memset(seg, 0, hlen);
     net_wr16(seg + 0, s->local_port);
     net_wr16(seg + 2, s->remote_port);
@@ -250,6 +382,9 @@ static void tcp_output(socket_t *s)
         s->tcp_state == TCP_SYN_SENT || s->tcp_state == TCP_SYN_RCVD ||
         s->tcp_state == TCP_TIME_WAIT)
         return;
+    uint32_t now = net_now_ticks();
+    if (s->pacing_next && (int32_t)(now - s->pacing_next) < 0)
+        return;
     uint32_t unacked = s->snd_nxt - s->snd_una;
     uint32_t mss = tcp_effective_mss(s);
     if (!s->snd_cwnd)
@@ -260,7 +395,8 @@ static void tcp_output(socket_t *s)
     if (win < 1)
         win = 1;
     int sent = 0;
-    while (unacked < s->tx_len && unacked < win) {
+    int burst = 0;
+    while (unacked < s->tx_len && unacked < win && burst < 4) {
         uint32_t n = s->tx_len - unacked;
         if (n > mss)
             n = mss;
@@ -272,6 +408,7 @@ static void tcp_output(socket_t *s)
         s->snd_nxt += n;
         unacked += n;
         sent = 1;
+        burst++;
     }
     if (s->fin_queued && !s->fin_sent && unacked >= s->tx_len) {
         if (tcp_send_segment(s, TCP_FIN | TCP_ACK, s->snd_nxt, s->rcv_nxt,
@@ -282,7 +419,11 @@ static void tcp_output(socket_t *s)
         }
     }
     if (sent) {
-        s->retrans_at = net_now_ticks() + tcp_rto((uint32_t)s->retrans_count);
+        s->rack_end_seq = s->snd_nxt;
+        s->rack_xmit_tick = now;
+        s->pacing_next = now + 1;
+        s->last_activity = now;
+        s->retrans_at = now + tcp_rto((uint32_t)s->retrans_count);
     } else if (unacked < s->tx_len && s->retrans_at == 0) {
         /* Zero-window probe / blocked sender: retry from the timer. */
         s->retrans_at = net_now_ticks() + tcp_rto((uint32_t)s->retrans_count);
@@ -306,6 +447,22 @@ int tcp_connect_start(socket_t *s)
     s->snd_cwnd = 4 * SOCK_TCP_MSS;
     s->snd_ssthresh = 65535;
     s->dup_acks = 0;
+    s->ts_ok = 1;
+    s->ts_recent_ok = 0;
+    s->peer_ts_seen = 0;
+    s->ts_recent = 0;
+    s->cc_algo = 1;
+    s->cubic_wmax = 0;
+    s->cubic_k = 0;
+    s->cubic_epoch = net_now_ticks();
+    s->rack_rtt_min = 20;
+    s->rack_rtt = 100;
+    s->rack_timer_at = 0;
+    s->pacing_next = 0;
+    s->delayed_ack_pending = 0;
+    s->last_activity = net_now_ticks();
+    s->keepalive_at = 0;
+    s->keepalive_probes = 0;
     s->retrans_at = net_now_ticks() + SOCK_TCP_RTO_TICKS;
     s->tcp_state = TCP_SYN_SENT;
     if (tcp_send_segment(s, TCP_SYN, s->iss, 0, NULL, 0) < 0) {
@@ -454,6 +611,14 @@ static void tcp_rx_syn(socket_t *listener, net_iface_t *iface, int domain,
     child->snd_una = child->iss;
     child->snd_nxt = child->iss + 1;
     tcp_parse_options(child, opts, optlen);
+    child->ts_recent = child->peer_tsval;
+    child->ts_recent_ok = child->peer_ts_seen;
+    child->cc_algo = 1;
+    child->cubic_epoch = net_now_ticks();
+    child->cubic_wmax = 0;
+    child->rack_rtt_min = 20;
+    child->rack_rtt = 100;
+    child->last_activity = net_now_ticks();
     child->snd_wnd = (uint32_t)win << child->snd_wscale;
     child->snd_cwnd = 4 * tcp_effective_mss(child);
     child->snd_ssthresh = 65535;
@@ -485,6 +650,19 @@ static void tcp_input(socket_t *s, net_iface_t *iface,
             tcp_abort(s, ECONNRESET);
         return;
     }
+    s->last_activity = now;
+    s->keepalive_probes = 0;
+    if (s->tcp_state != TCP_SYN_SENT) {
+        s->peer_ts_seen = 0;
+        tcp_parse_options(s, opts, optlen);
+        if (s->ts_ok && s->ts_recent_ok && s->peer_ts_seen &&
+            (int32_t)(s->peer_tsval - s->ts_recent) < 0)
+            return;                     /* PAWS: stale timestamp */
+        if (s->peer_ts_seen) {
+            s->ts_recent = s->peer_tsval;
+            s->ts_recent_ok = 1;
+        }
+    }
 
     if (s->tcp_state == TCP_SYN_SENT) {
         if ((flags & (TCP_SYN | TCP_ACK)) == (TCP_SYN | TCP_ACK) &&
@@ -494,6 +672,10 @@ static void tcp_input(socket_t *s, net_iface_t *iface,
             s->snd_una = ack;
             s->snd_nxt = ack;
             tcp_parse_options(s, opts, optlen);
+            if (s->peer_ts_seen) {
+                s->ts_recent = s->peer_tsval;
+                s->ts_recent_ok = 1;
+            }
             s->snd_wnd = (uint32_t)win << s->snd_wscale;
             s->snd_cwnd = 4 * tcp_effective_mss(s);
             s->snd_ssthresh = 65535;
@@ -544,18 +726,15 @@ static void tcp_input(socket_t *s, net_iface_t *iface,
             s->retrans_at = 0;
             s->dup_acks = 0;
             ack_advanced = 1;
-            if (data_acked) {
-                uint32_t mss = tcp_effective_mss(s);
-                if (s->snd_cwnd < s->snd_ssthresh) {
-                    s->snd_cwnd += data_acked < mss ? data_acked : mss;
-                } else {
-                    uint32_t inc = (mss * mss) / (s->snd_cwnd ?
-                                                   s->snd_cwnd : mss);
-                    if (!inc) inc = 1;
-                    s->snd_cwnd += inc;
-                }
-                if (s->snd_cwnd > 65535)
-                    s->snd_cwnd = 65535;
+            s->sack_count = 0;
+            tcp_cc_on_ack(s, data_acked, now);
+            if (s->rack_end_seq &&
+                seq_ge(ack, s->rack_end_seq))
+                s->rack_timer_at = 0;
+            else if (s->rack_end_seq && seq_gt(s->rack_end_seq, ack) &&
+                     !s->rack_timer_at) {
+                uint32_t rto = s->rack_rtt_min ? s->rack_rtt_min : 20;
+                s->rack_timer_at = now + rto;
             }
 
             if (s->fin_sent && ack == s->snd_nxt) {
@@ -580,14 +759,11 @@ static void tcp_input(socket_t *s, net_iface_t *iface,
                 s->dup_acks++;
             if (s->dup_acks == 3) {
                 uint32_t mss = tcp_effective_mss(s);
-                s->snd_ssthresh = s->snd_cwnd / 2;
-                if (s->snd_ssthresh < 2 * mss)
-                    s->snd_ssthresh = 2 * mss;
+                tcp_congestion_event(s, now);
                 s->snd_cwnd = s->snd_ssthresh + 3 * mss;
-                s->snd_nxt = s->snd_una;
-                s->fin_sent = 0;
-                tcp_output(s);
+                tcp_retransmit_holes(s);
                 s->retrans_at = now + tcp_rto((uint32_t)s->retrans_count);
+                s->rack_timer_at = now + (s->rack_rtt_min ? s->rack_rtt_min : 20);
             } else if (s->dup_acks > 3) {
                 s->snd_cwnd += tcp_effective_mss(s);
                 if (s->snd_cwnd > 65535)
@@ -602,10 +778,16 @@ static void tcp_input(socket_t *s, net_iface_t *iface,
                  s->tcp_state == TCP_FIN_WAIT_2 ||
                  s->tcp_state == TCP_CLOSE_WAIT)) {
         uint32_t before = s->rcv_nxt;
+        int needs_immediate_ack = (seq != s->rcv_nxt) ||
+                                  s->delayed_ack_pending ||
+                                  plen >= tcp_effective_mss(s);
         tcp_ooo_store(s, seq, payload, plen);
-        /* ACK every data segment (or duplicate/out-of-order segment); the
-         * SACK block tells the peer exactly what is buffered. */
-        tcp_send_segment(s, TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
+        if (needs_immediate_ack) {
+            tcp_send_segment(s, TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
+        } else {
+            s->delayed_ack_pending = 1;
+            s->ack_due_at = now + 4;   /* 40 ms delayed ACK */
+        }
         if (s->rcv_nxt != before)
             tcp_wake();
     }
@@ -756,6 +938,29 @@ void net_tcp_timer_tick(void)
         }
         if (s->tcp_state == TCP_CLOSED || s->tcp_state == TCP_LISTEN)
             continue;
+        if (s->delayed_ack_pending && (int32_t)(now - s->ack_due_at) >= 0)
+            tcp_send_segment(s, TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
+        if (s->pacing_next && (int32_t)(now - s->pacing_next) >= 0 &&
+            s->tx_len > (s->snd_nxt - s->snd_una))
+            tcp_output(s);
+        if (s->tcp_state == TCP_ESTABLISHED && s->keepalive_on &&
+            (int32_t)(now - s->last_activity) >=
+                (int32_t)(s->keepalive_idle * 100u) &&
+            (!s->keepalive_at || (int32_t)(now - s->keepalive_at) >= 0)) {
+            if (s->keepalive_probes >= s->keepalive_cnt) {
+                tcp_abort(s, ETIMEDOUT);
+                continue;
+            }
+            tcp_send_segment(s, TCP_ACK, s->snd_una - 1, s->rcv_nxt, NULL, 0);
+            s->keepalive_probes++;
+            s->keepalive_at = now + s->keepalive_intvl * 100u;
+        }
+        if (s->rack_timer_at && (int32_t)(now - s->rack_timer_at) >= 0 &&
+            s->snd_nxt != s->snd_una) {
+            tcp_retransmit_holes(s);
+            s->rack_timer_at = 0;
+            s->retrans_at = now + tcp_rto((uint32_t)s->retrans_count);
+        }
         if (!s->retrans_at || (int32_t)(now - s->retrans_at) < 0)
             continue;
         s->retrans_count++;
@@ -767,11 +972,10 @@ void net_tcp_timer_tick(void)
         if (s->tcp_state == TCP_ESTABLISHED || s->tcp_state == TCP_CLOSE_WAIT ||
             s->tcp_state == TCP_FIN_WAIT_1 || s->tcp_state == TCP_FIN_WAIT_2 ||
             s->tcp_state == TCP_CLOSING || s->tcp_state == TCP_LAST_ACK) {
-            uint32_t mss = tcp_effective_mss(s);
-            uint32_t half = s->snd_cwnd / 2;
-            s->snd_ssthresh = half < 2 * mss ? 2 * mss : half;
-            s->snd_cwnd = mss;
+            tcp_congestion_event(s, now);
             s->dup_acks = 0;
+            s->rack_timer_at = 0;
+            s->pacing_next = 0;
         }
         if (s->tcp_state == TCP_SYN_SENT) {
             s->snd_nxt = s->iss + 1;

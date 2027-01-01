@@ -19,7 +19,9 @@ void net_udp6_rx(net_iface_t *iface, const uint8_t src[16],
         return;
     uint16_t sport = net_rd16(data + 0);
     uint16_t dport = net_rd16(data + 2);
-    if (dport == 546)            /* DHCPv6 is not implemented (no server). */
+    if (dport == 546) {         /* kernel DHCPv6 client */
+        net_dhcp6_rx(iface, src, data + 8, ulen - 8);
         return;
+    }
     sock_udp6_deliver(iface, src, sport, dst, dport, data + 8, ulen - 8);
 }

@@ -16,6 +16,8 @@ void net_icmp6_rx(net_iface_t *iface, const uint8_t src[16],
         return;
     if (net_checksum_pseudo6(src, dst, IPPROTO_ICMPV6, data, len) != 0)
         return;
+    if (data[0] >= 133 && data[0] <= 136)
+        net_ndp_rx(iface, src, dst, data, len);
     if (data[0] == ICMP6_ECHO_REQUEST && len <= 2048 - 40) {
         uint8_t reply[2048];
         memcpy(reply, data, len);

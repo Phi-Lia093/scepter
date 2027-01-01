@@ -155,6 +155,22 @@ static void send_addrs(socket_t *s, uint32_t seq)
             b[k] = (uint8_t)(iface->ip[k] | (uint8_t)~iface->netmask[k]);
         nl_attr(buf, &off, IFA_BROADCAST, b, 4);
         nl_send_one(s, buf, off, RTM_NEWADDR, NLM_F_MULTI, seq);
+        if ((iface->ip6_global[0] || iface->ip6_global[1]) &&
+            (memcmp(iface->ip6_global, iface->ip6, 16) != 0)) {
+            memset(buf, 0, sizeof(buf));
+            ifa = (struct ifaddrmsg *)(buf + 16);
+            off = 16 + sizeof(*ifa);
+            ifa->ifa_family = AF_INET6;
+            ifa->ifa_prefixlen = iface->ip6_prefix_len ?
+                                 iface->ip6_prefix_len : 64;
+            ifa->ifa_flags = 0;
+            ifa->ifa_scope = RT_SCOPE_UNIVERSE;
+            ifa->ifa_index = i + 1;
+            nl_attr(buf, &off, IFA_ADDRESS, iface->ip6_global, 16);
+            nl_attr(buf, &off, IFA_LOCAL, iface->ip6_global, 16);
+            nl_attr(buf, &off, IFA_LABEL, iface->name, strlen(iface->name) + 1);
+            nl_send_one(s, buf, off, RTM_NEWADDR, NLM_F_MULTI, seq);
+        }
         if (iface->ip6[0] || iface->ip6[1] || iface->ip6[14] || iface->ip6[15]) {
             memset(buf, 0, sizeof(buf));
             ifa = (struct ifaddrmsg *)(buf + 16);
@@ -218,6 +234,150 @@ static void send_routes(socket_t *s, uint32_t seq)
     }
 }
 
+static uint32_t prefix_mask4(uint8_t pfx)
+{
+    uint32_t m = pfx >= 32 ? 0xffffffffu :
+                 (pfx ? 0xffffffffu << (32 - pfx) : 0);
+    return m;
+}
+
+static void send_neigh(socket_t *s, uint32_t seq)
+{
+    uint8_t ip[4], mac[6];
+    for (int i = 0; net_arp_get(i, ip, mac, NULL); i++) {
+        uint8_t buf[256];
+        memset(buf, 0, sizeof(buf));
+        struct ndmsg *n = (struct ndmsg *)(buf + 16);
+        uint32_t off = 16 + sizeof(*n);
+        n->ndm_family = AF_INET;
+        n->ndm_ifindex = 2;           /* first Ethernet interface */
+        n->ndm_state = 0x02;          /* NUD_REACHABLE */
+        n->ndm_type = 0;
+        nl_attr(buf, &off, 1, ip, 4);   /* NDA_DST */
+        nl_attr(buf, &off, 2, mac, 6);  /* NDA_LLADDR */
+        nl_send_one(s, buf, off, RTM_NEWNEIGH, NLM_F_MULTI, seq);
+    }
+}
+
+static int nl_apply_addr(socket_t *s, const struct nlmsghdr *nh,
+                         const uint8_t *payload, uint32_t plen, int add)
+{
+    if (plen < sizeof(struct ifaddrmsg))
+        return -EINVAL;
+    const struct ifaddrmsg *ifa = (const struct ifaddrmsg *)payload;
+    if (ifa->ifa_index == 0 || ifa->ifa_index > (uint32_t)net_iface_count())
+        return -ENODEV;
+    net_iface_t *iface = net_get_iface(ifa->ifa_index - 1);
+    if (!iface)
+        return -ENODEV;
+    const uint8_t *addr = NULL;
+    uint32_t alen = 0;
+    uint32_t off = sizeof(struct ifaddrmsg);
+    while (off + 4 <= plen) {
+        const struct rtattr *rta = (const struct rtattr *)(payload + off);
+        if (rta->rta_len < 4 || off + rta->rta_len > plen)
+            break;
+        if (rta->rta_type == IFA_LOCAL || rta->rta_type == IFA_ADDRESS) {
+            addr = payload + off + 4;
+            alen = rta->rta_len - 4;
+        }
+        off += NL_ALIGN4(rta->rta_len);
+    }
+    if (!addr)
+        return -EINVAL;
+    if (ifa->ifa_family == AF_INET && alen >= 4) {
+        if (add) {
+            if (ifa->ifa_prefixlen > 32)
+                return -EINVAL;
+            memcpy(iface->ip, addr, 4);
+            uint32_t m = prefix_mask4(ifa->ifa_prefixlen);
+            iface->netmask[0] = (uint8_t)(m >> 24);
+            iface->netmask[1] = (uint8_t)(m >> 16);
+            iface->netmask[2] = (uint8_t)(m >> 8);
+            iface->netmask[3] = (uint8_t)m;
+        } else if (memcmp(iface->ip, addr, 4) == 0) {
+            memset(iface->ip, 0, 4);
+        }
+        return 0;
+    }
+    if (ifa->ifa_family == AF_INET6 && alen >= 16) {
+        if (add) {
+            memcpy(iface->ip6_global, addr, 16);
+            iface->ip6_prefix_len = ifa->ifa_prefixlen ? ifa->ifa_prefixlen : 64;
+        } else if (memcmp(iface->ip6_global, addr, 16) == 0) {
+            memset(iface->ip6_global, 0, 16);
+            iface->ip6_prefix_len = 0;
+        }
+        return 0;
+    }
+    return -EAFNOSUPPORT;
+}
+
+static int nl_apply_link(const uint8_t *payload, uint32_t plen)
+{
+    if (plen < sizeof(struct ifinfomsg))
+        return -EINVAL;
+    const struct ifinfomsg *ifi = (const struct ifinfomsg *)payload;
+    if (ifi->ifi_index <= 0 || ifi->ifi_index > net_iface_count())
+        return -ENODEV;
+    net_iface_t *iface = net_get_iface(ifi->ifi_index - 1);
+    if (!iface)
+        return -ENODEV;
+    if (ifi->ifi_flags & IFF_UP)
+        iface->flags |= NET_IF_UP;
+    else if (ifi->ifi_change & IFF_UP)
+        iface->flags &= ~NET_IF_UP;
+    uint32_t off = sizeof(struct ifinfomsg);
+    while (off + 4 <= plen) {
+        const struct rtattr *rta = (const struct rtattr *)(payload + off);
+        if (rta->rta_len < 4 || off + rta->rta_len > plen)
+            break;
+        if (rta->rta_type == IFLA_MTU && rta->rta_len >= 8) {
+            uint32_t mtu = net_rd32(payload + off + 4);
+            if (mtu >= 68 && mtu <= 65536)
+                iface->mtu = mtu;
+        }
+        off += NL_ALIGN4(rta->rta_len);
+    }
+    return 0;
+}
+
+static int nl_apply_route(const uint8_t *payload, uint32_t plen, int add)
+{
+    if (plen < sizeof(struct rtmsg))
+        return -EINVAL;
+    const struct rtmsg *rtm = (const struct rtmsg *)payload;
+    uint32_t off = sizeof(struct rtmsg);
+    const uint8_t *gw = NULL;
+    int oif = 0;
+    while (off + 4 <= plen) {
+        const struct rtattr *rta = (const struct rtattr *)(payload + off);
+        if (rta->rta_len < 4 || off + rta->rta_len > plen)
+            break;
+        if (rta->rta_type == RTA_GATEWAY && rta->rta_len >= 8)
+            gw = payload + off + 4;
+        else if (rta->rta_type == RTA_OIF && rta->rta_len >= 8)
+            oif = (int)net_rd32(payload + off + 4);
+        off += NL_ALIGN4(rta->rta_len);
+    }
+    if (rtm->rtm_family != AF_INET || rtm->rtm_dst_len != 0 || !gw)
+        return -EOPNOTSUPP;          /* default IPv4 route only */
+    if (!oif) {
+        for (int i = 0; i < net_iface_count(); i++)
+            if (net_get_iface(i)->type == NET_IFACE_ETHERNET) { oif = i + 1; break; }
+    }
+    if (oif <= 0 || oif > net_iface_count())
+        return -ENODEV;
+    net_iface_t *iface = net_get_iface(oif - 1);
+    if (!iface)
+        return -ENODEV;
+    if (add)
+        memcpy(iface->gw, gw, 4);
+    else if (memcmp(iface->gw, gw, 4) == 0)
+        memset(iface->gw, 0, 4);
+    return 0;
+}
+
 int sock_netlink_handle(socket_t *s, const uint8_t *data, uint32_t len)
 {
     if (!s || s->kind != SOCK_KIND_NETLINK || !data || len < 16)
@@ -240,14 +400,30 @@ int sock_netlink_handle(socket_t *s, const uint8_t *data, uint32_t len)
             send_routes(s, seq);
             nl_send_done(s, seq);
         } else if (type == RTM_GETNEIGH) {
-            /* The ARP cache is not exported yet; an empty dump is valid. */
+            send_neigh(s, seq);
             nl_send_done(s, seq);
+        } else if (type == RTM_NEWADDR || type == RTM_DELADDR ||
+                   type == RTM_SETLINK || type == RTM_NEWROUTE ||
+                   type == RTM_DELROUTE) {
+            const uint8_t *payload = (const uint8_t *)(nh + 1);
+            uint32_t plen = nh->nlmsg_len - 16;
+            int err = 0;
+            if (type == RTM_NEWADDR)
+                err = nl_apply_addr(s, nh, payload, plen, 1);
+            else if (type == RTM_DELADDR)
+                err = nl_apply_addr(s, nh, payload, plen, 0);
+            else if (type == RTM_SETLINK)
+                err = nl_apply_link(payload, plen);
+            else if (type == RTM_NEWROUTE)
+                err = nl_apply_route(payload, plen, 1);
+            else
+                err = nl_apply_route(payload, plen, 0);
+            nl_send_error(s, seq, err, nh);
+            off += NL_ALIGN4(nh->nlmsg_len);
+            continue;
         } else {
             nl_send_error(s, seq, -EOPNOTSUPP, nh);
-            if (!(flags & NLM_F_ACK))
-                off += NL_ALIGN4(nh->nlmsg_len);
-            else
-                off += NL_ALIGN4(nh->nlmsg_len);
+            off += NL_ALIGN4(nh->nlmsg_len);
             continue;
         }
         if (flags & NLM_F_ACK)
