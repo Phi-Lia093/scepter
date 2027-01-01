@@ -3,42 +3,31 @@
 
 #include <stdint.h>
 #include <stddef.h>
-#include "kernel/sched.h"   /* wait_queue_head_t, wake_up, sleep_on */
+#include "kernel/sched.h"
 
 /* =========================================================================
- * Networking Core
+ * Scepter networking core
  *
- * A small network subsystem consisting of:
- *   - an interface registry (loopback, ethernet NICs)
- *   - a per-interface receive queue of packet buffers
- *   - a raw-frame transmit path
- *   - a minimal in-kernel protocol layer (ARP + IPv4/ICMP echo) that
- *     answers pings; everything else is queued for userspace.
- *
- * The driver-facing API is net_rx()/net_transmit().  The old SYS_NET_*
- * user ABI has been removed; Linux sockets are later work.
+ * Interface registry, packet receive queues, checksums, route selection and
+ * the driver-facing transmit/receive API.  Protocol implementations live in
+ * net/arp.c, ipv4.c, icmp.c, udp.c, tcp.c, dhcp.c and socket.c.
  * ========================================================================= */
 
-/* Maximum frame size carried through the subsystem. */
 #define NET_MAX_FRAME       2048
 #define NET_MAC_LEN         6
 #define NET_NAME_LEN        16
+#define NET_MAX_IFACES      8
 
-/* Interface types */
 #define NET_IFACE_LOOPBACK  1
 #define NET_IFACE_ETHERNET  2
 
-/* Interface flags */
 #define NET_IF_UP           0x0001
 #define NET_IF_LOOPBACK     0x0002
 
-/* Default MTUs */
 #define NET_MTU_ETHERNET    1500
 #define NET_MTU_LOOPBACK    65536
 
-/* =========================================================================
- * Statistics
- * ========================================================================= */
+#define NET_ARP_TTL_TICKS   (120 * 100)
 
 typedef struct {
     uint32_t rx_packets;
@@ -49,19 +38,11 @@ typedef struct {
     uint32_t tx_dropped;
 } net_stats_t;
 
-/* =========================================================================
- * Interface abstraction
- * ========================================================================= */
-
 struct net_iface;
 
-/* Driver transmit callback: hand a full frame to the NIC.
- * Returns 0 on success, -1 on failure. */
 typedef int (*net_transmit_fn)(struct net_iface *iface,
                                const uint8_t *data, uint32_t len);
 
-/* One queued receive packet (taken from a static pool - never kalloc in
- * interrupt context). */
 typedef struct net_pkt {
     struct net_pkt *next;
     struct net_iface *iface;
@@ -75,24 +56,25 @@ typedef struct net_iface {
     uint8_t         ip[4];
     uint8_t         netmask[4];
     uint8_t         gw[4];
+    uint8_t         dns[4];
     uint32_t        mtu;
     uint32_t        type;
     uint32_t        flags;
     net_stats_t     stats;
     net_transmit_fn transmit;
-    net_pkt_t      *rx_head;   /* pending packets for userspace */
+    net_pkt_t      *rx_head;
     net_pkt_t      *rx_tail;
     uint32_t        rx_count;
-    wait_queue_head_t rx_wq;   /* blocking net_recv waiters */
+    wait_queue_head_t rx_wq;
 } net_iface_t;
 
-/* =========================================================================
- * Userspace ABI: net_ifconfig
- *
- * _pad keeps mtu 4-byte aligned so the
- * layout is fully deterministic for both kernel and userspace.
- * ========================================================================= */
+int net_arp_send_frame(net_iface_t *iface, const uint8_t next_hop[4],
+                         const uint8_t *frame, uint32_t len);
+void net_arp_timer_tick(void);
 
+
+/* Raw-frame userspace ABI retained for compatibility; Linux AF_PACKET is a
+ * separate future item. */
 typedef struct net_ifconfig {
     char     name[NET_NAME_LEN];
     uint8_t  mac[NET_MAC_LEN];
@@ -110,52 +92,73 @@ typedef struct net_ifconfig {
     uint32_t tx_dropped;
 } net_ifconfig_t;
 
-/* =========================================================================
- * Core API
- * ========================================================================= */
-
-/** Initialize the networking core: packet pool + loopback interface. */
+/* ---- core (net/net.c) ---- */
 void net_init(void);
-
-/** Register an interface (static array, allocation-free). Returns 0/-1. */
 int  net_register_iface(net_iface_t *iface);
-
-/** Look up an interface by name ("lo", "eth0", ...). NULL if absent. */
 net_iface_t *net_find_iface(const char *name);
-
-/** Look up an interface by registry index (0 = first registered). */
 net_iface_t *net_get_iface(int index);
-
-/** Send a frame on an interface. 0 on success, -1 on failure. */
+int  net_iface_count(void);
 int  net_transmit(net_iface_t *iface, const uint8_t *data, uint32_t len);
-
-/**
- * Deliver a received frame to the network subsystem (call from the driver
- * IRQ handler).  The frame is first offered to the in-kernel protocol
- * layer (ARP/ICMP); if not consumed it is queued for userspace.
- * Safe to call from interrupt context (no allocation; static pool).
- */
 void net_rx(net_iface_t *iface, const uint8_t *data, uint32_t len);
-
-/** 1 if a frame is pending on the interface's RX queue. */
 int  net_poll(net_iface_t *iface);
-
-/** Dequeue one frame into buf. Returns bytes copied, 0 if queue empty. */
 int  net_recv(net_iface_t *iface, uint8_t *buf, uint32_t buflen);
-
-/** Change the interface's static IPv4 configuration. */
 void net_set_ip(net_iface_t *iface, const uint8_t ip[4],
                 const uint8_t netmask[4], const uint8_t gw[4]);
+void net_set_dns(net_iface_t *iface, const uint8_t dns[4]);
+void net_set_mac(net_iface_t *iface, const uint8_t mac[6]);
+uint32_t net_now_ticks(void);
+void net_timer_tick(void);
 
-/* =========================================================================
- * Protocol layer (net/proto.c) - ARP + IPv4/ICMP echo handling
- * ========================================================================= */
+/* ---- checksums and byte order helpers ---- */
+uint16_t net_checksum(const void *data, uint32_t len);
+uint16_t net_checksum_pseudo(const uint8_t src[4], const uint8_t dst[4],
+                             uint8_t proto, const void *data, uint32_t len);
 
-/**
- * Offer a received frame to the protocol layer.
- * Returns 1 if consumed (an ARP/ICMP reply was generated in-kernel),
- * 0 if the frame should be forwarded to the userspace queue.
- */
-int  net_proto_rx(net_iface_t *iface, const uint8_t *data, uint32_t len);
+static inline uint16_t net_rd16(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+static inline uint32_t net_rd32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
+static inline void net_wr16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+static inline void net_wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+/* ---- IPv4 routing / transmit (net/ipv4.c) ---- */
+int net_route(const uint8_t dst[4], net_iface_t **out);
+int net_ipv4_send_on(net_iface_t *iface, const uint8_t src[4],
+                     const uint8_t dst[4], uint8_t proto,
+                     const void *payload, uint32_t len);
+int net_ipv4_send(const uint8_t src[4], const uint8_t dst[4],
+                  uint8_t proto, const void *payload, uint32_t len);
+
+/* ---- protocol receive hooks ---- */
+int net_proto_rx(net_iface_t *iface, const uint8_t *data, uint32_t len);
+void net_arp_rx(net_iface_t *iface, const uint8_t *frame, uint32_t len);
+void net_ipv4_rx(net_iface_t *iface, const uint8_t *ip, uint32_t len,
+                 const uint8_t *src_mac);
+void net_icmp_rx(net_iface_t *iface, const uint8_t src_ip[4],
+                 const uint8_t dst_ip[4], const uint8_t *ip_packet,
+                 uint32_t ip_len, uint32_t ihl);
+void net_udp_rx(net_iface_t *iface, const uint8_t src_ip[4],
+                const uint8_t dst_ip[4], const uint8_t *data, uint32_t len);
+void net_tcp_rx(net_iface_t *iface, const uint8_t src_ip[4],
+                const uint8_t dst_ip[4], const uint8_t *data, uint32_t len);
+void net_dhcp_rx(net_iface_t *iface, const uint8_t *data, uint32_t len);
+void net_dhcp_start(net_iface_t *iface);
+void net_dhcp_timer_tick(void);
+void net_tcp_timer_tick(void);
 
 #endif /* NET_NET_H */

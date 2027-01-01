@@ -28,4 +28,11 @@ cat >"$ETC/sudoers" <<'EOF'
 root ALL=(ALL) ALL
 %wheel ALL=(ALL) ALL
 EOF
-printf '[users] wrote /etc/passwd, group, shadow ($6$ hashes), sudoers\n'
+cat >"$ETC/hosts" <<'EOF'
+127.0.0.1 localhost
+10.0.2.15 scepter
+EOF
+cat >"$ETC/resolv.conf" <<'EOF'
+nameserver 10.0.2.3
+EOF
+printf '[users] wrote /etc/passwd, group, shadow ($6$ hashes), sudoers, hosts, resolv.conf\n'

@@ -12,8 +12,9 @@ musl userland, an initramfs, all disk parts, and a bootable 128 MiB disk image.
 The current ABI, CPU, boot and hardware plan is in
 [docs/roadmap.md](docs/roadmap.md).  Current implementation references:
 [driver/CPU/memory reference](docs/drivers.md),
-[syscall reference](docs/syscalls.md) and
-[Linux UAPI support on x86](docs/linux-cap.md).
+[syscall reference](docs/syscalls.md),
+[Linux UAPI support on x86](docs/linux-cap.md) and the
+[networking chapter](docs/net.md).
 
 ## Requirements
 
@@ -114,6 +115,10 @@ login/su disabled because Scepter keeps its own setuid login/su/sudo).
 Applet paths are written to `build/busybox.links`; the ext2 and initramfs
 builders materialize the needed symlinks, so no host symlink privilege is
 required during the build.
+
+On Clang 22 the copied BusyBox build tree is patched to use
+`XZALLOC_CONST_PTR` for applets that initialize large globals with
+`SET_PTR_TO_GLOBALS(xzalloc(...))`; the submodule itself stays pristine.
 
 ```sh
 make busybox       # build/busybox-root/busybox + build/busybox.links

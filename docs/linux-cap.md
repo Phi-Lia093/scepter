@@ -29,18 +29,18 @@ References used for the audit:
 | Time and timers | `time`13, `gettimeofday`78, `settimeofday`79, `clock_gettime`265, `clock_getres`266, `clock_nanosleep`267, `clock_gettime64`403, `clock_getres_time64`406, `nanosleep`162, `utime`30, `utimes`271, `futimesat`299, `utimensat`320, `utimensat_time64`412, `times`43, `alarm`27, `setitimer`104, `getitimer`105 | `clock_nanosleep_time64`407 is dispatched only to return `-ENOSYS` (intentional; musl falls back to 267). `stime`25, `ftime`35, `clock_settime`264/404, `adjtimex`124, `clock_adjtime`343/405, POSIX timers `timer_*`259-263, `timerfd_*`322/323/326/325/410/411. Filesystem timestamps are mostly 32-bit except where a time64 call is listed. |
 | Memory | `brk`45, `mmap2`192, `munmap`91, `mprotect`125, `mlock`150, `munlock`151, `mlockall`152, `munlockall`153, `membarrier`375 (query only) | Classic `mmap`90, `mremap`163, `msync`144, `mincore`218, `madvise`219, `mlock2`376, `remap_file_pages`257, `readahead`225, `mbind`274/`get_mempolicy`275/`set_mempolicy`276/`migrate_pages`294/`move_pages`317, `userfaultfd`374, `process_madvise`440, `pkey_*`380-382. `mmap2` is the user mapping call; `mlock`/`mlockall` do not carry locks across fork/exec. |
 | Files, directories, metadata | `open`5, `openat`295, `creat`8, `close`6, `close_range`436, `read`3, `write`4, `pread64`180, `pwrite64`181, `readv`145, `writev`146, `lseek`19, `_llseek`140, `stat64`195, `lstat64`196, `fstat64`197, `fstatat64`300, `statx`383, `statfs64`268, `fstatfs64`269, `truncate`92, `ftruncate`93, `truncate64`193, `ftruncate64`194, `dup`41, `dup2`63, `dup3`330, `fcntl`55, `fcntl64`221, `flock`143, `ioctl`54, `umask`60, `access`33, `faccessat`307, `chmod`15, `fchmod`94, `fchmodat`306, `chown32`212, `lchown32`198, `fchown32`207, `fchownat`298, `mkdir`39, `mkdirat`296, `rmdir`40, `unlink`10, `unlinkat`301, `rename`38, `renameat`302, `renameat2`353 (flags must be 0), `link`9, `linkat`303, `symlink`83, `symlinkat`304, `readlink`85, `readlinkat`305, `mknod`14, `mknodat`297, `chdir`12, `fchdir`133, `getcwd`183, `chroot`61, `sync`36, `fsync`118, `fdatasync`148, `syncfs`344, `mount`21, `umount`22, `umount2`52 (flags ignored), `swapon`87, `swapoff`115, `fadvise64`250 (no-op success), `sendfile`187, `getdents64`220 | Old `stat`106/`lstat`107/`fstat`108/`oldstat`18/`oldfstat`28/`oldlstat`84, `readdir`89, `getdents`141, `statfs`99/`fstatfs`100, `_newselect`142; `sendfile64`239; `fadvise64_64`272; `fallocate`324; `copy_file_range`377; `splice`313/`tee`315/`vmsplice`316; `preadv`333/`pwritev`334/`preadv2`378/`pwritev2`379; `inotify_*`291/292/293/332; `fanotify_*`338/339; extended attributes 226-237; `quotactl`131; `pivot_root`217; `openat2`437; `fchmodat2`452; `name_to_handle_at`341/`open_by_handle_at`342; `lookup_dcookie`253. `pread64`/`pwrite64` take only a 32-bit file offset. |
-| Networking | — (none exposed to userland) | All socket syscalls 359-373 (`socket`, `socketpair`, `bind`, `connect`, `listen`, `accept4`, `getsockopt`, `setsockopt`, `getsockname`, `getpeername`, `sendto`, `sendmsg`, `recvfrom`, `recvmsg`, `shutdown`), old `socketcall`102, `sendmmsg`345/`recvmmsg`337, `recvmmsg_time64`417, `socketcall`. The kernel has loopback/RTL8139/ARP/ICMP internally, but no user socket ABI. |
+| Networking | `socketcall`102, direct `socket`359, `bind`361, `connect`362, `listen`363, `accept4`364, `getsockopt`365, `setsockopt`366, `getsockname`367, `getpeername`368, `sendto`369, `sendmsg`370, `recvfrom`371, `recvmsg`372, `shutdown`373; `AF_INET` TCP/UDP/raw ICMP; `SIOCGIF*` interface ioctls; kernel DHCP and libc DNS over UDP | `socketpair`360 returns `-EOPNOTSUPP`; `sendmmsg`345/`recvmmsg`337 dispatch to `-ENOSYS`; no `recvmmsg_time64`417. No `AF_INET6`, `AF_UNIX`, `AF_PACKET`, netlink/rtnetlink, `SIOCADDRT`/`SIOCDELRT` or ethtool ioctls. No IPv4 fragmentation/reassembly/forwarding; TCP has no out-of-order/SACK/window-scaling/congestion-control support. The kernel DHCP client replaces `udhcpc`/AF_PACKET; `/etc/resolv.conf` is seeded for QEMU DNS. |
 | IPC, sync, event notification | `pipe`42, `pipe2`331, `select`82, `poll`168 | `futex`240/422, `set_robust_list`311/`get_robust_list`312, SysV IPC `ipc`117, `semget`393/`semctl`394/`shmget`395/`shmctl`396/`shmat`397/`shmdt`398/`msgget`399/`msgsnd`400/`msgrcv`401/`msgctl`402, `semtimedop_time64`420; POSIX queues 277-282; `eventfd`323/328, `epoll_create`254/`epoll_ctl`255/`epoll_wait`256/`epoll_pwait`319/`epoll_create1`329/`epoll_pwait2`441, `pselect6`308/413, `ppoll`309/414, `restart_syscall`0, `rseq`386, `memfd_create`356/447, AIO 245-249/385/416, `io_uring_*`425-427, `signalfd`321/327, `timerfd_*`. |
 | Modules, kernel and admin | `init_module`128, `delete_module`129, `reboot`88, `sethostname`74, `setdomainname`121, `uname`122, `sysinfo`116 | `finit_module`350, `syslog`103, `kexec_load`283, `quotactl_fd`443, `perf_event_open`336, `bpf`357, `seccomp`354, `keyctl`286-288, `kcmp`349, `acct`51, `pivot_root`217, `uselib`86, obsolete module calls 127/130/167, `sysfs`135, `_sysctl`149, `nfsservctl`169, `afs_syscall`137, `getpmsg`188/`putpmsg`189, `vserver`273, `idle`112, `break`17, `stty`31, `gtty`32, prof/profil 44/98, lock/mpx/ustat 53/56/62. |
 | Security / namespaces / cgroups | — (none) | `seccomp`, `bpf`, Landlock (444-446), `userfaultfd`, `memfd_secret`447, `process_mrelease`448, `futex_waitv`449, `cachestat`451; `unshare`310, `setns`346, `clone3`435, new mount API 428-433, `mount_setattr`442, `open_tree`428/`move_mount`429, cgroup and keyring UAPI. |
 
 Counts: of the 442 Linux i386 syscall names in the 6.6 UAPI header,
-**178 numbers have a dispatch entry in `syscall_handler`** (177 effective
-handlers plus `clock_nanosleep_time64` returning `-ENOSYS`) and **264 numbers
-have no handler** (unknown numbers log `[SYSCALL] Unknown syscall number` and
-return `-ENOSYS`).  `docs/syscalls.md` lists the implemented table with
-dispatch targets and behavioural notes; the appendix below lists the missing
-i386 numbers.
+**196 numbers have a dispatch entry in `syscall_handler`** (193 effective
+handlers plus `clock_nanosleep_time64`, `recvmmsg` and `sendmmsg` returning
+`-ENOSYS`) and **246 numbers have no handler** (unknown numbers log
+`[SYSCALL] Unknown syscall number` and return `-ENOSYS`).  `docs/syscalls.md`
+lists the implemented table with dispatch targets and behavioural notes; the
+appendix below lists the missing i386 numbers.
 
 ## 2. x86 (i386) architecture specifics
 
@@ -115,8 +115,15 @@ compatibility layer.  Supported/known groups:
   (`AT_FDCWD`, `AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH` for statx).  Extended
   attributes, quotas, inotify/fanotify, dnotify, leases (`fcntl` F_SETLEASE),
   `statx` full mask fields and most `fcntl` commands are not implemented.
-- **Networking UAPI:** none (no sockets, netlink, packet, rtnetlink, ethtool
-  ioctls), even though the kernel contains internal network drivers.
+- **Networking UAPI:** `AF_INET` sockets exist for TCP (`SOCK_STREAM`), UDP
+  (`SOCK_DGRAM`) and raw ICMP (`SOCK_RAW`, root), through both `socketcall` and
+  the direct 359-373 syscalls.  The basic loopback/RTL8139 interfaces, ARP,
+  IPv4, ICMP, UDP, TCP, kernel DHCPv4 and libc DNS-over-UDP path are present;
+  see [net.md](net.md).  There is no `AF_INET6`, `AF_UNIX`, `AF_PACKET`,
+  netlink/rtnetlink, socketpair, sendmmsg/recvmmsg, IPv4 fragmentation or
+  forwarding, and the TCP subset lacks SACK/window scaling/congestion control.
+  `ifconfig` works via `SIOCGIF*`; `udhcpc` and the BusyBox `ip` applet do not
+  because packet sockets and rtnetlink are absent.
 - **IPC:** none of the Linux IPC namespace (SysV IPC, POSIX message queues,
   futex, eventfd, epoll, AIO, io_uring).
 - **Header caveat:** `third_party/linux-uapi` contains ~1000 headers (Linux
@@ -143,7 +150,7 @@ compatibility layer.  Supported/known groups:
   `faccessat`/`fchmodat` flag handling, statx basic fields, `prctl`
   `PR_SET_NAME` only, etc.) see [syscalls.md](syscalls.md).
 
-## Appendix A — i386 syscall numbers without a handler (264)
+## Appendix A — i386 syscall numbers without a handler (246)
 
 The following Linux i386 `__NR_*` names (from `asm/unistd_32.h`, 6.6 headers)
 have no `syscall_handler` case.  Also see the compatibility families in
@@ -157,7 +164,7 @@ section 1 for which of these are obsolete 16-bit/old ABI calls.
 67 sigaction, 68 sgetmask, 69 ssetmask, 70 setreuid, 71 setregid, 72 sigsuspend
 73 sigpending, 80 getgroups, 81 setgroups, 84 oldlstat, 86 uselib, 89 readdir
 90 mmap, 95 fchown, 98 profil, 99 statfs, 100 fstatfs, 101 ioperm
-102 socketcall, 103 syslog, 106 stat, 107 lstat, 108 fstat, 109 olduname
+103 syslog, 106 stat, 107 lstat, 108 fstat, 109 olduname
 110 iopl, 111 vhangup, 112 idle, 113 vm86old, 117 ipc, 123 modify_ldt
 124 adjtimex, 126 sigprocmask, 127 create_module, 130 get_kernel_syms, 131 quotactl, 134 bdflush
 135 sysfs, 137 afs_syscall, 138 setfsuid, 139 setfsgid, 141 getdents, 142 _newselect
@@ -177,13 +184,11 @@ section 1 for which of these are obsolete 16-bit/old ABI calls.
 310 unshare, 311 set_robust_list, 312 get_robust_list, 313 splice, 314 sync_file_range, 315 tee
 316 vmsplice, 317 move_pages, 319 epoll_pwait, 321 signalfd, 322 timerfd_create, 323 eventfd
 324 fallocate, 325 timerfd_settime, 326 timerfd_gettime, 327 signalfd4, 328 eventfd2, 329 epoll_create1
-332 inotify_init1, 333 preadv, 334 pwritev, 335 rt_tgsigqueueinfo, 336 perf_event_open, 337 recvmmsg
-338 fanotify_init, 339 fanotify_mark, 341 name_to_handle_at, 342 open_by_handle_at, 343 clock_adjtime, 345 sendmmsg
+332 inotify_init1, 333 preadv, 334 pwritev, 335 rt_tgsigqueueinfo, 336 perf_event_open
+338 fanotify_init, 339 fanotify_mark, 341 name_to_handle_at, 342 open_by_handle_at, 343 clock_adjtime
 346 setns, 347 process_vm_readv, 348 process_vm_writev, 349 kcmp, 350 finit_module, 351 sched_setattr
-352 sched_getattr, 354 seccomp, 356 memfd_create, 357 bpf, 358 execveat, 359 socket
-360 socketpair, 361 bind, 362 connect, 363 listen, 364 accept4, 365 getsockopt
-366 setsockopt, 367 getsockname, 368 getpeername, 369 sendto, 370 sendmsg, 371 recvfrom
-372 recvmsg, 373 shutdown, 374 userfaultfd, 376 mlock2, 377 copy_file_range, 378 preadv2
+352 sched_getattr, 354 seccomp, 356 memfd_create, 357 bpf, 358 execveat
+374 userfaultfd, 376 mlock2, 377 copy_file_range, 378 preadv2
 379 pwritev2, 380 pkey_mprotect, 381 pkey_alloc, 382 pkey_free, 384 arch_prctl, 385 io_pgetevents
 386 rseq, 393 semget, 394 semctl, 395 shmget, 396 shmctl, 397 shmat
 398 shmdt, 399 msgget, 400 msgsnd, 401 msgrcv, 402 msgctl, 404 clock_settime64
@@ -197,7 +202,7 @@ section 1 for which of these are obsolete 16-bit/old ABI calls.
 ```
 
 
-## Appendix B — implemented i386 syscall numbers (178)
+## Appendix B — implemented i386 syscall numbers (196)
 
 Generated from `include/kernel/syscall.h` + `kernel/syscall.c`; names are the
 Linux i386 names from `asm/unistd_32.h`.
@@ -213,7 +218,7 @@ Linux i386 names from `asm/unistd_32.h`.
 66 setsid, 74 sethostname, 75 setrlimit, 76 getrlimit, 77 getrusage, 78 gettimeofday
 79 settimeofday, 82 select, 83 symlink, 85 readlink, 87 swapon, 88 reboot
 91 munmap, 92 truncate, 93 ftruncate, 94 fchmod, 96 getpriority, 97 setpriority
-104 setitimer, 105 getitimer, 114 wait4, 115 swapoff, 116 sysinfo, 118 fsync
+102 socketcall, 104 setitimer, 105 getitimer, 114 wait4, 115 swapoff, 116 sysinfo, 118 fsync
 119 sigreturn, 120 clone, 121 setdomainname, 122 uname, 125 mprotect, 128 init_module
 129 delete_module, 132 getpgid, 133 fchdir, 136 personality, 140 _llseek, 143 flock
 145 readv, 146 writev, 147 getsid, 148 fdatasync, 150 mlock, 151 munlock
@@ -230,8 +235,11 @@ Linux i386 names from `asm/unistd_32.h`.
 267 clock_nanosleep, 268 statfs64, 269 fstatfs64, 270 tgkill, 271 utimes, 295 openat
 296 mkdirat, 297 mknodat, 298 fchownat, 299 futimesat, 300 fstatat64, 301 unlinkat
 302 renameat, 303 linkat, 304 symlinkat, 305 readlinkat, 306 fchmodat, 307 faccessat
-318 getcpu, 320 utimensat, 330 dup3, 331 pipe2, 340 prlimit64, 344 syncfs
-353 renameat2, 355 getrandom, 375 membarrier, 383 statx, 403 clock_gettime64, 406 clock_getres_time64
+318 getcpu, 320 utimensat, 330 dup3, 331 pipe2, 337 recvmmsg, 340 prlimit64, 344 syncfs, 345 sendmmsg
+353 renameat2, 355 getrandom, 359 socket, 360 socketpair, 361 bind, 362 connect, 363 listen
+364 accept4, 365 getsockopt, 366 setsockopt, 367 getsockname, 368 getpeername, 369 sendto
+370 sendmsg, 371 recvfrom, 372 recvmsg, 373 shutdown, 375 membarrier, 383 statx
+403 clock_gettime64, 406 clock_getres_time64
 407 clock_nanosleep_time64, 412 utimensat_time64, 421 rt_sigtimedwait_time64, 436 close_range
 ```
 

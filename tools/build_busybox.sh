@@ -96,6 +96,15 @@ while IFS= read -r -d "" helper; do
 done < <(find "$SRC/scripts" "$SRC/applets" -type f -print0)
 
 cd "$SRC"
+
+# Clang 22 may cache the old ptr_to_globals across the inline-asm assignment
+# used by SET_PTR_TO_GLOBALS(xzalloc(...)); large applets then write through
+# NULL.  Use BusyBox's out-of-line XZALLOC_CONST_PTR helper (added for clang)
+# in the copied build tree for every affected applet.  The submodule itself is
+# never modified.  This find MUST run after cd "$SRC" (never in the superproject).
+find . -type f -name '*.c' -exec sed -i \
+    '/^[[:space:]]*SET_PTR_TO_GLOBALS(xzalloc(sizeof(G)));/s//XZALLOC_CONST_PTR(\&ptr_to_globals, sizeof(G));/' {} +
+
 cfg_applied="$SRC/.scepter-config-applied"
 if [ ! -f "$cfg_applied" ] || ! cmp -s "$cfg_applied" "$CONFIG" ||
     [ ! -f include/autoconf.h ] || ! cmp -s .config "$CONFIG"; then

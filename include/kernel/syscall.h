@@ -279,6 +279,26 @@
 /* ---- membarrier (375) ---- */
 #define SYS_MEMBARRIER 375
 
+/* ---- Linux i386 networking ABI ---- */
+#define SYS_SOCKETCALL 102
+#define SYS_SENDMMSG 345
+#define SYS_RECVMMSG 337
+#define SYS_SOCKET     359
+#define SYS_SOCKETPAIR 360
+#define SYS_BIND       361
+#define SYS_CONNECT    362
+#define SYS_LISTEN     363
+#define SYS_ACCEPT4    364
+#define SYS_GETSOCKOPT 365
+#define SYS_SETSOCKOPT 366
+#define SYS_GETSOCKNAME 367
+#define SYS_GETPEERNAME 368
+#define SYS_SENDTO     369
+#define SYS_SENDMSG    370
+#define SYS_RECVFROM   371
+#define SYS_RECVMSG    372
+#define SYS_SHUTDOWN   373
+
 /* ---- close_range (436) ---- */
 #define SYS_CLOSE_RANGE 436
 

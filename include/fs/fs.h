@@ -239,6 +239,7 @@ typedef struct open_file {
     int          owner;         /* F_SETOWN owner pid (SIGIO not yet sent) */
     int          refcount;      /* number of fd_entry's referencing this   */
     struct pipe *pipe;          /* non-NULL if this is a pipe end          */
+    void        *socket;        /* non-NULL for an AF_INET socket fd       */
     int          flock_type;    /* LOCK_SH / LOCK_EX / 0 if not held       */
     uint32_t     flock_owner;   /* pid that holds the flock lock           */
     list_head_t  locks;         /* fcntl record locks (list of flock_rec)  */
@@ -325,6 +326,9 @@ int fs_open_exec(const char *path, struct stat *st_out);
  * @return 0 on success, -1 on error.
  */
 int fs_pipe(int fds[2]);
+
+/** Install an already-created socket object as a new file descriptor. */
+int fs_alloc_socket_fd(void *sock, int flags, int cloexec);
 
 /** Close an open fd. */
 int fs_close(int fd);

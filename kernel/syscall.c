@@ -25,6 +25,7 @@
 #include "mm/slab.h"
 #include "fs/fs.h"
 #include "fs/pipe.h"
+#include "net/socket.h"
 #include "timer.h"
 #include "driver/char/rtc.h"
 #include "lib/printk.h"
@@ -3642,6 +3643,51 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_IOCTL:
             return sys_ioctl((int)arg1, arg2, arg3);
+
+        case SYS_SOCKETCALL:
+            return sock_sys_socketcall((int)arg1, (uint32_t *)arg2);
+        case SYS_SOCKET:
+            return sock_sys_socket((int)arg1, (int)arg2, (int)arg3);
+        case SYS_SOCKETPAIR:
+            return -EOPNOTSUPP;
+        case SYS_BIND:
+            return sock_sys_bind((int)arg1, (const void *)arg2, arg3);
+        case SYS_CONNECT:
+            return sock_sys_connect((int)arg1, (const void *)arg2, arg3);
+        case SYS_LISTEN:
+            return sock_sys_listen((int)arg1, (int)arg2);
+        case SYS_ACCEPT4:
+            return sock_sys_accept4((int)arg1, (void *)arg2,
+                                    (uint32_t *)arg3, (int)arg4);
+        case SYS_GETSOCKNAME:
+            return sock_sys_getsockname((int)arg1, (void *)arg2,
+                                        (uint32_t *)arg3);
+        case SYS_GETPEERNAME:
+            return sock_sys_getpeername((int)arg1, (void *)arg2,
+                                        (uint32_t *)arg3);
+        case SYS_SENDTO:
+            return sock_sys_sendto((int)arg1, (const void *)arg2,
+                                   (size_t)arg3, (int)arg4,
+                                   (const void *)arg5, arg6);
+        case SYS_RECVFROM:
+            return sock_sys_recvfrom((int)arg1, (void *)arg2,
+                                     (size_t)arg3, (int)arg4,
+                                     (void *)arg5, (uint32_t *)arg6);
+        case SYS_SENDMSG:
+            return sock_sys_sendmsg((int)arg1, (const void *)arg2, (int)arg3);
+        case SYS_RECVMSG:
+            return sock_sys_recvmsg((int)arg1, (void *)arg2, (int)arg3);
+        case SYS_SHUTDOWN:
+            return sock_sys_shutdown((int)arg1, (int)arg2);
+        case SYS_SETSOCKOPT:
+            return sock_sys_setsockopt((int)arg1, (int)arg2, (int)arg3,
+                                       (const void *)arg4, arg5);
+        case SYS_GETSOCKOPT:
+            return sock_sys_getsockopt((int)arg1, (int)arg2, (int)arg3,
+                                       (void *)arg4, (uint32_t *)arg5);
+        case SYS_RECVMMSG:
+        case SYS_SENDMMSG:
+            return -ENOSYS;
 
         case SYS_FCNTL:
         case SYS_FCNTL64:

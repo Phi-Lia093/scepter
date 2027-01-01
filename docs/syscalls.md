@@ -110,10 +110,14 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
 See [linux-cap.md](linux-cap.md) for the x86 UAPI support audit (what the
 vendored Linux headers promise versus what this kernel implements).
 
-No socket/socketcall ABI, `futex`, System V IPC, POSIX message queues, AIO,
-`epoll`/`eventfd`/`timerfd`/`signalfd`, `inotify`/`fanotify`, `openat2`,
-`seccomp`, `bpf`, `keyctl`, `arch_prctl`, or full thread-group support is
-implemented. Unknown syscall numbers return `-ENOSYS`. `clone(CLONE_VM...)`
+`AF_INET` sockets for TCP, UDP and raw ICMP are implemented through both
+`socketcall` and the direct 359-373 calls; see [net.md](net.md).
+`socketpair`, `sendmmsg`, `recvmmsg`, `AF_INET6`, `AF_PACKET` and
+netlink/rtnetlink are not implemented. No `futex`, System V IPC, POSIX
+message queues, AIO, `epoll`/`eventfd`/`timerfd`/`signalfd`,
+`inotify`/`fanotify`, `openat2`, `seccomp`, `bpf`, `keyctl`, `arch_prctl`,
+or full thread-group support is implemented. Unknown syscall numbers return
+`-ENOSYS`. `clone(CLONE_VM...)`
 remains a COW process. The classic `mmap` syscall (number 90) is not defined;
 userland uses `mmap2` (192). There is no legacy 16-bit uid/gid ABI.
 
@@ -183,6 +187,7 @@ shown without the `SYS_` prefix.
 | 94 | `FCHMOD` | `sys_fchmod` |
 | 96 | `GETPRIORITY` | `sys_getpriority` |
 | 97 | `SETPRIORITY` | `sys_setpriority` |
+| 102 | `SOCKETCALL` | `sock_sys_socketcall` |
 | 104 | `SETITIMER` | `sys_setitimer` |
 | 105 | `GETITIMER` | `sys_getitimer` |
 | 114 | `WAIT4` | `sys_wait4` |
@@ -286,10 +291,27 @@ shown without the `SYS_` prefix.
 | 320 | `UTIMENSAT` | `sys_utimensat` |
 | 330 | `DUP3` | `sys_dup3` |
 | 331 | `PIPE2` | `sys_pipe2` |
+| 337 | `RECVMMSG` | `ENOSYS (unsupported)` |
+| 345 | `SENDMMSG` | `ENOSYS (unsupported)` |
 | 340 | `PRLIMIT64` | `sys_prlimit64` |
 | 344 | `SYNCFS` | `sys_syncfs` |
 | 353 | `RENAMEAT2` | `sys_renameat2` |
 | 355 | `GETRANDOM` | `sys_getrandom` |
+| 359 | `SOCKET` | `sock_sys_socket` |
+| 360 | `SOCKETPAIR` | `-EOPNOTSUPP` |
+| 361 | `BIND` | `sock_sys_bind` |
+| 362 | `CONNECT` | `sock_sys_connect` |
+| 363 | `LISTEN` | `sock_sys_listen` |
+| 364 | `ACCEPT4` | `sock_sys_accept4` |
+| 365 | `GETSOCKOPT` | `sock_sys_getsockopt` |
+| 366 | `SETSOCKOPT` | `sock_sys_setsockopt` |
+| 367 | `GETSOCKNAME` | `sock_sys_getsockname` |
+| 368 | `GETPEERNAME` | `sock_sys_getpeername` |
+| 369 | `SENDTO` | `sock_sys_sendto` |
+| 370 | `SENDMSG` | `sock_sys_sendmsg` |
+| 371 | `RECVFROM` | `sock_sys_recvfrom` |
+| 372 | `RECVMSG` | `sock_sys_recvmsg` |
+| 373 | `SHUTDOWN` | `sock_sys_shutdown` |
 | 375 | `MEMBARRIER` | `sys_membarrier` |
 | 383 | `STATX` | `sys_statx` |
 | 403 | `CLOCK_GETTIME64` | `sys_clock_gettime64` |

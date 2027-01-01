@@ -87,6 +87,10 @@ void timer_isr(uint32_t cs)
     extern void timer_tick(int in_user);
     timer_tick(in_user);
 
+    /* DHCP retry, TCP retransmission/time-wait and orphan cleanup. */
+    extern void net_timer_tick(void);
+    net_timer_tick();
+
     /* Auto-silence the PC speaker after a short beep (write() path). */
     extern void pcspk_tick(void);
     pcspk_tick();

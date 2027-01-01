@@ -562,7 +562,10 @@ static int restore_sigcontext(registers_t *regs,
     REGS_FLAGS(regs) = (uint32_t)((sc->eflags & 0x00000DD5u) | 0x2u);
     REGS_USER_SP(regs) = sc->esp;
     REGS_SS(regs) = 0x23;                 /* user data selector only */
-    return (int)sc->eax;
+    /* The saved EAX is restored by the sigreturn callers as their syscall
+     * return value.  A negative saved EAX (for example -EINTR from the
+     * interrupted syscall) is a valid return value, not a restore error. */
+    return 0;
 }
 
 /* Build the Linux i386 _fpstate_32.  For FXSR CPUs the 512-byte FXSAVE
@@ -789,11 +792,12 @@ int sys_sigreturn(registers_t *regs)
 
     current->blocked = linux_mask_to_kernel(frame.sc.oldmask) &
                        ~((1u << SIGKILL) | (1u << SIGSTOP));
+    uint32_t saved_eax = frame.sc.eax;
     int r = restore_sigcontext(regs, &frame.sc);
     restore_signal_fpu(&frame.sc);
     if (r < 0)
         return sigreturn_force_segv(regs);
-    return 0;
+    return (int)saved_eax;
 }
 
 /**
@@ -813,11 +817,12 @@ int sys_rt_sigreturn(registers_t *regs)
     current->blocked = linux_mask_to_kernel(frame.uc.uc_sigmask[0]) &
                        ~((1u << SIGKILL) | (1u << SIGSTOP));
     apply_altstack(current, &frame.uc.uc_stack);
+    uint32_t saved_eax = frame.uc.uc_mcontext.eax;
     int r = restore_sigcontext(regs, &frame.uc.uc_mcontext);
     restore_signal_fpu(&frame.uc.uc_mcontext);
     if (r < 0)
         return sigreturn_force_segv(regs);
-    return 0;
+    return (int)saved_eax;
 }
 
 /**

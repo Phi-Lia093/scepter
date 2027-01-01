@@ -111,7 +111,7 @@ copy. Filesystem metadata and data therefore observe coherent cached reads.
 | ATAPI CD | Bus-master DMA | PIO | I/O error |
 | AHCI | PCI SATA controller (requires TSC), IRQ completion | Polled completion when IRQ is unusable; disabled without TSC | no AHCI disks |
 | Floppy | FDC DMA channel 2, polled FDC | media is probed lazily per drive | no media/controller |
-| Network | RTL8139 via PCI | Loopback is always present | no NIC (no user socket ABI yet) |
+| Network | RTL8139 via PCI, plus loopback and the AF_INET socket stack | Loopback is always present | no additional NIC drivers (AF_PACKET/netlink and IPv6 remain deferred) |
 | ACPI shutdown | FADT PM1a/PM1b S5 write | Halts if PM1 is unavailable | manual power-off |
 | Console output | Active display (graphics console or VGA text) plus serial | Serial-only once userspace `tty_clear` claims VGA | - |
 
@@ -150,15 +150,8 @@ termios, serial and input device chapter.
 
 ## 9. Networking
 
-`net/` provides an interface registry, a packet pool, loopback (`lo`,
-127.0.0.1/8) and a small protocol layer that answers ARP requests and ICMP
-echo requests. `driver/net/rtl8139.c` supports the PCI RTL8139 (vendor/device
-10EC:8139) with an 8 KiB RX ring, four 2 KiB TX buffers, the PCI interrupt
-line (IRQ 11 under QEMU) and raw-frame processing. Ethernet frames that are
-not consumed by ARP/ICMP are queued for
-future userspace use. The old custom `SYS_NET_*` user ABI was removed; there is
-no Linux socket ABI, TCP/UDP, DHCP or DNS yet. No NE2000/3c90x/e1000 drivers
-are present.
+See [net.md](net.md) for the networking chapter (interfaces, packet path,
+ARP/IPv4/ICMP/UDP/TCP, DHCP/DNS, Linux socket ABI and current gaps).
 
 ## 10. ACPI and power
 

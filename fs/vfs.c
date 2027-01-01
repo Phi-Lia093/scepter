@@ -1,5 +1,6 @@
 #include "fs/fs.h"
 #include "fs/pipe.h"
+#include "net/socket.h"
 #include "kernel/sched.h"
 #include "mm/slab.h"
 #include "lib/printk.h"
@@ -192,6 +193,7 @@ static open_file_t *alloc_open_file(int fs_id, void *fs_priv,
     file->owner        = 0;
     file->refcount     = 1;
     file->pipe         = NULL;   /* not a pipe end unless fs_pipe sets it */
+    file->socket       = NULL;
     file->flock_type   = 0;
     file->flock_owner  = 0;
     INIT_LIST_HEAD(&file->locks);
@@ -208,7 +210,9 @@ static void open_file_put(open_file_t *file)
         /* Last reference - actually close the file */
         extern void locks_release_file(open_file_t *file);
         locks_release_file(file);
-        if (file->pipe) {
+        if (file->socket) {
+            sock_close(file->socket);
+        } else if (file->pipe) {
             /* Pipe end: release our side; pipe frees itself when both
              * ends are gone.  FIFO ends may be O_RDWR (both). */
             int accmode = file->flags & O_ACCMODE;
@@ -1080,6 +1084,21 @@ int fs_pipe(int fds[2])
     return 0;
 }
 
+int fs_alloc_socket_fd(void *sock, int flags, int cloexec)
+{
+    open_file_t *file = alloc_open_file(-1, NULL, NULL, flags);
+    if (!file)
+        return -ENOMEM;
+    file->socket = sock;
+    fd_entry_t *fde = alloc_fd_entry(file);
+    if (!fde) {
+        kfree(file);
+        return -ENOMEM;
+    }
+    fde->cloexec = cloexec ? 1 : 0;
+    return fde->fd;
+}
+
 int fs_read(int fd, void *buf, size_t count)
 {
     if (!buf) return -1;
@@ -1095,6 +1114,11 @@ int fs_read(int fd, void *buf, size_t count)
         if (file->flags & O_NONBLOCK)
             return pipe_read_nonblock(file->pipe, buf, count);
         return pipe_read(file->pipe, buf, count);
+    }
+
+    if (file->socket) {
+        int sf = (file->flags & O_NONBLOCK) ? MSG_DONTWAIT : 0;
+        return sock_read(file->socket, buf, count, sf);
     }
 
     int n = -1;
@@ -1132,6 +1156,11 @@ int fs_write(int fd, const void *buf, size_t count)
         return pipe_write(file->pipe, buf, count);
     }
 
+    if (file->socket) {
+        int sf = (file->flags & O_NONBLOCK) ? MSG_DONTWAIT : 0;
+        return sock_write(file->socket, buf, count, sf);
+    }
+
     int n = -1;
     if (fs_drivers[file->fs_id].ops.write) {
         n = fs_drivers[file->fs_id].ops.write(file->file_private, buf, count);
@@ -1149,7 +1178,7 @@ int64_t fs_seek(int fd, int64_t offset, int whence)
     if (!fde || !fde->file) return -1;
     
     open_file_t *file = fde->file;
-    if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
+    if (file->socket || file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
         return -ESPIPE;
 
     if (fs_drivers[file->fs_id].ops.seek) {
@@ -1223,6 +1252,8 @@ int fs_ioctl(int fd, uint32_t cmd, uint32_t arg)
     if (!fde || !fde->file) return -EBADF;
     
     open_file_t *file = fde->file;
+    if (file->socket)
+        return sock_ioctl(file->socket, cmd, arg);
     if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
         return -ENOTTY;
 
@@ -1764,6 +1795,9 @@ int fs_poll(int fd)
         return POLLNVAL;
 
     open_file_t *file = fde->file;
+
+    if (file->socket)
+        return sock_poll(file->socket);
 
     if (file->pipe)
         return pipe_poll(file->pipe, file->flags);

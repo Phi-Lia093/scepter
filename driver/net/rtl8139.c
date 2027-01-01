@@ -183,6 +183,14 @@ static void rtl8139_init_device(pci_device_t *dev)
 {
     g_io_base = dev->bar[0] & 0xFFFC;
 
+    /* A machine without an I/O BAR assigned (for example QEMU's default
+     * unbacked NIC in the CPU test matrix) must not register a phantom eth0
+     * or start DHCP against port 0. */
+    if (g_io_base == 0 || g_io_base == 0xFFFC) {
+        printk("[RTL8139] invalid I/O BAR; device not registered\n");
+        return;
+    }
+
     if (dev->interrupt_line >= 16) {
         printk("[RTL8139] IRQ %d unsupported (need 0-15)\n",
                dev->interrupt_line);
@@ -215,6 +223,12 @@ static void rtl8139_init_device(pci_device_t *dev)
     for (int i = 0; i < 6; i++)
         g_iface.mac[i] = rtl_inb(RTL_REG_IDR0 + i);
 
+    if (!(g_iface.mac[0] | g_iface.mac[1] | g_iface.mac[2] |
+          g_iface.mac[3] | g_iface.mac[4] | g_iface.mac[5])) {
+        printk("[RTL8139] zero MAC; device not registered\n");
+        return;
+    }
+
     /* Zero the multicast filter. */
     for (int i = 0; i < 8; i++)
         rtl_outb(RTL_REG_MAR0 + i, 0);
@@ -239,11 +253,8 @@ static void rtl8139_init_device(pci_device_t *dev)
     g_iface.flags = NET_IF_UP;
     g_iface.mtu   = NET_MTU_ETHERNET;
     g_iface.transmit = rtl8139_transmit_frame;
-    /* Static SLIRP configuration (QEMU user networking defaults). */
-    g_iface.ip[0] = 10; g_iface.ip[1] = 0; g_iface.ip[2] = 2; g_iface.ip[3] = 15;
-    g_iface.netmask[0] = 255; g_iface.netmask[1] = 255;
-    g_iface.netmask[2] = 255; g_iface.netmask[3] = 0;
-    g_iface.gw[0] = 10; g_iface.gw[1] = 0; g_iface.gw[2] = 2; g_iface.gw[3] = 2;
+    /* Address configuration comes from DHCP, started after the IRQ is set
+     * up below.  ip/netmask/gw/dns are already zero from memset(&g_iface). */
 
     if (net_register_iface(&g_iface) != 0) {
         printk("[RTL8139] Failed to register eth0\n");
@@ -254,6 +265,9 @@ static void rtl8139_init_device(pci_device_t *dev)
     rtl_outw(RTL_REG_IntrStatus, 0xFFFF);
     rtl_outw(RTL_REG_IntrMask, RTL_IMR_DEFAULT);
     irq_register_named(dev->interrupt_line, rtl8139_irq, "rtl8139");
+
+    /* Send DHCPDISCOVER now; the reply is processed when interrupts start. */
+    net_dhcp_start(&g_iface);
 
     uint16_t bmsr = rtl_inw(RTL_REG_BMSR);
     printk("[RTL8139] %02x:%02x.%x eth0 MAC %02x:%02x:%02x:%02x:%02x:%02x"
