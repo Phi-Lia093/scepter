@@ -17,6 +17,7 @@
 #include "kernel/posix_timer.h"
 #include "kernel/posix_mq.h"
 #include "kernel/sysvipc.h"
+#include "kernel/aio.h"
 #include "linux/fcntl.h"
 #include "linux/stat.h"
 #include "linux/mman.h"
@@ -5183,8 +5184,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_CREATE_MODULE: case SYS_GET_KERNEL_SYMS: case SYS_QUOTACTL:
         case SYS_BDFLUSH: case SYS_SYSFS: case SYS_AFS_SYSCALL: case SYS_VM86:
         case SYS_QUERY_MODULE: case SYS_NFSSERVCTL: case SYS_GETPMSG:
-        case SYS_PUTPMSG: case SYS_PIVOT_ROOT: case SYS_IO_SETUP: case SYS_IO_DESTROY:
-        case SYS_IO_GETEVENTS: case SYS_IO_SUBMIT: case SYS_IO_CANCEL:
+        case SYS_PUTPMSG: case SYS_PIVOT_ROOT:
         case SYS_VSERVER:
         case SYS_KEXEC_LOAD: case SYS_WAITID: case SYS_ADD_KEY: case SYS_REQUEST_KEY:
         case SYS_KEYCTL: case SYS_INOTIFY_INIT: case SYS_INOTIFY_ADD_WATCH:
@@ -5210,6 +5210,11 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_MQ_NOTIFY: return sys_mq_notify((int)arg1, (void *)arg2);
         case SYS_MQ_GETSETATTR: return sys_mq_getsetattr((int)arg1, (void *)arg2, (void *)arg3);
         case SYS_IPC: return sys_ipc_call((int)arg1, (int)arg2, (int)arg3, (int)arg4, (void *)arg5, (long)arg6);
+        case SYS_IO_SETUP: return sys_io_setup(arg1, (void *)arg2);
+        case SYS_IO_DESTROY: return sys_io_destroy((unsigned long)arg1);
+        case SYS_IO_SUBMIT: return sys_io_submit((unsigned long)arg1, (long)arg2, (void *)arg3);
+        case SYS_IO_GETEVENTS: return sys_io_getevents((unsigned long)arg1, (long)arg2, (long)arg3, (void *)arg4, (void *)arg5);
+        case SYS_IO_CANCEL: return sys_io_cancel((unsigned long)arg1, (void *)arg2, (void *)arg3);
         case SYS_TIMER_CREATE: return sys_timer_create((int)arg1, (void *)arg2, (void *)arg3);
         case SYS_TIMER_SETTIME: return sys_timer_settime((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
         case SYS_TIMER_GETTIME: return sys_timer_gettime((int)arg1, (void *)arg2);
