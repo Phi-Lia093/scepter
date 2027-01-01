@@ -760,6 +760,80 @@ int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
     return sys_wait4(pid, status_ptr, options, rusage);
 }
 
+#ifndef WEXITED
+#define WEXITED 4
+#endif
+#ifndef WNOWAIT
+#define WNOWAIT 0x01000000
+#endif
+/* Linux waitid(2): fill siginfo_t with child status and optionally reap. */
+int sys_waitid(int which, int pid, void *uinfo, int options, void *rusage)
+{
+    (void)rusage;
+    if (which < 0 || which > 2) return -EINVAL;
+    if (which != 0 && pid <= 0) return -EINVAL;
+    if (options & ~(WNOHANG|WUNTRACED|WEXITED|WCONTINUED|WNOWAIT)) return -EINVAL;
+    if (!(options & (WUNTRACED|WEXITED|WCONTINUED))) return -EINVAL;
+    if (uinfo && !valid_user_pointer(uinfo, 128)) return -EFAULT;
+
+    task_struct_t *parent = current;
+    for (;;) {
+        int found_live = 0;
+        list_head_t *pos, *tmp;
+        list_for_each_safe(pos, tmp, &parent->children) {
+            task_struct_t *child = list_entry(pos, task_struct_t, sibling);
+            if (which == 1 && child->pid != (uint32_t)pid) continue;
+            if (which == 2 && child->pgid != (uint32_t)pid) continue;
+
+            unsigned char info[128];
+            memset(info, 0, sizeof(info));
+            int signo = SIGCHLD, err = 0, code = 0, cpid = (int)child->pid;
+            uint32_t cuid = child->uid; int status = 0;
+
+            if (child->state == TASK_ZOMBIE && (options & WEXITED)) {
+                int st = child->exit_code;
+                int sig = st & 0x7f;
+                if (sig) { status = sig; code = (st & 0x80) ? 3 : 2; }
+                else { status = (st >> 8) & 0xff; code = 1; }
+                memcpy(info, &signo, 4); memcpy(info+4, &err, 4);
+                memcpy(info+8, &code, 4); memcpy(info+12, &cpid, 4);
+                memcpy(info+16, &cuid, 4); memcpy(info+20, &status, 4);
+                if (uinfo && copy_to_user(uinfo, info, sizeof(info)) < 0) return -EFAULT;
+                if (options & WNOWAIT) return 0;
+                list_del(&child->sibling);
+                remove_task(child); free_task(child);
+                parent->pending &= ~SIG_BIT(SIGCHLD);
+                return 0;
+            }
+            if (child->state == TASK_STOPPED && !child->stop_reported && (options & WUNTRACED)) {
+                code = 5; status = child->stop_sig;
+                memcpy(info, &signo, 4); memcpy(info+4, &err, 4);
+                memcpy(info+8, &code, 4); memcpy(info+12, &cpid, 4);
+                memcpy(info+16, &cuid, 4); memcpy(info+20, &status, 4);
+                if (uinfo && copy_to_user(uinfo, info, sizeof(info)) < 0) return -EFAULT;
+                if (!(options & WNOWAIT)) child->stop_reported = 1;
+                return 0;
+            }
+            if (child->continued && (options & WCONTINUED)) {
+                code = 6; status = SIGCONT;
+                memcpy(info, &signo, 4); memcpy(info+4, &err, 4);
+                memcpy(info+8, &code, 4); memcpy(info+12, &cpid, 4);
+                memcpy(info+16, &cuid, 4); memcpy(info+20, &status, 4);
+                if (uinfo && copy_to_user(uinfo, info, sizeof(info)) < 0) return -EFAULT;
+                if (!(options & WNOWAIT)) child->continued = 0;
+                return 0;
+            }
+            if (child->state != TASK_ZOMBIE) found_live = 1;
+        }
+        if (!found_live) return -ECHILD;
+        if (options & WNOHANG) {
+            if (uinfo) { unsigned char zero[128]; memset(zero,0,sizeof(zero)); if (copy_to_user(uinfo,zero,sizeof(zero))<0) return -EFAULT; }
+            return 0;
+        }
+        sleep_on(&parent->wait);
+    }
+}
+
 /* Backwards-compatible wait(): wait for any child. */
 int sys_wait(int *status_ptr)
 {

@@ -5053,6 +5053,8 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_WAIT4:
             return sys_wait4((int)arg1, (int *)arg2, (int)arg3, (void *)arg4);
+        case SYS_WAITID:
+            return sys_waitid((int)arg1, (int)arg2, (void *)arg3, (int)arg4, (void *)arg5);
 
         case SYS_FSYNC:
             return sys_fsync((int)arg1);
@@ -5436,7 +5438,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_QUERY_MODULE: case SYS_NFSSERVCTL: case SYS_GETPMSG:
         case SYS_PUTPMSG: case SYS_PIVOT_ROOT:
         case SYS_VSERVER:
-        case SYS_KEXEC_LOAD: case SYS_WAITID:
+        case SYS_KEXEC_LOAD:
         case SYS_PERF_EVENT_OPEN:
         case SYS_CLOCK_ADJTIME:
             return sys_phase3_unavailable();

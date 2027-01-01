@@ -123,6 +123,7 @@ int sys_clone(struct registers *regs, uint32_t flags, uint32_t child_stack,
  * @return Child PID on success, -1 on error
  */
 int sys_wait4(int pid, int *status_ptr, int options, void *rusage);
+int sys_waitid(int which, int pid, void *uinfo, int options, void *rusage);
 
 /**
  * sys_wait - Wait for any child process to exit
