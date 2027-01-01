@@ -4351,17 +4351,30 @@ static int sys_splice_legacy(int in_fd, void *uoff_in, int out_fd,
     if (uoff_out && !valid_user_pointer(uoff_out, sizeof(uint64_t))) return -EFAULT;
     char buf[2048];
     size_t total = 0;
+    int nonblock = (flags & 2) || (sfi && (sfi->flags & O_NONBLOCK)) ||
+                   (sfo && (sfo->flags & O_NONBLOCK));
     uint64_t in_off = 0, out_off = 0;
     if (uoff_in && copy_from_user(&in_off, uoff_in, sizeof(in_off)) < 0) return -EFAULT;
     if (uoff_out && copy_from_user(&out_off, uoff_out, sizeof(out_off)) < 0) return -EFAULT;
     while (total < len) {
         size_t chunk = len - total;
         if (chunk > sizeof(buf)) chunk = sizeof(buf);
-        long n = uoff_in ? fs_pread(in_fd, buf, chunk, (uint32_t)in_off)
-                         : fs_read(in_fd, buf, chunk);
-        if (n <= 0) break;
-        long w = uoff_out ? fs_pwrite(out_fd, buf, (size_t)n, (uint32_t)out_off)
-                          : fs_write(out_fd, buf, (size_t)n);
+        long n;
+        if (sfi && sfi->pipe)
+            n = nonblock ? pipe_read_nonblock(sfi->pipe, buf, chunk)
+                         : pipe_read(sfi->pipe, buf, chunk);
+        else
+            n = uoff_in ? fs_pread(in_fd, buf, chunk, (uint32_t)in_off)
+                        : fs_read(in_fd, buf, chunk);
+        if (n < 0) { if (total) break; return (int)n; }
+        if (n == 0) break;
+        long w;
+        if (sfo && sfo->pipe)
+            w = nonblock ? pipe_write_nonblock(sfo->pipe, buf, (size_t)n)
+                         : pipe_write(sfo->pipe, buf, (size_t)n);
+        else
+            w = uoff_out ? fs_pwrite(out_fd, buf, (size_t)n, (uint32_t)out_off)
+                         : fs_write(out_fd, buf, (size_t)n);
         if (w < 0) { if (total) break; return (int)w; }
         if (uoff_in) in_off += (uint64_t)w;
         if (uoff_out) out_off += (uint64_t)w;
