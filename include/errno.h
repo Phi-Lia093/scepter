@@ -81,4 +81,6 @@
 #define EOWNERDEAD      130
 #define ENOTRECOVERABLE 131
 
+#define EOVERFLOW       75
+
 #endif /* KERNEL_ERRNO_H */

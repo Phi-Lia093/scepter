@@ -407,3 +407,184 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 #ifndef SYS_CLONE3
 #define SYS_CLONE3 435
 #endif
+
+/* ---- deprecated/legacy Linux 3.2 ABI (Phase 1) ---- */
+#ifndef SYS_BREAK
+#define SYS_BREAK 17
+#endif
+#ifndef SYS_OLDSTAT
+#define SYS_OLDSTAT 18
+#endif
+#ifndef SYS_STIME
+#define SYS_STIME 25
+#endif
+#ifndef SYS_OLDOLDUNAME
+#define SYS_OLDOLDUNAME 59
+#endif
+#ifndef SYS_OLDFSTAT
+#define SYS_OLDFSTAT 28
+#endif
+#ifndef SYS_STTY
+#define SYS_STTY 31
+#endif
+#ifndef SYS_GTTY
+#define SYS_GTTY 32
+#endif
+#ifndef SYS_FTIME
+#define SYS_FTIME 35
+#endif
+#ifndef SYS_PROF
+#define SYS_PROF 44
+#endif
+#ifndef SYS_SIGNAL
+#define SYS_SIGNAL 48
+#endif
+#ifndef SYS_LOCK
+#define SYS_LOCK 53
+#endif
+#ifndef SYS_MPX
+#define SYS_MPX 56
+#endif
+#ifndef SYS_ULIMIT
+#define SYS_ULIMIT 58
+#endif
+#ifndef SYS_SIGACTION
+#define SYS_SIGACTION 67
+#endif
+#ifndef SYS_SGETMASK
+#define SYS_SGETMASK 68
+#endif
+#ifndef SYS_SSETMASK
+#define SYS_SSETMASK 69
+#endif
+#ifndef SYS_SIGSUSPEND
+#define SYS_SIGSUSPEND 72
+#endif
+#ifndef SYS_SIGPENDING
+#define SYS_SIGPENDING 73
+#endif
+#ifndef SYS_OLDLSTAT
+#define SYS_OLDLSTAT 84
+#endif
+#ifndef SYS_USELIB
+#define SYS_USELIB 86
+#endif
+#ifndef SYS_READDIR
+#define SYS_READDIR 89
+#endif
+#ifndef SYS_PROFIL
+#define SYS_PROFIL 98
+#endif
+#ifndef SYS_IOPERM
+#define SYS_IOPERM 101
+#endif
+#ifndef SYS_OLDUNAME
+#define SYS_OLDUNAME 109
+#endif
+#ifndef SYS_IOPL
+#define SYS_IOPL 110
+#endif
+#ifndef SYS_VHANGUP
+#define SYS_VHANGUP 111
+#endif
+#ifndef SYS_IDLE
+#define SYS_IDLE 112
+#endif
+#ifndef SYS_VM86OLD
+#define SYS_VM86OLD 113
+#endif
+#ifndef SYS_SIGPROCMASK
+#define SYS_SIGPROCMASK 126
+#endif
+#ifndef SYS__NEWSELECT
+#define SYS__NEWSELECT 142
+#endif
+#ifndef SYS__SYSCTL
+#define SYS__SYSCTL 149
+#endif
+#ifndef SYS_SENDFILE64
+#define SYS_SENDFILE64 239
+#endif
+#ifndef SYS_FADVISE64_64
+#define SYS_FADVISE64_64 272
+#endif
+
+/* ---- deprecated/legacy Linux 3.2 ABI (Phase 1) ---- */
+#ifndef SYS_SETUID
+#define SYS_SETUID 23
+#endif
+#ifndef SYS_GETUID
+#define SYS_GETUID 24
+#endif
+#ifndef SYS_SETGID
+#define SYS_SETGID 46
+#endif
+#ifndef SYS_GETGID
+#define SYS_GETGID 47
+#endif
+#ifndef SYS_GETEUID
+#define SYS_GETEUID 49
+#endif
+#ifndef SYS_GETEGID
+#define SYS_GETEGID 50
+#endif
+#ifndef SYS_SETREUID
+#define SYS_SETREUID 70
+#endif
+#ifndef SYS_SETREGID
+#define SYS_SETREGID 71
+#endif
+#ifndef SYS_GETGROUPS
+#define SYS_GETGROUPS 80
+#endif
+#ifndef SYS_SETGROUPS
+#define SYS_SETGROUPS 81
+#endif
+#ifndef SYS_MMAP
+#define SYS_MMAP 90
+#endif
+#ifndef SYS_FCHOWN
+#define SYS_FCHOWN 95
+#endif
+#ifndef SYS_STATFS
+#define SYS_STATFS 99
+#endif
+#ifndef SYS_FSTATFS
+#define SYS_FSTATFS 100
+#endif
+#ifndef SYS_STAT
+#define SYS_STAT 106
+#endif
+#ifndef SYS_LSTAT
+#define SYS_LSTAT 107
+#endif
+#ifndef SYS_FSTAT
+#define SYS_FSTAT 108
+#endif
+#ifndef SYS_SETFSUID
+#define SYS_SETFSUID 138
+#endif
+#ifndef SYS_SETFSGID
+#define SYS_SETFSGID 139
+#endif
+#ifndef SYS_GETDENTS
+#define SYS_GETDENTS 141
+#endif
+#ifndef SYS_SETRESUID
+#define SYS_SETRESUID 164
+#endif
+#ifndef SYS_GETRESUID
+#define SYS_GETRESUID 165
+#endif
+#ifndef SYS_SETRESGID
+#define SYS_SETRESGID 170
+#endif
+#ifndef SYS_GETRESGID
+#define SYS_GETRESGID 171
+#endif
+#ifndef SYS_CHOWN
+#define SYS_CHOWN 182
+#endif
+#ifndef SYS_LCHOWN
+#define SYS_LCHOWN 16
+#endif

@@ -1,0 +1,108 @@
+# Linux i386 syscall completion plan
+
+Baseline: commit `05e920a`, Linux 3.2 i386 UAPI audit
+`179 implemented / 166 missing / 28 post-3.2 extensions`.
+This plan covers the missing non-SMP syscall surface, including legacy and
+deprecated ABI calls.  Performance/complexity does not change the plan: every
+call gets a dispatch entry and an ABI-appropriate implementation (or a
+documented explicit compatibility stub where Linux semantics are impossible
+without hardware).
+
+## Scope exclusions
+
+SMP/NUMA-only calls are excluded from the implementation target:
+
+- `mbind`274, `get_mempolicy`275, `set_mempolicy`276, `migrate_pages`294,
+  `move_pages`317.
+- Existing single-CPU `sched_setaffinity`241, `sched_getaffinity`242,
+  `getcpu`318 and `membarrier`375 stay as CPU-0/query stubs; SMP scheduling is
+  out of scope.
+
+Everything else in the 3.2 `asm/unistd_32.h` missing list is in scope,
+including the old 16-bit UID/stat/signal ABIs.
+
+## Phase 1 — deprecated legacy ABI wrappers
+
+- identity: `setuid`23 `getuid`24 `setgid`46 `getgid`47 `geteuid`49
+  `getegid`50 `setreuid`70 `setregid`71 `getgroups`80 `setgroups`81
+  `fchown`95 `setfsuid`138 `setfsgid`139 `setresuid`164 `getresuid`165
+  `setresgid`170 `getresgid`171 `chown`182 `lchown`16 `setuid`/`setgid`
+  variants; wrappers delegate to the existing 32-bit credential
+  implementations and 32-bit group lists.
+- stat/uts: `oldstat`18 `oldfstat`28 `oldlstat`84 `stat`106 `lstat`107
+  `fstat`108 `statfs`99 `fstatfs`100 `olduname`109 `oldolduname`59
+  `ftime`35 `stime`25.  Convert from the kernel's `linux_stat64`/fs stat
+  representation into the i386 legacy layouts; no new on-disk logic.
+- signals: `signal`48 `sigaction`67 `sigprocmask`126 `sgetmask`68
+  `ssetmask`69 `sigsuspend`72 `sigpending`73.  These are adapters over
+  `rt_sigaction`/`rt_sigprocmask`/`rt_sigsuspend`/`rt_sigpending` with
+  i386 old-sigset/sigaction layouts.
+- files: `readdir`89 `getdents`141 `_newselect`142 `mmap`90 `sendfile64`239
+  `fadvise64_64`272.  `mmap` maps through the existing `mmap2` path;
+  `getdents` converts old dirent records; select is shared with select.
+- deprecated no-op/obsolete calls: `break`17 `lock`53 `mpx`56 `ulimit`58
+  `uselib`86 `ioperm`101 `iopl`110 `vhangup`111 `idle`112 `vm86old`113
+  `prof`44 `profil`98 `stty`31 `gtty`32 `_sysctl`149.  Each gets the
+  Linux-appropriate success/error/permission behavior (mostly `-ENOSYS` where
+  Linux itself has no useful operation, or `-EPERM`/0 for privileged obsolete
+  admin calls), documented in the target comment.
+
+## Phase 2 — memory, VFS and xattr calls
+
+- memory: `msync`144 `mremap`163 `mincore`218 `madvise`/`madvise1`219
+  `readahead`225 `sync_file_range`314 `remap_file_pages`257, `fallocate`324.
+- xattrs: `setxattr`226 `lsetxattr`227 `fsetxattr`228 `getxattr`229
+  `lgetxattr`230 `fgetxattr`231 `listxattr`232 `llistxattr`233
+  `flistxattr`234 `removexattr`235 `lremovexattr`236 `fremovexattr`237;
+  tmpfs-backed xattr storage and permission/ENOTSUP behavior.
+- vector/file: `preadv`333 `pwritev`334; `splice`313 `tee`315 `vmsplice`316;
+  `lookup_dcookie`253 `name_to_handle_at`341 `open_by_handle_at`342.
+- sendfile64 and fadvise64_64 from Phase 1 share the existing file helpers.
+
+## Phase 3 — event, timer, IPC and notification
+
+- `epoll_create`254 `epoll_ctl`255 `epoll_wait`256 `epoll_create1`329
+  `epoll_pwait`319; `eventfd`323 `eventfd2`328; `signalfd`321 `signalfd4`327;
+  `timerfd_create`322 `timerfd_settime`325 `timerfd_gettime`326;
+  `inotify_init`291 `inotify_add_watch`292 `inotify_rm_watch`293
+  `inotify_init1`332; `fanotify_init`338 `fanotify_mark`339.
+- POSIX timers `timer_create`259 `timer_settime`260 `timer_gettime`261
+  `timer_getoverrun`262 `timer_delete`263; `clock_settime`264, `adjtimex`124,
+  `clock_adjtime`343.
+- POSIX message queues `mq_open`277 `mq_unlink`278 `mq_timedsend`279
+  `mq_timedreceive`280 `mq_notify`281 `mq_getsetattr`282.
+- System V IPC `ipc`117 `semget`393 `semctl`394 `shmget`395 `shmctl`396
+  `shmat`397 `shmdt`398 `msgget`399 `msgsnd`400 `msgrcv`401 `msgctl`402
+  `semtimedop_time64`420.
+- AIO `io_setup`245 `io_destroy`246 `io_getevents`247 `io_submit`248
+  `io_cancel`249; `keyctl`286-288; `perf_event_open`336; `process_vm_readv`347
+  `process_vm_writev`348; `kcmp`349; `setns`346; `ptrace`26.
+
+## Phase 4 — process/system/admin and remaining calls
+
+- scheduling/admin: `sched_setscheduler`156, `ioprio_set`289 `ioprio_get`290;
+  `capget`184 `capset`185; `acct`51; `syslog`103; `pivot_root`217;
+  `kexec_load`283; `waitid`284; `restart_syscall`0.
+- obsolete/architecture admin: `create_module`127 `get_kernel_syms`130
+  `query_module`167 `nfsservctl`169 `quotactl`131 `bdflush`134 `sysfs`135
+  `afs_syscall`137 `getpmsg`188 `putpmsg`189 `vserver`273
+  `clock_adjtime`343 and remaining old process hooks.
+- `modify_ldt`123, i386 LDT support used by old Wine/VM86 paths.
+- Re-audit all dispatch entries and remove stale "unknown" behavior only for
+  entries that now have real handlers.
+
+## Phase 5 — validation, docs, commits
+
+For every phase: build kernel; add focused musl/raw-syscall tests for new
+calls; run QEMU integration tests; run CPU matrix and image validation; update
+[syscalls.md](syscalls.md), [threads.md](threads.md) and
+[linux-cap.md](linux-cap.md); regenerate Appendices A/B/C with the audit
+script; commit and push.
+
+## Execution checklist
+
+- [x] Phase 1 — legacy/deprecated wrappers — implemented in commit for this phase; focused phase1test passed in QEMU.
+- [ ] Phase 2 — memory/VFS/xattrs
+- [ ] Phase 3 — events/IPC/notifications
+- [ ] Phase 4 — process/admin/remaining
+- [ ] Phase 5 — final audit, tests, docs, commit/push

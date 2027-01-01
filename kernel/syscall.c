@@ -3651,6 +3651,350 @@ int sys_flock(int fd, int op)
 /**
  * Main syscall dispatcher - called from isr128 (int 0x80)
  */
+
+/* ============================================================================
+ * Phase 1: deprecated Linux i386 ABI adapters
+ *
+ * These calls are obsolete on modern Linux but older binaries still use them.
+ * They adapt to the existing 32-bit credential, stat64, signal and VFS cores.
+ * ========================================================================== */
+
+struct legacy_old_kernel_stat {
+    uint16_t st_dev, st_ino, st_mode, st_nlink, st_uid, st_gid, st_rdev;
+    uint32_t st_size, st_atime, st_mtime, st_ctime;
+};
+struct legacy_stat {
+    uint32_t st_dev, st_ino;
+    uint16_t st_mode, st_nlink, st_uid, st_gid;
+    uint32_t st_rdev, st_size, st_blksize, st_blocks;
+    uint32_t st_atime, st_atime_nsec, st_mtime, st_mtime_nsec;
+    uint32_t st_ctime, st_ctime_nsec, __unused4, __unused5;
+};
+struct legacy_statfs {
+    uint32_t f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+    uint32_t f_fsid[2];
+    uint32_t f_namelen, f_frsize, f_flags, f_spare[4];
+};
+struct legacy_old_utsname {
+    char sysname[65], nodename[65], release[65], version[65], machine[65];
+};
+struct legacy_oldold_utsname {
+    char sysname[9], nodename[9], release[9], version[9], machine[9];
+};
+struct legacy_sigaction {
+    uint32_t sa_handler, sa_mask, sa_flags, sa_restorer;
+};
+struct legacy_old_dirent {
+    uint32_t d_ino, d_off;
+    uint16_t d_reclen;
+    char d_name[1];
+};
+
+static void fill_old_uts(struct legacy_old_utsname *o)
+{
+    memset(o, 0, sizeof(*o));
+    struct utsname u = sys_utsname;
+    if (current->ns) {
+        memset(u.nodename, 0, sizeof(u.nodename));
+        strncpy(u.nodename, current->ns->nodename, sizeof(u.nodename) - 1);
+    }
+#define CP_OLD(dst, src) do { strncpy((dst), (src), sizeof(dst) - 1); } while (0)
+    CP_OLD(o->sysname, u.sysname); CP_OLD(o->nodename, u.nodename);
+    CP_OLD(o->release, u.release); CP_OLD(o->version, u.version);
+    CP_OLD(o->machine, u.machine);
+#undef CP_OLD
+}
+
+static void fill_oldold_uts(struct legacy_oldold_utsname *o)
+{
+    memset(o, 0, sizeof(*o));
+    struct utsname u = sys_utsname;
+    if (current->ns) {
+        memset(u.nodename, 0, sizeof(u.nodename));
+        strncpy(u.nodename, current->ns->nodename, sizeof(u.nodename) - 1);
+    }
+#define CP_OLD9(dst, src) do { strncpy((dst), (src), 8); } while (0)
+    CP_OLD9(o->sysname, u.sysname); CP_OLD9(o->nodename, u.nodename);
+    CP_OLD9(o->release, u.release); CP_OLD9(o->version, u.version);
+    CP_OLD9(o->machine, u.machine);
+#undef CP_OLD9
+}
+
+static int sys_olduname(void *user_buf)
+{
+    struct legacy_old_utsname o;
+    if (!user_buf || !valid_user_pointer(user_buf, sizeof(o)))
+        return -EFAULT;
+    fill_old_uts(&o);
+    if (copy_to_user(user_buf, &o, sizeof(o)) < 0)
+        return -EFAULT;
+    return 0;
+}
+static int sys_oldolduname(void *user_buf)
+{
+    struct legacy_oldold_utsname o;
+    if (!user_buf || !valid_user_pointer(user_buf, sizeof(o)))
+        return -EFAULT;
+    fill_oldold_uts(&o);
+    if (copy_to_user(user_buf, &o, sizeof(o)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+static void legacy_stat_from64(const struct linux_stat64 *s, struct legacy_stat *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->st_dev = (uint32_t)s->st_dev;
+    o->st_ino = (uint32_t)s->st_ino;
+    o->st_mode = (uint16_t)s->st_mode;
+    o->st_nlink = (uint16_t)s->st_nlink;
+    o->st_uid = (uint16_t)s->st_uid;
+    o->st_gid = (uint16_t)s->st_gid;
+    o->st_rdev = (uint32_t)s->st_rdev;
+    o->st_size = (uint32_t)s->st_size;
+    o->st_blksize = s->st_blksize;
+    o->st_blocks = (uint32_t)s->st_blocks;
+    o->st_atime = s->st_atime_sec; o->st_atime_nsec = s->st_atime_nsec;
+    o->st_mtime = s->st_mtime_sec; o->st_mtime_nsec = s->st_mtime_nsec;
+    o->st_ctime = s->st_ctime_sec; o->st_ctime_nsec = s->st_ctime_nsec;
+}
+
+static void old_kernel_stat_from64(const struct linux_stat64 *s,
+                                   struct legacy_old_kernel_stat *o)
+{
+    memset(o, 0, sizeof(*o));
+    o->st_dev = (uint16_t)s->st_dev; o->st_ino = (uint16_t)s->st_ino;
+    o->st_mode = (uint16_t)s->st_mode; o->st_nlink = (uint16_t)s->st_nlink;
+    o->st_uid = (uint16_t)s->st_uid; o->st_gid = (uint16_t)s->st_gid;
+    o->st_rdev = (uint16_t)s->st_rdev; o->st_size = (uint32_t)s->st_size;
+    o->st_atime = s->st_atime_sec; o->st_mtime = s->st_mtime_sec;
+    o->st_ctime = s->st_ctime_sec;
+}
+
+static int legacy_get_stat64(const char *path, int fd,
+                             struct linux_stat64 *out, int mode)
+{
+    stat_t st;
+    if (mode == 2) {
+        if (fs_fstat(fd, &st) < 0) return -EBADF;
+    } else {
+        char kp[MAX_PATH_LEN];
+        int r = copy_path_from_user_errno(path, kp, sizeof(kp));
+        if (r < 0) return r;
+        r = resolve_at_path(LINUX_AT_FDCWD, kp, sizeof(kp));
+        if (r < 0) return r;
+        if (((mode == 1) ? fs_lstat(kp, &st) : fs_stat(kp, &st)) < 0)
+            return -ENOENT;
+    }
+    fill_stat64(out, &st);
+    return 0;
+}
+
+static int legacy_stat_common(const char *path, int fd, void *ubuf, int mode)
+{
+    struct linux_stat64 st;
+    int r = legacy_get_stat64(path, fd, &st, mode);
+    if (r < 0) return r;
+    struct legacy_stat o;
+    legacy_stat_from64(&st, &o);
+    if (copy_to_user(ubuf, &o, sizeof(o)) < 0) return -EFAULT;
+    return 0;
+}
+
+static int legacy_oldstat_common(const char *path, int fd, void *ubuf, int mode)
+{
+    struct linux_stat64 st;
+    int r = legacy_get_stat64(path, fd, &st, mode);
+    if (r < 0) return r;
+    struct legacy_old_kernel_stat o;
+    old_kernel_stat_from64(&st, &o);
+    if (copy_to_user(ubuf, &o, sizeof(o)) < 0) return -EFAULT;
+    return 0;
+}
+
+static int legacy_statfs_common(const char *path, int fd, void *ubuf)
+{
+    fs_statfs_t sb;
+    int r;
+    if (path) {
+        char kp[MAX_PATH_LEN];
+        r = copy_path_from_user_errno(path, kp, sizeof(kp));
+        if (r < 0) return r;
+        r = fs_statfs(kp, &sb);
+    } else {
+        r = fs_fstatfs(fd, &sb);
+    }
+    if (r < 0) return -ENOENT;
+    struct legacy_statfs o;
+    memset(&o, 0, sizeof(o));
+    o.f_type = sb.f_type; o.f_bsize = sb.f_bsize; o.f_blocks = sb.f_blocks;
+    o.f_bfree = sb.f_bfree; o.f_bavail = sb.f_bavail; o.f_files = sb.f_files;
+    o.f_ffree = sb.f_ffree; o.f_fsid[0] = sb.f_fsid; o.f_namelen = sb.f_namelen;
+    o.f_frsize = sb.f_frsize; o.f_flags = 0;
+    if (copy_to_user(ubuf, &o, sizeof(o)) < 0) return -EFAULT;
+    return 0;
+}
+
+static int sys_signal_old(int sig, uint32_t handler)
+{
+    if (sig < 1 || sig >= NSIG) return -EINVAL;
+    uint32_t old = current->sighand->handlers[sig];
+    current->sighand->handlers[sig] = handler;
+    current->sighand->hmask[sig] = 0;
+    current->sighand->hflags[sig] = 0;
+    current->sighand->restorer[sig] = 0;
+    return (int)old;
+}
+
+static int sys_sigaction_old(int sig, void *uact, void *uold)
+{
+    if (sig < 1 || sig >= NSIG) return -EINVAL;
+    struct legacy_sigaction act, old;
+    if (uact && copy_from_user(&act, uact, sizeof(act)) < 0) return -EFAULT;
+    old.sa_handler = current->sighand->handlers[sig];
+    old.sa_mask = current->sighand->hmask[sig] >> 1;
+    old.sa_flags = current->sighand->hflags[sig];
+    old.sa_restorer = current->sighand->restorer[sig];
+    if (uact) {
+        current->sighand->handlers[sig] = act.sa_handler;
+        current->sighand->hmask[sig] = (act.sa_mask << 1) & 0xFFFFFFFEu;
+        current->sighand->hflags[sig] = act.sa_flags;
+        current->sighand->restorer[sig] = act.sa_restorer;
+    }
+    if (uold && copy_to_user(uold, &old, sizeof(old)) < 0) return -EFAULT;
+    return 0;
+}
+
+static int sys_sigprocmask_old(int how, void *uset, void *uold)
+{
+    uint32_t set = 0, old = (current->blocked >> 1) & 0x7FFFFFFFu;
+    if (uset && copy_from_user(&set, uset, sizeof(set)) < 0) return -EFAULT;
+    if (uold && copy_to_user(uold, &old, sizeof(old)) < 0) return -EFAULT;
+    if (!uset) return 0;
+    uint32_t k = (set << 1) & 0xFFFFFFFEu;
+    if (how == 0) current->blocked |= k;
+    else if (how == 1) current->blocked &= ~k;
+    else if (how == 2) current->blocked = k;
+    else return -EINVAL;
+    current->blocked &= ~((1u << SIGKILL) | (1u << SIGSTOP));
+    return 0;
+}
+
+static int sys_sigsuspend_old(uint32_t mask)
+{
+    task_struct_t *t = current;
+    t->sigsuspend_saved_mask = t->blocked;
+    t->sigsuspend_active = 1;
+    t->blocked = (mask << 1) & 0xFFFFFFFEu;
+    t->blocked &= ~((1u << SIGKILL) | (1u << SIGSTOP));
+    while (!(t->pending & ~t->blocked))
+        sleep_on(&t->wait);
+    return -EINTR;
+}
+
+static int sys_sigpending_old(void *uset)
+{
+    uint32_t v = (current->pending & current->blocked) >> 1;
+    if (!uset || copy_to_user(uset, &v, sizeof(v)) < 0) return -EFAULT;
+    return 0;
+}
+
+static int sys_old_getdents(int fd, void *ubuf, unsigned int count, int readdir_old)
+{
+    if (!ubuf || count == 0) return -EINVAL;
+    if (!valid_user_pointer(ubuf, count)) return -EFAULT;
+    unsigned int total = 0;
+    while (total < count) {
+        dirent_t de;
+        int r = fs_readdir(fd, &de);
+        if (r == 0) break;
+        if (r < 0) return total ? (int)total : -EBADF;
+        size_t namelen = strlen(de.name);
+        if (namelen > 255) namelen = 255;
+        size_t reclen = sizeof(struct legacy_old_dirent) + namelen + 2;
+        reclen = (reclen + 3) & ~(size_t)3;
+        if (reclen > count - total) {
+            if (!total) return -EINVAL;
+            break;
+        }
+        uint8_t record[sizeof(struct legacy_old_dirent) + 256 + 4];
+        memset(record, 0, sizeof(record));
+        struct legacy_old_dirent *d = (struct legacy_old_dirent *)record;
+        d->d_ino = de.inode; d->d_off = 0; d->d_reclen = (uint16_t)reclen;
+        memcpy(d->d_name, de.name, namelen);
+        if (reclen > sizeof(struct legacy_old_dirent) + namelen + 1)
+            record[reclen - 1] = (uint8_t)de.type;
+        (void)readdir_old;
+        if (copy_to_user((char *)ubuf + total, record, reclen) < 0)
+            return -EFAULT;
+        total += (unsigned int)reclen;
+    }
+    return (int)total;
+}
+
+static int sys_mmap_old(uint32_t addr, uint32_t len, uint32_t prot,
+                        uint32_t flags, uint32_t fd, uint32_t off)
+{
+    return sys_mmap(addr, len, (int)prot, (int)flags, (int)fd, off);
+}
+
+static int sys_sendfile64_legacy(int out_fd, int in_fd, void *uoff, size_t count)
+{
+    if (!fs_fd_valid(out_fd) || !fs_fd_valid(in_fd)) return -EBADF;
+    if (uoff && !valid_user_pointer(uoff, sizeof(uint64_t))) return -EFAULT;
+    uint64_t off64 = 0;
+    if (uoff && copy_from_user(&off64, uoff, sizeof(off64)) < 0) return -EFAULT;
+    if (uoff && off64 > 0xFFFFFFFFULL) return -EOVERFLOW;
+    uint32_t off = (uint32_t)off64;
+    char buf[2048];
+    size_t total = 0;
+    while (total < count) {
+        size_t chunk = count - total;
+        if (chunk > sizeof(buf)) chunk = sizeof(buf);
+        long n = uoff ? fs_pread(in_fd, buf, chunk, off) : fs_read(in_fd, buf, chunk);
+        if (n <= 0) break;
+        long w = fs_write(out_fd, buf, (size_t)n);
+        if (w < 0) { if (total) break; return (int)w; }
+        if (uoff) off += (uint32_t)w;
+        total += (size_t)w;
+        if ((size_t)w < (size_t)n) break;
+    }
+    if (uoff) {
+        uint64_t nv = (uint64_t)off;
+        if (copy_to_user(uoff, &nv, sizeof(nv)) < 0) return -EFAULT;
+    }
+    return (int)total;
+}
+
+static int sys_ftime_old(void *u_tb)
+{
+    if (!u_tb || !valid_user_pointer(u_tb, 12)) return -EFAULT;
+    uint64_t ns = 0;
+    (void)clock_get_ns(KERNEL_CLOCK_REALTIME, &ns);
+    struct { int32_t time; uint16_t millitm; int16_t timezone, dstflag; } tb;
+    memset(&tb, 0, sizeof(tb));
+    tb.time = (int32_t)(ns / 1000000000ULL);
+    tb.millitm = (uint16_t)((ns % 1000000000ULL) / 1000000ULL);
+    if (copy_to_user(u_tb, &tb, sizeof(tb)) < 0) return -EFAULT;
+    return 0;
+}
+
+static int sys_stime_old(uint32_t *ut)
+{
+    if (current->euid != 0) return -EPERM;
+    uint32_t t = 0;
+    if (!ut || copy_from_user(&t, ut, sizeof(t)) < 0) return -EFAULT;
+    uint32_t now = rtc_get_real_boot_unix_time() +
+                   (uint32_t)(clock_monotonic_ns() / 1000000000ULL);
+    rtc_set_time_offset((int32_t)t - (int32_t)now);
+    return 0;
+}
+
+static int legacy_priv_zero(void)
+{
+    return current->euid == 0 ? 0 : -EPERM;
+}
+
 int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
                     uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6)
 {
@@ -4344,6 +4688,64 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
                                           : swap_disable(path);
             return sr < 0 ? sr : 0;   /* functions return -errno */
         }
+
+
+        /* ---- Phase 1 deprecated / legacy ABI ---- */
+        case SYS_BREAK: return 0;
+        case SYS_OLDSTAT: return legacy_oldstat_common((const char *)arg1, -1, (void *)arg2, 0);
+        case SYS_OLDFSTAT: return legacy_oldstat_common(NULL, (int)arg1, (void *)arg2, 2);
+        case SYS_OLDLSTAT: return legacy_oldstat_common((const char *)arg1, -1, (void *)arg2, 1);
+        case SYS_SETUID: return sys_setuid(arg1);
+        case SYS_GETUID: return sys_getuid();
+        case SYS_STIME: return sys_stime_old((uint32_t *)arg1);
+        case SYS_OLDOLDUNAME: return sys_oldolduname((void *)arg1);
+        case SYS_STTY: case SYS_GTTY: case SYS_LOCK: case SYS_MPX: case SYS_USELIB:
+        case SYS_VM86OLD: case SYS_PROFIL: case SYS_PROF: case SYS__SYSCTL:
+            return -ENOSYS;
+        case SYS_ULIMIT: return -ENOSYS;
+        case SYS_FTIME: return sys_ftime_old((void *)arg1);
+        case SYS_SETGID: return sys_setgid(arg1);
+        case SYS_GETGID: return sys_getgid();
+        case SYS_SIGNAL: return sys_signal_old((int)arg1, arg2);
+        case SYS_GETEUID: return sys_geteuid();
+        case SYS_GETEGID: return sys_getegid();
+        case SYS_SIGACTION: return sys_sigaction_old((int)arg1, (void *)arg2, (void *)arg3);
+        case SYS_SGETMASK: return (current->blocked >> 1) & 0x7FFFFFFFu;
+        case SYS_SSETMASK: { uint32_t old = (current->blocked >> 1) & 0x7FFFFFFFu;
+            current->blocked = (arg1 << 1) & 0xFFFFFFFEu;
+            current->blocked &= ~((1u << SIGKILL) | (1u << SIGSTOP)); return old; }
+        case SYS_SETREUID: return sys_setreuid(arg1, arg2);
+        case SYS_SETREGID: return sys_setregid(arg1, arg2);
+        case SYS_SIGSUSPEND: return sys_sigsuspend_old(arg1);
+        case SYS_SIGPENDING: return sys_sigpending_old((void *)arg1);
+        case SYS_GETGROUPS: return sys_getgroups((int)arg1, (void *)arg2);
+        case SYS_SETGROUPS: return sys_setgroups((int)arg1, (void *)arg2);
+        case SYS_READDIR: return sys_old_getdents((int)arg1, (void *)arg2, arg3, 1);
+        case SYS_GETDENTS: return sys_old_getdents((int)arg1, (void *)arg2, arg3, 0);
+        case SYS_MMAP: return sys_mmap_old(arg1, arg2, arg3, arg4, arg5, arg6);
+        case SYS_FCHOWN: return sys_fchown((int)arg1, arg2, arg3);
+        case SYS_STATFS: return legacy_statfs_common((const char *)arg1, -1, (void *)arg2);
+        case SYS_FSTATFS: return legacy_statfs_common(NULL, (int)arg1, (void *)arg2);
+        case SYS_IOPERM: return legacy_priv_zero();
+        case SYS_IOPL: return legacy_priv_zero();
+        case SYS_STAT: return legacy_stat_common((const char *)arg1, -1, (void *)arg2, 0);
+        case SYS_LSTAT: return legacy_stat_common((const char *)arg1, -1, (void *)arg2, 1);
+        case SYS_FSTAT: return legacy_stat_common(NULL, (int)arg1, (void *)arg2, 2);
+        case SYS_OLDUNAME: return sys_olduname((void *)arg1);
+        case SYS_VHANGUP: return legacy_priv_zero();
+        case SYS_IDLE: return 0;
+        case SYS_SIGPROCMASK: return sys_sigprocmask_old((int)arg1, (void *)arg2, (void *)arg3);
+        case SYS_SETFSGID: return sys_setfsgid(arg1);
+        case SYS_SETFSUID: return sys_setfsuid(arg1);
+        case SYS__NEWSELECT: return sys_select((int)arg1, (void *)arg2, (void *)arg3, (void *)arg4, (void *)arg5);
+        case SYS_SETRESUID: return sys_setresuid(arg1, arg2, arg3);
+        case SYS_GETRESUID: return sys_getresuid((void *)arg1, (void *)arg2, (void *)arg3);
+        case SYS_SETRESGID: return sys_setresgid(arg1, arg2, arg3);
+        case SYS_GETRESGID: return sys_getresgid((void *)arg1, (void *)arg2, (void *)arg3);
+        case SYS_CHOWN: return sys_chown((const char *)arg1, arg2, arg3);
+        case SYS_LCHOWN: return sys_lchown((const char *)arg1, arg2, arg3);
+        case SYS_SENDFILE64: return sys_sendfile64_legacy((int)arg1, (int)arg2, (void *)arg3, (size_t)arg4);
+        case SYS_FADVISE64_64: return 0;
 
         default:
             printk("[SYSCALL] Unknown syscall number: %d\n", num);
