@@ -4647,19 +4647,36 @@ static int sys_process_vm_legacy(int pid, struct iovec *local, int liovcnt,
                                  struct iovec *remote, int riovcnt,
                                  unsigned long flags, int is_write)
 {
-    (void)flags; (void)is_write;
+    (void)flags;
     if (pid != current->pid && pid != current->tgid)
         return -ESRCH;
     if (liovcnt < 0 || riovcnt < 0 || liovcnt > 1024 || riovcnt > 1024)
         return -EINVAL;
     if (liovcnt != riovcnt) return -EINVAL;
     size_t total = 0;
+    char tmp[2048];
     for (int i = 0; i < liovcnt; i++) {
         struct iovec l, r;
         if (copy_from_user(&l, &local[i], sizeof(l)) < 0) return -EFAULT;
         if (copy_from_user(&r, &remote[i], sizeof(r)) < 0) return -EFAULT;
         size_t n = l.iov_len < r.iov_len ? l.iov_len : r.iov_len;
-        if (copy_to_user(l.iov_base, r.iov_base, n) < 0) return -EFAULT;
+        size_t off = 0;
+        while (off < n) {
+            size_t chunk = n - off;
+            if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
+            if (!is_write) {
+                if (copy_from_user(tmp, (char *)r.iov_base + off, chunk) < 0)
+                    return total ? (int)total : -EFAULT;
+                if (copy_to_user((char *)l.iov_base + off, tmp, chunk) < 0)
+                    return total ? (int)total : -EFAULT;
+            } else {
+                if (copy_from_user(tmp, (char *)l.iov_base + off, chunk) < 0)
+                    return total ? (int)total : -EFAULT;
+                if (copy_to_user((char *)r.iov_base + off, tmp, chunk) < 0)
+                    return total ? (int)total : -EFAULT;
+            }
+            off += chunk;
+        }
         total += n;
     }
     return (int)total;
@@ -5547,7 +5564,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_PSELECT6: return sys_pselect6_legacy((int)arg1, (void *)arg2, (void *)arg3, (void *)arg4, (void *)arg5, (void *)arg6);
         case SYS_PPOLL: return sys_ppoll_legacy((struct pollfd *)arg1, (int)arg2, (void *)arg3, (void *)arg4, (size_t)arg5);
         case SYS_PROCESS_VM_READV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 0);
-        case SYS_PROCESS_VM_WRITEV: return -EPERM;
+        case SYS_PROCESS_VM_WRITEV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 1);
         case SYS_SETNS: return -ENOSYS;
                 case SYS_CREATE_MODULE: case SYS_GET_KERNEL_SYMS: case SYS_QUOTACTL:
         case SYS_BDFLUSH: case SYS_SYSFS: case SYS_AFS_SYSCALL: case SYS_VM86:
