@@ -10,6 +10,7 @@
 #include "mm/vma.h"
 #include "paging.h"
 #include "fs/fs.h"
+#include "driver/char/rtc.h"
 #include "timer.h"
 extern wait_queue_head_t select_wq;
 
@@ -177,11 +178,12 @@ int sys_semctl(int id, int semnum, int cmd, unsigned long arg) {
 #define SHM_RND 020000
 #define SHM_REMAP 040000
 #define SHM_EXEC 0100000
-typedef struct vshm { int used,key,id,rmid,nattch,size,npages; uint32_t pages[SHM_MAX_PAGES]; } vshm_t;
+typedef struct vshm { int used,key,id,rmid,nattch,size,npages; uint32_t pages[SHM_MAX_PAGES]; uint32_t uid,gid,cuid,cgid,mode,cpid,lpid,atime,dtime,ctime; } vshm_t;
 static vshm_t shms[SHM_MAX_SEGS];
 static vshm_t *find_shm(int id){ for(int i=0;i<SHM_MAX_SEGS;i++) if(shms[i].used&&shms[i].id==id)return &shms[i]; return NULL; }
 static vshm_t *find_shm_key(int key){ for(int i=0;i<SHM_MAX_SEGS;i++) if(shms[i].used&&shms[i].key==key)return &shms[i]; return NULL; }
 static void shm_free_seg(vshm_t *s){ if(!s)return; for(int i=0;i<SHM_MAX_PAGES;i++) if(s->pages[i]){ page_free_phys(s->pages[i]); s->pages[i]=0; } memset(s,0,sizeof(*s)); }
+static uint32_t shm_now(void){ return rtc_get_real_boot_unix_time() + (uint32_t)(clock_monotonic_ns()/1000000000ULL); }
 int sys_shmget(int key, size_t size, int flag){
     if(key != IPC_PRIVATE){
         vshm_t *q=find_shm_key(key);
@@ -195,6 +197,8 @@ int sys_shmget(int key, size_t size, int flag){
     if(!s)return -ENOSPC;
     memset(s,0,sizeof(*s)); s->used=1; s->key=key; s->id=next_id++; s->size=(int)round;
     s->npages=(int)(round/4096);
+    s->uid=current->uid; s->gid=current->gid; s->cuid=current->uid; s->cgid=current->gid;
+    s->mode=(uint32_t)(flag & 0777); s->cpid=current->pid; s->lpid=current->pid; s->ctime=shm_now();
     for(int i=0;i<s->npages;i++){
         uint64_t ph=page_alloc_user_page(); if(!ph){ s->npages=i; shm_free_seg(s); return -ENOMEM; }
         s->pages[i]=(uint32_t)ph;
@@ -205,6 +209,13 @@ int sys_shmget(int key, size_t size, int flag){
 static int shm_attach(int id, uint32_t addr, int flags, uint32_t *out){
     vshm_t *s=find_shm(id); if(!s)return -EINVAL;
     if(flags & ~(SHM_RDONLY|SHM_RND|SHM_REMAP|SHM_EXEC)){ return -EINVAL; }
+    if(current->euid != 0){
+        uint32_t bits;
+        if(current->euid==(uint32_t)s->uid) bits=(s->mode>>6)&7;
+        else if(current->egid==(uint32_t)s->gid) bits=(s->mode>>3)&7;
+        else bits=s->mode&7;
+        if(!(bits&4) || (!(flags&SHM_RDONLY) && !(bits&2))) return -EACCES;
+    }
     uint32_t len=(uint32_t)s->size;
     if(addr){
         if(flags & SHM_RND) addr &= ~0xFFFu;
@@ -225,7 +236,7 @@ static int shm_attach(int id, uint32_t addr, int flags, uint32_t *out){
             vma_destroy(v); return -ENOMEM;
         }
     }
-    vma_insert(current,v); s->nattch++; *out=addr; return 0;
+    vma_insert(current,v); s->nattch++; s->atime=shm_now(); s->lpid=current->pid; *out=addr; return 0;
 }
 int sys_shmat(int id, uint32_t addr, int flags, uint32_t *out_addr){
     uint32_t a=0; int r=shm_attach(id,addr,flags,&a);
@@ -237,16 +248,63 @@ int sys_shmdt(uint32_t addr){
     vshm_t *s=find_shm(v->vm_shm_id);
     mmu_unmap_user_range(current,v->vm_start,v->vm_end);
     vma_destroy(v);
-    if(s){ if(s->nattch>0)s->nattch--; if(s->rmid&&s->nattch==0)shm_free_seg(s); }
+    if(s){ if(s->nattch>0)s->nattch--; s->dtime=shm_now(); s->lpid=current->pid; if(s->rmid&&s->nattch==0)shm_free_seg(s); }
     return 0;
 }
 int sys_shmctl(int id,int cmd,void *buf){
+    int ipc64 = (cmd & 0x100) != 0;
+    int c = cmd & ~0x100;
     vshm_t *s=find_shm(id); if(!s)return -EINVAL;
-    if(cmd==IPC_RMID){ s->rmid=1; if(s->nattch==0)shm_free_seg(s); return 0; }
-    if(cmd==IPC_STAT){ if(!buf||!valid_user_pointer(buf,64))return -EFAULT; unsigned char ds[64]; memset(ds,0,sizeof(ds)); if(copy_to_user(buf,ds,sizeof(ds))<0)return -EFAULT; return 0; }
-    if(cmd==IPC_SET)return 0;
+    if(c==IPC_RMID){ s->rmid=1; if(s->nattch==0)shm_free_seg(s); return 0; }
+    if(c==IPC_STAT){
+        unsigned char raw[84]; memset(raw,0,sizeof(raw));
+        size_t sz = ipc64 ? 84 : 52;
+        if(!buf||!valid_user_pointer(buf,sz))return -EFAULT;
+        if(ipc64){
+            uint32_t v;
+            memcpy(raw+0,&s->key,4);
+            memcpy(raw+4,&s->uid,4); memcpy(raw+8,&s->gid,4);
+            memcpy(raw+12,&s->cuid,4); memcpy(raw+16,&s->cgid,4);
+            v=s->mode; memcpy(raw+20,&v,2);
+            v=s->size; memcpy(raw+36,&v,4);
+            v=s->atime; memcpy(raw+40,&v,4);
+            v=s->dtime; memcpy(raw+48,&v,4);
+            v=s->ctime; memcpy(raw+56,&v,4);
+            v=s->cpid; memcpy(raw+64,&v,4); v=s->lpid; memcpy(raw+68,&v,4);
+            v=(uint32_t)s->nattch; memcpy(raw+72,&v,4);
+        } else {
+            uint16_t u16;
+            memcpy(raw+0,&s->key,4);
+            u16=(uint16_t)s->uid; memcpy(raw+4,&u16,2); u16=(uint16_t)s->gid; memcpy(raw+6,&u16,2);
+            u16=(uint16_t)s->cuid; memcpy(raw+8,&u16,2); u16=(uint16_t)s->cgid; memcpy(raw+10,&u16,2);
+            u16=(uint16_t)s->mode; memcpy(raw+12,&u16,2);
+            uint32_t v=s->size; memcpy(raw+16,&v,4);
+            v=s->atime; memcpy(raw+20,&v,4); v=s->dtime; memcpy(raw+24,&v,4); v=s->ctime; memcpy(raw+28,&v,4);
+            v=s->cpid; memcpy(raw+32,&v,4); v=s->lpid; memcpy(raw+36,&v,4);
+            u16=(uint16_t)s->nattch; memcpy(raw+40,&u16,2);
+        }
+        if(copy_to_user(buf,raw,sz)<0)return -EFAULT; return 0;
+    }
+    if(c==IPC_SET){
+        if(current->euid!=0 && current->uid!=(uint32_t)s->uid) return -EPERM;
+        unsigned char raw[84]; memset(raw,0,sizeof(raw));
+        size_t sz=ipc64?84:52;
+        if(!buf||!valid_user_pointer(buf,sz))return -EFAULT;
+        if(copy_from_user(raw,buf,sz)<0)return -EFAULT;
+        if(ipc64){
+            uint32_t v; uint16_t m;
+            memcpy(&v,raw+4,4); s->uid=v; memcpy(&v,raw+8,4); s->gid=v;
+            memcpy(&m,raw+20,2); s->mode=m & 0777;
+        } else {
+            uint16_t u16; memcpy(&u16,raw+4,2); s->uid=u16; memcpy(&u16,raw+6,2); s->gid=u16;
+            memcpy(&u16,raw+12,2); s->mode=u16 & 0777;
+        }
+        s->ctime=shm_now(); s->lpid=current->pid; return 0;
+    }
+    if(c==11||c==12) return 0; /* SHM_LOCK / SHM_UNLOCK */
     return -EINVAL;
 }
+
 void sysvipc_shm_fork(int id){ vshm_t *s=find_shm(id); if(s)s->nattch++; }
 void sysvipc_shm_release_task(struct task_struct *task){
     if(!task||!task->mm)return;
