@@ -104,7 +104,7 @@ int sys_timer_settime(int timerid, int flags, void *unew, void *uold)
     }
     t->interval = (uint64_t)ni_s * 1000000000ULL + (uint64_t)ni_n;
     uint64_t val = (uint64_t)nv_s * 1000000000ULL + (uint64_t)nv_n;
-    t->next = val ? timer_now(t->clockid) + val : 0;
+    t->next = val ? (((flags & 0x01) ? val : timer_now(t->clockid) + val)) : 0;
     t->overrun = 0;
     return 0;
 }

@@ -377,7 +377,7 @@ static int timerfd_clear_get(int fd, timerfd_obj_t **out)
 int sys_timerfd_settime(int fd, int flags, void *unew, void *uold)
 {
     timerfd_obj_t *t;
-    if (flags) return -EINVAL;
+    if (flags & ~0x03) return -EINVAL;
     int r = timerfd_clear_get(fd, &t);
     if (r < 0) return r;
     if (!unew) return -EFAULT;
@@ -395,7 +395,7 @@ int sys_timerfd_settime(int fd, int flags, void *unew, void *uold)
     uint64_t iv = (uint64_t)it_interval.sec * 1000000000ULL + it_interval.nsec;
     uint64_t vv = (uint64_t)it_value.sec * 1000000000ULL + it_value.nsec;
     t->interval = iv;
-    t->next = vv ? now + vv : 0;
+    t->next = vv ? (((flags & 0x01) ? vv : now + vv)) : 0;
     if (uold) {
         char ob[16];
         memcpy(ob, &old_it, 8); memcpy(ob + 8, &old_val, 8);
