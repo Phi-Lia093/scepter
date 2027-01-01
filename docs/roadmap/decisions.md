@@ -4,10 +4,15 @@
 
 1. **Userspace C library: musl 1.2.6, vendored in-tree.**
    - The custom static libc and its headers are removed from the build.
-   - Current `init` and the surviving coreutils are rebuilt against musl; they
-     are not replaced by BusyBox/dash as the product's userland.
+   - The standard shell and utilities are BusyBox 1.36.1, a pinned git
+     submodule at `third_party/busybox`, linked statically against musl
+     `libc.a` (2027-01-01: the custom coreutils were removed).  Scepter keeps
+     its own dynamic-musl `init`, `initramfs_init`, `login`, `su`, `sudo` and
+     `testmod` in `userland/`.  BusyBox compiles with the Linux UAPI headers
+     vendored in `third_party/linux-uapi` (Alpine linux-headers 6.6, x86).
    - The musl source is pinned at [third_party/musl](../../third_party/musl); the
-     MIT license is retained. Builds must not require network access.
+     MIT license is retained. Builds must not require network access (the
+     submodule and UAPI headers are checked out with the tree).
 
 2. **Userspace ABI: Linux i386 only.**
    - Use Linux i386 UAPI values and layouts for open flags, `struct stat64`,
@@ -26,8 +31,8 @@
    - Dynamic linking is required in Milestone 1, including `ET_DYN`,
      `PT_INTERP`, `/lib/ld-musl-i386.so.1`, shared `libc.so`, and the auxv values
      the dynamic loader reads.
-   - `init` and the selected coreutils ship as dynamic musl binaries by the end
-     of the milestone.
+   - `init` and the Scepter-specific helpers ship as dynamic musl binaries;
+     BusyBox is a static musl binary (`tools/busybox.config`).
 
 5. **CPU policy: 486 minimum; the kernel is built for i386.**
    - Build the kernel for the i386 instruction set so a true 386 can reach CPU

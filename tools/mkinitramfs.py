@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import os
+import posixpath
 from pathlib import Path
 
 DIRS = ["bin", "lib", "etc", "proc", "sys", "dev", "mnt", "tmp"]
@@ -53,10 +54,25 @@ def build(root: Path, init: Path | None, output: Path, config: str,
         if p.is_file():
             entries.append(_entry("init", p.read_bytes(), 0o100755))
 
+    # BusyBox applets are represented by a link manifest (not host symlinks,
+    # which Windows builds cannot create reliably).  Emit cpio symlinks for
+    # the applets needed in the initramfs; the kernel initramfs extractor
+    # creates tmpfs symlinks.
+    bb_links = Path(__file__).resolve().parent.parent / "build" / "busybox.links"
+    applets = set()
+    if bb_links.is_file():
+        for line in bb_links.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("/"):
+                applets.add(posixpath.basename(line))
+
     for name in BINS:
         p = root / name
         if p.is_file():
             entries.append(_entry(name, p.read_bytes(), 0o100755))
+        elif name.startswith("bin/") and posixpath.basename(name) in applets:
+            # /bin/applet -> busybox (relative to /bin)
+            entries.append(_entry(name, b"busybox", 0o120777))
 
     libdir = root / "lib"
     if libdir.is_dir():

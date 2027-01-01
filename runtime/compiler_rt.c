@@ -214,6 +214,54 @@ di_int __moddi3(di_int a, di_int b)
 }
 
 /*
+ * 64-bit shift and multiply helpers.  Clang emits calls to these on i386
+ * for variable-count 64-bit shifts and 64x64 multiplies (BusyBox and other
+ * C code exercise them); implement them with 32-bit limbs.
+ */
+du_int __ashldi3(du_int a, int b)
+{
+    if (b <= 0) return a;
+    if (b >= 64) return 0;
+    udwords x; x.all = a;
+    if (b >= 32) return ((du_int)x.s.low) << (b - 32);
+    return ((du_int)((x.s.high << b) | (x.s.low >> (32 - b))) << 32) |
+           ((du_int)x.s.low << b);
+}
+
+du_int __lshrdi3(du_int a, int b)
+{
+    if (b <= 0) return a;
+    if (b >= 64) return 0;
+    udwords x; x.all = a;
+    if (b >= 32) return (du_int)(x.s.high >> (b - 32));
+    return ((du_int)(x.s.high >> b) << 32) |
+           (du_int)((x.s.low >> b) | (x.s.high << (32 - b)));
+}
+
+di_int __ashrdi3(di_int a, int b)
+{
+    if (b <= 0) return a;
+    if (b >= 64) return a < 0 ? -1 : 0;
+    udwords x; x.all = (du_int)a;
+    if (b >= 32) {
+        uint32_t hi = (uint32_t)((int32_t)x.s.high >> (b - 32));
+        return (di_int)(((du_int)hi << 32) | hi);
+    }
+    uint32_t hi = (uint32_t)((int32_t)x.s.high >> b);
+    uint32_t lo = (x.s.low >> b) | (x.s.high << (32 - b));
+    return (di_int)(((du_int)hi << 32) | lo);
+}
+
+du_int __muldi3(du_int a, du_int b)
+{
+    udwords x, y; x.all = a; y.all = b;
+    du_int lo = (du_int)x.s.low * y.s.low;
+    uint32_t hi = x.s.high * y.s.low + x.s.low * y.s.high +
+                  (uint32_t)(lo >> 32);
+    return (lo & 0xFFFFFFFFu) | ((du_int)hi << 32);
+}
+
+/*
  * C complex multiplication helpers.  These use _Complex in the return type so
  * they follow the same i386 SysV ABI as Clang's generated calls.  The body is
  * the scalarized complex multiply used by compiler-rt, including its handling

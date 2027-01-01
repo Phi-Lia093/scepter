@@ -23,6 +23,7 @@ loads the ELF32 kernel.  There is no FAT16 boot path.
 from __future__ import annotations
 
 import argparse
+import posixpath
 import struct
 import sys
 import zlib
@@ -287,8 +288,8 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
     # ---- root partition (ext2) ----
     root_size = PART2_SECTORS * SECTOR
     ext2 = Ext2Image(root_size, block_size=4096, inodes=4096)
-    for d in ("bin", "dev", "proc", "tmp", "etc", "boot", "root", "mnt",
-              "home", "home/user"):
+    for d in ("bin", "sbin", "usr", "usr/bin", "usr/sbin", "dev", "proc",
+              "tmp", "etc", "boot", "root", "mnt", "home", "home/user"):
         ext2.mkdir(d, 0o755 if d not in ("tmp",) else 0o1777)
     # Per-file mode/ownership policy (setuid helpers + secret files).
     SPECIAL_MODES = {
@@ -297,9 +298,30 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
         "etc/shadow": 0o600,
         "etc/sudoers": 0o440,
     }
+    rel_paths = set()
     for rel, data in _read_tree(crt_root):
+        rel_paths.add(rel)
         mode = SPECIAL_MODES.get(rel, 0o755 if (rel == "init" or rel.startswith("bin/") or rel.startswith("lib/")) else 0o644)
         ext2.add_file(rel, data, mode)
+
+    # BusyBox applet symlinks.  They are kept in an ignored manifest rather
+    # than as host symlinks so the build works on Windows without privileges.
+    # Only apply them when this root actually contains bin/busybox.
+    nlinks = 0
+    bb_links = Path(__file__).resolve().parent.parent / "build" / "busybox.links"
+    if (crt_root / "bin" / "busybox").is_file() and bb_links.is_file():
+        for line in bb_links.read_text(encoding="utf-8").splitlines():
+            path = line.strip()
+            if not path.startswith("/") or path == "/bin/busybox":
+                continue
+            rel = path.lstrip("/")
+            if rel in rel_paths:
+                continue   # a Scepter-specific program owns this name
+            # Absolute targets: VFS resolves them against the process root
+            # (so they keep working after the initramfs chroot to /mnt).
+            ext2.add_symlink(rel, "/bin/busybox", 0o777)
+            rel_paths.add(rel)
+            nlinks += 1
     ext2_bytes = ext2.finalize()
     assert len(ext2_bytes) == root_size
 
@@ -334,7 +356,7 @@ def build_image(kernel: Path, crt_root: Path, stage1: Path, stage2: Path,
     if boot_flags:
         print(f"  boot flags     : 0x{boot_flags:x}")
     print(f"  ext2 root      : LBA {PART2_START}..{DISK_SECTORS - 1}, "
-          f"{len(files)} userspace files")
+          f"{len(files)} userspace files, {nlinks} busybox applet symlinks")
     print(f"  MBR boot flag  : partition 1 (type 0xDA)")
 
 

@@ -44,11 +44,16 @@
   `c_cc[32]`, input/output speed). `TCGETS`/`TCSETS` and pointer-based
   `TIOCSPGRP`/`TIOCGPGRP` are supported. A dynamic musl `tcgetattr`/`tcsetattr`
   test passed, as did the custom `stty`.
-- The default build now uses the musl userland. Dynamic musl `init`, `sh` and
-  all 69 surviving coreutils (including `[`) are built into `build/musl-root`
-  and boot to an interactive shell from the default `scepter.img`; the custom
-  crt/libc has been removed. A clean `scepter.py build` builds the musl sysroot
-  when missing, rebuilds the userland, and produces a bootable image.
+- The default build uses the musl userland. Dynamic musl `init`, `sh` and
+  all 69 surviving coreutils (including `[`) were built into `build/musl-root`
+  and booted to an interactive shell from the default `scepter.img`; the
+  custom crt/libc was removed. (2027-01-01: the 69 custom coreutils were
+  replaced by BusyBox 1.36.1, a pinned git submodule linked statically against
+  musl; only `init`, `initramfs_init`, `login`, `su`, `sudo` and `testmod`
+  remain in `userland/`.  Applet symlinks are emitted into ext2/initramfs by
+  the image builders from `build/busybox.links`.) A clean `scepter.py build`
+  builds the musl sysroot when missing, builds BusyBox and the userland, and
+  produces a bootable image.
 - A broad all-musl coreutils smoke run covered process launch, `stat`/`statx`,
   directory I/O, `uname`, `df`/`statfs64`, `free`/`sysinfo`, `ps`, `date`,
   `stty`, `sleep`, file copies, text filters, `xargs`, `id`, `hostname`,

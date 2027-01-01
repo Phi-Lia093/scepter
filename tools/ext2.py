@@ -25,8 +25,10 @@ import time
 
 S_IFDIR = 0o040000
 S_IFREG = 0o100000
+S_IFLNK = 0o120000
 FT_REG = 1
 FT_DIR = 2
+FT_SYMLINK = 7
 EXT2_NDIR_BLOCKS = 12
 
 
@@ -119,6 +121,20 @@ class Ext2Image:
         self.nodes[path] = node
         self.children[parent].append(path)
 
+    def add_symlink(self, path: str, target: str, mode: int = 0o777) -> None:
+        """Add a slow (block-backed) symlink; target is stored as file data."""
+        path = "/" + path.strip("/")
+        parent = self._parent_of(path)
+        if parent not in self.nodes:
+            self.mkdir(parent)
+        if path in self.nodes:
+            raise ValueError(f"{path} already exists")
+        ino = self._alloc_ino()
+        node = _Node(path, ino, False, parent, S_IFLNK | mode)
+        node.data = target.encode()
+        self.nodes[path] = node
+        self.children[parent].append(path)
+
     # -- low-level helpers -------------------------------------------------
     def _alloc_ino(self) -> int:
         ino = self.next_ino
@@ -195,7 +211,8 @@ class Ext2Image:
                 self._dirent(
                     child.ino,
                     self._basename(child_path),
-                    FT_DIR if child.is_dir else FT_REG,
+                    FT_DIR if child.is_dir else
+                    (FT_SYMLINK if (child.mode & 0o170000) == S_IFLNK else FT_REG),
                 )
             )
 
@@ -231,6 +248,14 @@ class Ext2Image:
         inode_layout: dict[str, tuple[list[int], int, int]] = {}
         for path, node in self.nodes.items():
             if node.is_dir:
+                continue
+            # Short symlinks: fast symlink (target stored in i_block[], Linux
+            # compatible, i_blocks == 0).  Longer targets use block storage.
+            if ((node.mode & 0o170000) == S_IFLNK and
+                    len(node.data) <= 60):
+                raw = node.data + b"\0" * (60 - len(node.data))
+                ib = list(struct.unpack("<15I", raw))
+                inode_layout[path] = (ib, len(node.data), 0)
                 continue
             nblocks = (len(node.data) + self.block_size - 1) // self.block_size
             data_blocks = [self._alloc_block() for _ in range(nblocks)]

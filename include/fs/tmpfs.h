@@ -21,6 +21,8 @@ int ramfs_mkdir_p(void *fs_private, const char *path);
 int ramfs_add_file(void *fs_private, const char *path, const void *data,
                    size_t size, uint32_t mode);
 int ramfs_add_dir(void *fs_private, const char *path);
+int ramfs_add_symlink(void *fs_private, const char *path,
+                      const char *target, size_t size);
 int tmpfs_unmount_public(void *fs_private);
 
 #endif /* FS_TMPFS_H */

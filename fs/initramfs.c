@@ -104,6 +104,24 @@ static int cpio_extract(void *root, const uint8_t *buf, size_t len)
         if ((mode & 0xF000u) == 0x4000u) {
             if (ramfs_mkdir_p(root, rel) < 0)
                 return -1;
+        } else if ((mode & 0xF000u) == 0xA000u) {   /* symbolic link */
+            char parent[MAX_PATH_LEN];
+            const char *slash = rel + strlen(rel);
+            while (slash > rel && slash[-1] != '/')
+                slash--;
+            size_t plen = (size_t)(slash - rel);
+            if (plen > 0) {
+                if (plen >= sizeof(parent))
+                    return -1;
+                memcpy(parent, rel, plen);
+                parent[plen] = '\0';
+                if (ramfs_mkdir_p(root, parent) < 0)
+                    return -1;
+            }
+            if (ramfs_add_symlink(root, rel, (const char *)(buf + data_off),
+                                  filesize) < 0)
+                return -1;
+            files++;
         } else if ((mode & 0xF000u) == 0x8000u) {
             /* Ensure parent directories. */
             char parent[MAX_PATH_LEN];
@@ -124,7 +142,7 @@ static int cpio_extract(void *root, const uint8_t *buf, size_t len)
                 return -1;
             files++;
         }
-        /* Device nodes, symlinks, fifo: ignored for now. */
+        /* Device nodes, fifo: ignored for now. */
         pos = next;
     }
     return files;

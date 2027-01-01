@@ -142,7 +142,8 @@ extracts it into an in-memory tmpfs-backed root registered as `initramfs`.
 Boot order with an initramfs:
 
 1. `initramfs` is mounted at `/` as the initial root (provides `/init`,
-   `/bin/sh`, `/bin/mount`, `/bin/umount`, musl loader/libc, `/etc/...`).
+   `/bin/busybox` with `sh`/`mount`/`umount` applet symlinks, musl
+   loader/libc for the dynamic initramfs init, `/etc/...`).
 2. The disk root is probed and mounted at `/mnt`; devfs/procfs/tmpfs are
    mounted at `/dev`, `/proc`, `/tmp` and mirrored at `/mnt/dev`, `/mnt/proc`,
    `/mnt/tmp`.

@@ -44,15 +44,41 @@ The installed layout is `build-musl/sysroot/usr/include`,
 `build-musl/sysroot/usr/lib/libc.a`, `build-musl/sysroot/usr/lib/libc.so`, and
 `build-musl/sysroot/lib/ld-musl-i386.so.1`.
 
-The userland tree is under `userland/`.  The dynamic musl `init`, shell and
-surviving coreutils are built into `build/musl-root`:
+The standard userland is **BusyBox 1.36.1**, a git submodule at
+`third_party/busybox` pinned by the superproject.  Fetch it with the other
+sources:
 
 ```text
-python tools/build_musl_userland.py
+git submodule update --init --recursive
 ```
 
+BusyBox is built statically against the musl sysroot (`libc.a`); the pinned
+configuration is `tools/busybox.config` (static, fast-func disabled for
+clang, BusyBox login/su disabled because Scepter keeps its own setuid
+login/su/sudo).  `userland/` now contains only Scepter-specific programs:
+`init.c` (PID 1), `initramfs_init.c`, `login.c`, `su.c`, `sudo.c` and
+`testmod.c`; these are dynamic musl binaries.  The removed coreutils are
+provided by BusyBox applets.
+
+```text
+python tools/build_busybox.py        # build BusyBox -> build/busybox-root
+python tools/build_musl_userland.py  # BusyBox + Scepter-specific programs
+```
+
+`build_musl_userland.py` runs `build_busybox.py` first.  BusyBox applet
+symlinks are stored as a list in `build/busybox.links` and materialised by
+`tools/mkimage.py` (fast ext2 symlinks) and `tools/mkinitramfs.py` (cpio
+symlinks) instead of being created on the host, so Windows builds need no
+symlink privilege.  BusyBox compiles against the Linux UAPI headers vendored
+in `third_party/linux-uapi` (Alpine linux-headers 6.6, x86).
+
+Windows build prerequisites for BusyBox: MSYS2 (`C:\msys64`) with `make`,
+`gcc` and `diffutils` (`pacman -S make gcc diffutils`); clang/lld come from
+the normal LLVM installation.  Linux/macOS use the system make/gcc.
+
 `scepter.py build` builds the musl sysroot automatically when it is missing,
-then rebuilds `build/musl-root` on every build.
+then rebuilds `build/musl-root` (BusyBox plus the Scepter-specific programs)
+on every build.
 
 ## Build and run
 
@@ -111,9 +137,11 @@ and the musl userland is built for i486.
 boot/kernel.elf          kernel ELF32 (copied here by the kernel target)
 build/boot/stage1.bin    512-byte MBR boot sector
 build/boot/stage2.bin    bootfs + ELF32/initramfs loader (16-bit code, < 16 KiB)
-build/musl-root/init     dynamic musl init (PID 1)
-build/musl-root/bin/*    dynamic musl coreutils (including "[")
+build/musl-root/init     Scepter dynamic musl init (PID 1)
+build/musl-root/bin/busybox  BusyBox 1.36.1, static musl (399 applets)
+build/musl-root/bin/{login,su,sudo,testmod}  Scepter-specific dynamic musl programs
 build/musl-root/lib/*    musl interpreter and libc
+build/busybox.links      applet list used to create symlinks in the images
 build/kernel.map         linker map
 scepter.img              bootable 128 MiB disk image
 ```
@@ -125,8 +153,8 @@ Top-level `CMakeLists.txt` adds two subprojects:
 * `boot/CMakeLists.txt` — builds the two raw boot-loader binaries with the
   boot-specific linker scripts.
 
-The userland is built by `tools/build_musl.py` and
-`tools/build_musl_userland.py`; there is no custom crt/libc in the tree.
+The userland is built by `tools/build_musl.py`, `tools/build_busybox.py`
+and `tools/build_musl_userland.py`; there is no custom crt/libc in the tree.
 
 The CMake toolchain file is `cmake/i386-toolchain.cmake`
 (`clang --target=i386-unknown-none-elf`, freestanding, no host libc).
@@ -241,11 +269,13 @@ include/        kernel headers; i386 headers (cpu.h, paging.h, io.h, …) now li
 kernel/         core kernel + the former arch/i386 files (boot.s, isr.s, cpu.c, paging.c, …)
 mm/ lib/        memory management, printk/string
 driver/ fs/ net/  device drivers, filesystems, networking
-userland/       musl-ported init, shell and coreutils
-runtime/        compiler runtime helpers (64-bit division, complex ops)
-third_party/    vendored musl 1.2.6 and libc-test
+userland/       Scepter-specific programs: init, initramfs_init, login/su/sudo, testmod
+runtime/        compiler runtime helpers (64-bit division, shifts, complex ops)
+third_party/    vendored musl 1.2.6, libc-test, Linux UAPI headers;
+                busybox is a git submodule (1.36.1)
 tools/          scepter.py (driver), mkimage.py, ext2.py,
-                build_musl.py, build_musl_userland.py, run_libc_test.py
+                build_musl.py, build_busybox.py, build_musl_userland.py,
+                busybox.config, run_libc_test.py
 CMakeLists.txt  top-level kernel/boot build
 ```
 

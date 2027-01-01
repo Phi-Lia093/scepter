@@ -1,0 +1,20 @@
+Linux UAPI headers for the BusyBox build
+========================================
+
+These headers are vendored only so that BusyBox (third_party/busybox) can be
+compiled on hosts that do not ship Linux kernel headers (notably Windows,
+where the musl sysroot has no linux/ or asm/ headers).  They are not part of
+Scepter's own userland ABI and are not installed into the image.
+
+Source:
+  Alpine Linux v3.20, main/x86 package "linux-headers-6.6-r0"
+  https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86/linux-headers-6.6-r0.apk
+  extracted from the package's /usr/include (linux, asm, asm-generic, etc.)
+
+License:
+  Linux kernel UAPI headers, GPL-2.0 WITH Linux-syscall-note (some files
+  carry BSD-3-Clause or other permissive terms; see the individual file
+  headers for SPDX identifiers).
+
+The build wrapper adds this directory with -isystem.  Scepter's own code
+still uses the musl headers only.

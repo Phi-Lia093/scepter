@@ -24,6 +24,11 @@ int main(int argc, char *argv[], char *envp[])
 
     char *sh_argv[] = { "sh", NULL };
 
+    /* BusyBox applets live in /bin, /sbin, /usr/bin and /usr/sbin; keep the
+     * previous "/ $ " prompt for busybox ash. */
+    setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin", 1);
+    setenv("PS1", "\\w $ ", 1);
+
     /* ---- Automount devfs at /dev -------------------------------------
      * The kernel registers the "devfs" filesystem type but does not mount
      * it (like Linux devtmpfs).  We create the mount point and mount it

@@ -610,6 +610,46 @@ int tmpfs_create_root(void **root_out)
     return 0;
 }
 
+static int tmpfs_symlink(void *fs_private, const char *target,
+                         const char *new_path)
+{
+    tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
+    if (!target || !*target || !new_path) return -1;
+    if (lookup(root, new_path)) return -1;
+    char leaf[64];
+    tmpfs_node_t *parent = lookup_parent(root, new_path, leaf);
+    if (!parent) return -1;
+    size_t len = strlen(target);
+    if (len > 4096) return -1;
+    tmpfs_node_t *n = node_alloc(leaf, DT_SYMLINK);
+    if (!n) return -1;
+    n->data = (uint8_t *)kalloc(len + 1);
+    if (!n->data) { kfree(n); return -1; }
+    memcpy(n->data, target, len + 1);
+    n->size = (uint32_t)len;
+    n->capacity = (uint32_t)len + 1;
+    n->mode = 0777;
+    n->parent = parent;
+    n->mtime = now_secs();
+    n->atime = n->mtime;
+    list_add_tail(&n->list, &parent->children);
+    return 0;
+}
+
+static int tmpfs_readlink(void *fs_private, const char *path,
+                          char *buf, size_t bufsize)
+{
+    tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
+    if (!buf || bufsize == 0) return -1;
+    tmpfs_node_t *n = lookup(root, path);
+    if (!n || n->type != DT_SYMLINK || !n->data) return -1;
+    size_t len = n->size;
+    if (len >= bufsize) len = bufsize - 1;
+    memcpy(buf, n->data, len);
+    buf[len] = '\0';
+    return (int)len;
+}
+
 fs_ops_t tmpfs_ops = {
     .mount    = tmpfs_mount,
     .unmount  = tmpfs_unmount_public,
@@ -632,6 +672,8 @@ fs_ops_t tmpfs_ops = {
     .chown    = tmpfs_chown,
     .fchown   = tmpfs_fchown,
     .mknod    = tmpfs_mknod,
+    .symlink  = tmpfs_symlink,
+    .readlink = tmpfs_readlink,
     .utime    = tmpfs_utime,
     .futime   = tmpfs_futime,
     .poll     = tmpfs_poll,
@@ -705,6 +747,36 @@ int ramfs_add_file(void *fs_private, const char *path, const void *data,
     n->mode = mode & 07777;
     n->uid = 0;
     n->gid = 0;
+    return 0;
+}
+
+int ramfs_add_symlink(void *fs_private, const char *path,
+                      const char *target, size_t size)
+{
+    tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
+    char leaf[64];
+    if (!target || size > 4096) return -1;
+    tmpfs_node_t *parent = lookup_parent(root, path, leaf);
+    if (!parent) return -1;
+    tmpfs_node_t *n = lookup_child(parent, leaf);
+    if (n && n->type != DT_SYMLINK) return -1;
+    if (!n) {
+        n = node_alloc(leaf, DT_SYMLINK);
+        if (!n) return -1;
+        n->parent = parent;
+        list_add_tail(&n->list, &parent->children);
+    }
+    uint8_t *data = (uint8_t *)kalloc(size + 1);
+    if (!data) return -1;
+    memcpy(data, target, size);
+    data[size] = '\0';
+    if (n->data) kfree(n->data);
+    n->data = data;
+    n->size = (uint32_t)size;
+    n->capacity = (uint32_t)size + 1;
+    n->mode = 0777;
+    n->mtime = now_secs();
+    n->atime = n->mtime;
     return 0;
 }
 

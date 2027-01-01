@@ -256,3 +256,33 @@ reported the extended PM1/GPE0 blocks (GPE0=0x620 len 16), reset register
 (prompt/echo/history/ctrl-c/alive) and permtest reported 25 passed, 0 failed.
 The same image also booted to the shell on `-cpu 486` (PIC mode) and
 `-cpu pentium` (APIC mode) with ACPI initialized and the same `_Sx` results.
+
+BusyBox userland (2027-01-01): BusyBox 1.36.1 is now the git submodule
+`third_party/busybox` (commit 1a64f6a, tag 1_36_1), built statically against
+the musl sysroot via `tools/build_busybox.py` (clang i386-linux-musl driver,
+`tools/busybox.config`, Linux UAPI headers from `third_party/linux-uapi`).
+The 69 custom coreutils in `userland/` were deleted; only `init`,
+`initramfs_init`, `login`, `su`, `sudo` and `testmod` remain.  BusyBox applet
+symlinks are written by mkimage as ext2 fast symlinks (absolute target
+`/bin/busybox`, so they survive the initramfs chroot) and by mkinitramfs as
+cpio symlinks; tmpfs/initramfs gained symlink creation/readlink support.
+The default `scepter.img` (initramfs -> chroot -> `/init` -> `/bin/sh`)
+reaches a `/ $` prompt with `PATH=/bin:/sbin:/usr/bin:/usr/sbin`; verified
+`ls`, `cat`, `id`, `uname -a`, `busybox | head -1`, pipelines
+(`echo hi | wc -l`, `ls / | head -3`, `cat /proc/acpi | head -2`), nested
+`busybox sh -c 'echo ... | wc -c'`, and `/proc/acpi` still works.
+
+Along the way an i386 signal-return bug was found and fixed: `restore_sigcontext`
+forced GS/FS/ES/DS to 0x23, clobbering the TLS selector restored by SIGCHLD
+handlers in busybox ash/hush; the next syscall then faulted at `call *%gs:16`
+(address 0x10) in musl's `__syscall_cp_c`.  Sigreturn now restores the saved
+GS/FS/ES/DS when they name the user-data or TLS GDT slots (indices 4, 6..8)
+and falls back to 0x23 otherwise.  Before the fix pipelines faulted
+intermittently (1/6..5/12 runs); after the fix 15/15 pipeline runs completed
+with no pagefault.  `serial_shell_test` passed (prompt/echo/history/ctrl-c/
+still alive) and permtest reported 25 passed, 0 failed on the BusyBox image
+(`/bin/su` and `/bin/sudo` still setuid 04755, `/bin/login` 0755,
+`/bin/busybox` 0755).  The image contains 8 regular Scepter files plus 399
+BusyBox applet symlinks in the ext2 root; the initramfs is 1.69 MB gzipped
+(capacity 4 MB).  Clean `python tools/scepter.py build` succeeds end to end
+(musl sysroot, BusyBox 1.36.1 static build, custom userland, mkusers, kmods).

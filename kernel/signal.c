@@ -522,17 +522,35 @@ static void fill_sigcontext(struct linux_sigcontext *sc, registers_t *regs,
     sc->oldmask = kernel_mask_to_linux(oldmask);
 }
 
+/* Only user data selectors may be loaded from a sigcontext: the plain user
+ * data segment (GDT index 4 -> 0x23) and the per-task TLS slots (indices
+ * 6..8 -> 0x33/0x3b/0x43).  Anything else falls back to the user data
+ * selector.  Restoring GS matters: musl i386 keeps its thread pointer and
+ * syscall entry in the TLS block selected by GS; forcing GS to 0x23 on
+ * sigreturn breaks the next syscall made by a signal handler (e.g. busybox
+ * ash's SIGCHLD handler). */
+static uint16_t restore_user_ds(uint16_t sel)
+{
+    if ((sel & 3u) != 3u || (sel & 4u) != 0u)
+        return 0x23;
+    uint32_t idx = (uint32_t)(sel >> 3);
+    if (idx == 4u || idx == 6u || idx == 7u || idx == 8u)
+        return sel;
+    return 0x23;
+}
+
 static int restore_sigcontext(registers_t *regs,
                               const struct linux_sigcontext *sc)
 {
-    /* Security: never trust CS/SS/segment selectors or EFLAGS from the
-     * user-supplied sigcontext.  Force ring-3 selectors and a safe EFLAGS
-     * (no IOPL, VM, NT, RF), otherwise a crafted rt_sigreturn frame could
-     * iret to ring 0 or install I/O privilege level 3. */
-    regs->gs = 0x23;
-    regs->fs = 0x23;
-    regs->es = 0x23;
-    regs->ds = 0x23;
+    /* Security: never trust CS/SS selectors or EFLAGS from the user-supplied
+     * sigcontext.  Force ring-3 selectors and a safe EFLAGS (no IOPL, VM,
+     * NT, RF), otherwise a crafted rt_sigreturn frame could iret to ring 0
+     * or install I/O privilege level 3.  Data segment selectors are restored
+     * only if they name the user data or TLS GDT slots. */
+    regs->gs = restore_user_ds(sc->gs);
+    regs->fs = restore_user_ds(sc->fs);
+    regs->es = restore_user_ds(sc->es);
+    regs->ds = restore_user_ds(sc->ds);
     regs->edi = sc->edi;
     regs->esi = sc->esi;
     regs->ebp = sc->ebp;
