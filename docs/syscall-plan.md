@@ -112,7 +112,7 @@ script; commit and push.
 
 - **Time and timers (in progress):** adjtimex query and basic ADJ_OFFSET support added; TIMER_ABSTIME/TFD_TIMER_ABSTIME support added; CLOCK_PROCESS/THREAD_CPUTIME_ID POSIX timers, SI_TIMER siginfo and itimerval microsecond conversion fix and clock_gettime thread/process/coarse/boottime clock IDs added; remaining NTP discipline/PLL/frequency/status controls and POSIX timer edge semantics are pending.
 
-- **Memory (in progress):** MREMAP_FIXED move/shrink support added; MREMAP_FIXED, MADV_DONTNEED, in-place tail growth and mprotect/msync flag validation and shared-anonymous fork page sharing (including lazy pages) added; file-backed MADV_DONTNEED reload added; remaining file-backed mremap and shared-mapping page-cache semantics are pending.
+- **Memory (in progress):** MREMAP_FIXED move/shrink support added; MREMAP_FIXED, MADV_DONTNEED, in-place tail growth and mprotect/msync flag validation and shared-anonymous and file-backed present-page MAP_SHARED fork sharing added; file-backed MADV_DONTNEED reload added; remaining file-backed mremap and shared-mapping page-cache semantics are pending.
 
 - **Files, directories and metadata (in progress):** tee/vmsplice basic pipe semantics added; inotify overflow coalescing, directory child names, rename move cookies, IN_IGNORED on rm_watch, IN_MASK_ADD handling, IN_ONLYDIR/ENOENT checks, IN_ONESHOT auto-removal, fadvise validation, sync_file_range flush and splice pipe-offset/flag validation added; xattr getxattr copy/ERANGE and rename/unlink lifecycle hooks fixed; remaining splice zero-copy/offset, inode-backed xattr, full inotify/fanotify semantics, file-handle/quotactl/etc. are pending.
 
