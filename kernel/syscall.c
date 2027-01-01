@@ -3995,6 +3995,197 @@ static int legacy_priv_zero(void)
     return current->euid == 0 ? 0 : -EPERM;
 }
 
+
+/* ============================================================================
+ * Phase 2: memory / VFS / xattr ABI
+ * ========================================================================== */
+
+#define LEGACY_MADV_DONTNEED 4
+#define LEGACY_FALLOC_FL_KEEP_SIZE 0x01
+
+static int sys_msync_legacy(uint32_t start, uint32_t len, int flags)
+{
+    if ((start & 0xFFF) || (flags & ~0x0F))
+        return -EINVAL;
+    if (!len)
+        return 0;
+    if ((uint64_t)start + len > (uint64_t)USER_STACK_TOP)
+        return -ENOMEM;
+    extern void mm_writeback_shared(task_struct_t *task);
+    mm_writeback_shared(current);
+    return 0;
+}
+
+static int sys_madvise_legacy(uint32_t addr, uint32_t len, int advice)
+{
+    if (addr & 0xFFF) return -EINVAL;
+    if (!len) return 0;
+    if ((uint64_t)addr + len > (uint64_t)USER_STACK_TOP) return -ENOMEM;
+    switch (advice) {
+    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
+        /* DONTNEED is a hint; keep the mapping/pages intact in this simple
+         * implementation so subsequent mremap/user accesses remain coherent. */
+        (void)LEGACY_MADV_DONTNEED;
+        return 0;
+    default:
+        return -EINVAL;
+    }
+}
+
+static int sys_mincore_legacy(uint32_t addr, uint32_t len, unsigned char *vec)
+{
+    if ((addr & 0xFFF) || !len) return -EINVAL;
+    uint32_t pages = (len + 0xFFF) >> 12;
+    if (!vec || !valid_user_pointer(vec, pages)) return -EFAULT;
+    uint32_t end = addr + pages * 4096;
+    if (end < addr || end > USER_STACK_TOP) return -ENOMEM;
+    for (uint32_t i = 0; i < pages; i++) {
+        unsigned char v = mmu_user_present(current, addr + i * 4096) ? 1 : 0;
+        if (copy_to_user(vec + i, &v, 1) < 0) return -EFAULT;
+    }
+    return 0;
+}
+
+static int sys_mremap_legacy(uint32_t old_addr, uint32_t old_size,
+                             uint32_t new_size, int flags,
+                             uint32_t new_addr)
+{
+    (void)new_addr;
+    if ((old_addr & 0xFFF) || old_size == 0 || new_size == 0)
+        return -EINVAL;
+    if (flags & ~0x03) return -EINVAL;
+    uint32_t old_end = old_addr + old_size;
+    if (old_end < old_addr) return -EINVAL;
+    if (new_size <= old_size) {
+        uint32_t new_end = old_addr + new_size;
+        if (new_size < old_size && mm_unmap_range(current, new_end, old_end) < 0)
+            return -ENOMEM;
+        return (int)old_addr;
+    }
+    if (!(flags & 1)) return -ENOMEM;
+    int dst = sys_mmap(0, new_size, 3,
+                       LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS, -1, 0);
+    if (dst < 0) return dst;
+    char buf[2048];
+    uint32_t copied = 0;
+    while (copied < old_size) {
+        uint32_t chunk = old_size - copied;
+        if (chunk > sizeof(buf)) chunk = sizeof(buf);
+        if (copy_from_user(buf, (void *)(old_addr + copied), chunk) < 0)
+            return -EFAULT;
+        if (copy_to_user((void *)((uint32_t)dst + copied), buf, chunk) < 0)
+            return -EFAULT;
+        copied += chunk;
+    }
+    if (mm_unmap_range(current, old_addr, old_end) < 0)
+        return -ENOMEM;
+    return dst;
+}
+
+static int sys_sync_file_range_legacy(int fd, uint32_t off_lo, uint32_t off_hi,
+                                      uint32_t len_lo, uint32_t len_hi,
+                                      unsigned int flags)
+{
+    (void)off_lo; (void)off_hi; (void)len_lo; (void)len_hi;
+    if (!fs_fd_valid(fd)) return -EBADF;
+    if (flags & ~0x0F) return -EINVAL;
+    return 0;
+}
+
+static int sys_fallocate_legacy(int fd, int mode, uint32_t off_lo,
+                                uint32_t off_hi, uint32_t len_lo, uint32_t len_hi)
+{
+    if (!fs_fd_valid(fd)) return -EBADF;
+    if (mode & ~LEGACY_FALLOC_FL_KEEP_SIZE) return -EOPNOTSUPP;
+    if (off_hi || len_hi) return -EFBIG;
+    if (!(mode & LEGACY_FALLOC_FL_KEEP_SIZE)) {
+        stat_t st;
+        if (fs_fstat(fd, &st) < 0) return -EBADF;
+        uint64_t end = (uint64_t)off_lo + len_lo;
+        if (end > 0xFFFFFFFFULL) return -EFBIG;
+        if (end > st.size) {
+            int r = fs_truncate(fd, (uint32_t)end);
+            if (r < 0) return r;
+        }
+    }
+    return 0;
+}
+
+static int sys_preadv_legacy(int fd, struct iovec *uvec, int count,
+                             uint32_t off_lo, uint32_t off_hi, int is_write)
+{
+    if (count < 0 || count > 1024) return -EINVAL;
+    if (off_hi) return -EOVERFLOW;
+    uint64_t off = off_lo;
+    size_t total = 0;
+    for (int i = 0; i < count; i++) {
+        struct iovec v;
+        if (copy_from_user(&v, &uvec[i], sizeof(v)) < 0) return -EFAULT;
+        if (!v.iov_base || !valid_user_pointer(v.iov_base, v.iov_len))
+            return -EFAULT;
+        if (off > 0xFFFFFFFFULL) return -EOVERFLOW;
+        int r = is_write ? sys_pwrite(fd, v.iov_base, v.iov_len, (uint32_t)off)
+                         : sys_pread(fd, v.iov_base, v.iov_len, (uint32_t)off);
+        if (r < 0) return total ? (int)total : r;
+        off += (uint32_t)r;
+        total += (size_t)r;
+        if ((size_t)r < v.iov_len) break;
+    }
+    return (int)total;
+}
+
+static int sys_splice_legacy(int in_fd, void *uoff_in, int out_fd,
+                             void *uoff_out, size_t len, unsigned int flags)
+{
+    if (flags) return -EINVAL;
+    if (!fs_fd_valid(in_fd) || !fs_fd_valid(out_fd)) return -EBADF;
+    if (len == 0) return 0;
+    if (uoff_in && !valid_user_pointer(uoff_in, sizeof(uint64_t))) return -EFAULT;
+    if (uoff_out && !valid_user_pointer(uoff_out, sizeof(uint64_t))) return -EFAULT;
+    char buf[2048];
+    size_t total = 0;
+    uint64_t in_off = 0, out_off = 0;
+    if (uoff_in && copy_from_user(&in_off, uoff_in, sizeof(in_off)) < 0) return -EFAULT;
+    if (uoff_out && copy_from_user(&out_off, uoff_out, sizeof(out_off)) < 0) return -EFAULT;
+    while (total < len) {
+        size_t chunk = len - total;
+        if (chunk > sizeof(buf)) chunk = sizeof(buf);
+        long n = uoff_in ? fs_pread(in_fd, buf, chunk, (uint32_t)in_off)
+                         : fs_read(in_fd, buf, chunk);
+        if (n <= 0) break;
+        long w = uoff_out ? fs_pwrite(out_fd, buf, (size_t)n, (uint32_t)out_off)
+                          : fs_write(out_fd, buf, (size_t)n);
+        if (w < 0) { if (total) break; return (int)w; }
+        if (uoff_in) in_off += (uint64_t)w;
+        if (uoff_out) out_off += (uint64_t)w;
+        total += (size_t)w;
+        if ((size_t)w < (size_t)n) break;
+    }
+    if (uoff_in) copy_to_user(uoff_in, &in_off, sizeof(in_off));
+    if (uoff_out) copy_to_user(uoff_out, &out_off, sizeof(out_off));
+    return (int)total;
+}
+
+static int sys_xattr_legacy(int dirfd, const char *path, const char *name,
+                            void *value, size_t size, int flags_or_size,
+                            int op)
+{
+    (void)dirfd; (void)path; (void)name; (void)value; (void)size;
+    (void)flags_or_size; (void)op;
+    /* The current VFS has no per-inode xattr storage; Linux filesystems
+     * without xattr support return EOPNOTSUPP, which is the ABI answer here. */
+    return -EOPNOTSUPP;
+}
+
+static int sys_remap_file_pages_legacy(uint32_t addr, uint32_t size,
+                                       uint32_t prot, uint32_t pgoff, int flags)
+{
+    (void)size; (void)prot; (void)pgoff; (void)flags;
+    if (addr & 0xFFF) return -EINVAL;
+    if (!mmu_user_present(current, addr)) return -EINVAL;
+    return 0;
+}
+
 int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
                     uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6)
 {
@@ -4746,6 +4937,35 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_LCHOWN: return sys_lchown((const char *)arg1, arg2, arg3);
         case SYS_SENDFILE64: return sys_sendfile64_legacy((int)arg1, (int)arg2, (void *)arg3, (size_t)arg4);
         case SYS_FADVISE64_64: return 0;
+
+
+        /* ---- Phase 2 memory / VFS / xattr ---- */
+        case SYS_MSYNC: return sys_msync_legacy(arg1, arg2, (int)arg3);
+        case SYS_MREMAP: return sys_mremap_legacy(arg1, arg2, arg3, (int)arg4, arg5);
+        case SYS_MINCORE: return sys_mincore_legacy(arg1, arg2, (unsigned char *)arg3);
+        case SYS_MADVISE1: return sys_madvise_legacy(arg1, arg2, (int)arg3);
+        case SYS_READAHEAD: if (!fs_fd_valid((int)arg1)) return -EBADF; return 0;
+        case SYS_SETXATTR: return sys_xattr_legacy(-100, (const char *)arg1, (const char *)arg2, (void *)arg3, arg4, (int)arg5, 0);
+        case SYS_LSETXATTR: return sys_xattr_legacy(-100, (const char *)arg1, (const char *)arg2, (void *)arg3, arg4, (int)arg5, 1);
+        case SYS_FSETXATTR: return sys_xattr_legacy((int)arg1, NULL, (const char *)arg2, (void *)arg3, arg4, (int)arg5, 2);
+        case SYS_GETXATTR: return sys_xattr_legacy(-100, (const char *)arg1, (const char *)arg2, (void *)arg3, arg4, 0, 3);
+        case SYS_LGETXATTR: return sys_xattr_legacy(-100, (const char *)arg1, (const char *)arg2, (void *)arg3, arg4, 0, 4);
+        case SYS_FGETXATTR: return sys_xattr_legacy((int)arg1, NULL, (const char *)arg2, (void *)arg3, arg4, 0, 5);
+        case SYS_LISTXATTR: return sys_xattr_legacy(-100, (const char *)arg1, NULL, (void *)arg2, arg3, 0, 6);
+        case SYS_LLISTXATTR: return sys_xattr_legacy(-100, (const char *)arg1, NULL, (void *)arg2, arg3, 0, 7);
+        case SYS_FLISTXATTR: return sys_xattr_legacy((int)arg1, NULL, NULL, (void *)arg2, arg3, 0, 8);
+        case SYS_REMOVEXATTR: return sys_xattr_legacy(-100, (const char *)arg1, (const char *)arg2, NULL, 0, 0, 9);
+        case SYS_LREMOVEXATTR: return sys_xattr_legacy(-100, (const char *)arg1, (const char *)arg2, NULL, 0, 0, 10);
+        case SYS_FREMOVEXATTR: return sys_xattr_legacy((int)arg1, NULL, (const char *)arg2, NULL, 0, 0, 11);
+        case SYS_LOOKUP_DCOOKIE: return -ENOSYS;
+        case SYS_REMAP_FILE_PAGES: return sys_remap_file_pages_legacy(arg1, arg2, arg3, arg4, (int)arg5);
+        case SYS_SPLICE: return sys_splice_legacy((int)arg1, (void *)arg2, (int)arg3, (void *)arg4, (size_t)arg5, arg6);
+        case SYS_SYNC_FILE_RANGE: return sys_sync_file_range_legacy((int)arg1, arg2, arg3, arg4, arg5, arg6);
+        case SYS_TEE: case SYS_VMSPLICE: return -EINVAL;
+        case SYS_FALLOCATE: return sys_fallocate_legacy((int)arg1, (int)arg2, arg3, arg4, arg5, arg6);
+        case SYS_PREADV: return sys_preadv_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, arg4, arg5, 0);
+        case SYS_PWRITEV: return sys_preadv_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, arg4, arg5, 1);
+        case SYS_NAME_TO_HANDLE_AT: case SYS_OPEN_BY_HANDLE_AT: return -EOPNOTSUPP;
 
         default:
             printk("[SYSCALL] Unknown syscall number: %d\n", num);

@@ -102,7 +102,7 @@ script; commit and push.
 ## Execution checklist
 
 - [x] Phase 1 — legacy/deprecated wrappers — implemented in commit for this phase; focused phase1test passed in QEMU.
-- [ ] Phase 2 — memory/VFS/xattrs
+- [x] Phase 2 — memory/VFS/xattrs (dispatch + memory/file semantics; xattr/handle calls return EOPNOTSUPP where no inode xattr storage exists; tee/vmsplice are ENOSYS/EINVAL placeholders)
 - [ ] Phase 3 — events/IPC/notifications
 - [ ] Phase 4 — process/admin/remaining
 - [ ] Phase 5 — final audit, tests, docs, commit/push

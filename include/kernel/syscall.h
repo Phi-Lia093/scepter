@@ -588,3 +588,89 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 #ifndef SYS_LCHOWN
 #define SYS_LCHOWN 16
 #endif
+
+/* ---- Phase 2 memory/VFS/xattr ---- */
+#ifndef SYS_MSYNC
+#define SYS_MSYNC 144
+#endif
+#ifndef SYS_MREMAP
+#define SYS_MREMAP 163
+#endif
+#ifndef SYS_MINCORE
+#define SYS_MINCORE 218
+#endif
+#ifndef SYS_MADVISE1
+#define SYS_MADVISE1 219
+#endif
+#ifndef SYS_READAHEAD
+#define SYS_READAHEAD 225
+#endif
+#ifndef SYS_SETXATTR
+#define SYS_SETXATTR 226
+#endif
+#ifndef SYS_LSETXATTR
+#define SYS_LSETXATTR 227
+#endif
+#ifndef SYS_FSETXATTR
+#define SYS_FSETXATTR 228
+#endif
+#ifndef SYS_GETXATTR
+#define SYS_GETXATTR 229
+#endif
+#ifndef SYS_LGETXATTR
+#define SYS_LGETXATTR 230
+#endif
+#ifndef SYS_FGETXATTR
+#define SYS_FGETXATTR 231
+#endif
+#ifndef SYS_LISTXATTR
+#define SYS_LISTXATTR 232
+#endif
+#ifndef SYS_LLISTXATTR
+#define SYS_LLISTXATTR 233
+#endif
+#ifndef SYS_FLISTXATTR
+#define SYS_FLISTXATTR 234
+#endif
+#ifndef SYS_REMOVEXATTR
+#define SYS_REMOVEXATTR 235
+#endif
+#ifndef SYS_LREMOVEXATTR
+#define SYS_LREMOVEXATTR 236
+#endif
+#ifndef SYS_FREMOVEXATTR
+#define SYS_FREMOVEXATTR 237
+#endif
+#ifndef SYS_LOOKUP_DCOOKIE
+#define SYS_LOOKUP_DCOOKIE 253
+#endif
+#ifndef SYS_REMAP_FILE_PAGES
+#define SYS_REMAP_FILE_PAGES 257
+#endif
+#ifndef SYS_SPLICE
+#define SYS_SPLICE 313
+#endif
+#ifndef SYS_SYNC_FILE_RANGE
+#define SYS_SYNC_FILE_RANGE 314
+#endif
+#ifndef SYS_TEE
+#define SYS_TEE 315
+#endif
+#ifndef SYS_VMSPLICE
+#define SYS_VMSPLICE 316
+#endif
+#ifndef SYS_FALLOCATE
+#define SYS_FALLOCATE 324
+#endif
+#ifndef SYS_PREADV
+#define SYS_PREADV 333
+#endif
+#ifndef SYS_PWRITEV
+#define SYS_PWRITEV 334
+#endif
+#ifndef SYS_NAME_TO_HANDLE_AT
+#define SYS_NAME_TO_HANDLE_AT 341
+#endif
+#ifndef SYS_OPEN_BY_HANDLE_AT
+#define SYS_OPEN_BY_HANDLE_AT 342
+#endif
