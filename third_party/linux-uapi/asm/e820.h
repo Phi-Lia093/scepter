@@ -36,12 +36,7 @@
 #define E820_NVS	4
 #define E820_UNUSABLE	5
 
-/*
- * reserved RAM used by kernel itself
- * if CONFIG_INTEL_TXT is enabled, memory of this type will be
- * included in the S3 integrity calculation and so should not include
- * any memory that BIOS might alter over the S3 transition
- */
+/* reserved RAM used by kernel itself */
 #define E820_RESERVED_KERN        128
 
 #ifndef __ASSEMBLY__
@@ -57,16 +52,14 @@ struct e820map {
 	struct e820entry map[E820_X_MAX];
 };
 
+#endif /* __ASSEMBLY__ */
+
 #define ISA_START_ADDRESS	0xa0000
 #define ISA_END_ADDRESS		0x100000
+#define is_ISA_range(s, e) ((s) >= ISA_START_ADDRESS && (e) < ISA_END_ADDRESS)
 
 #define BIOS_BEGIN		0x000a0000
 #define BIOS_END		0x00100000
-
-#define BIOS_ROM_BASE		0xffe00000
-#define BIOS_ROM_END		0xffffffff
-
-#endif /* __ASSEMBLY__ */
 
 
 #endif /* _ASM_X86_E820_H */

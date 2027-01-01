@@ -7,26 +7,28 @@ Windows, where the musl sysroot has no linux/ or asm/ headers).  They are not
 part of Scepter's own userland ABI and are not installed into the image.
 
 Version:
-  Linux 3.2 UAPI headers, from Debian 7 (wheezy) security package
-  linux-libc-dev 3.2.41-2+deb7u2, i386
+  Linux 2.6.32 UAPI headers, from Debian 6 (squeeze) security package
+  linux-libc-dev 2.6.32-48squeeze6, i386
   Downloaded from:
-  https://snapshot.debian.org/archive/debian-security/20130516T023118Z/pool/updates/main/l/linux/linux-libc-dev_3.2.41-2%2Bdeb7u2_i386.deb
+  https://archive.debian.org/debian-security/pool/updates/main/l/linux-2.6/linux-libc-dev_2.6.32-48squeeze6_i386.deb
+  SHA-256: de4840b6b18beedfa997b38640a8c19aa9d320ec037fdb6c338ea43a9b7c5913
 
 Layout:
-  The package's /usr/include/{linux,asm-generic,mtd,rdma,sound,video,xen} and
-  /usr/include/i386-linux-gnu/asm are placed at the top of this directory so
-  that the build wrapper's -isystem path resolves linux/ and asm/ headers.
-  Scepter moved away from the Linux 6.6 UAPI tree on 2027-01-01 so that the
-  compiled userland is audited against the older 3.2 interface baseline.
+  The package's /usr/include/{asm,asm-generic,linux,mtd,rdma,sound,video,xen}
+  are placed at the top of this directory so that the build wrapper's -isystem
+  path resolves linux/ and asm/ headers.  The previous Linux 3.2 UAPI tree was
+  replaced on 2027-01-01 to make Linux 2.6.32 the baseline compatibility level;
+  newer syscall numbers already implemented by Scepter remain optional
+  extensions in include/kernel/syscall.h.
 
-  Where current BusyBox sources reference constants added after 3.2, the
+  Where current BusyBox sources reference constants added after 2.6.32, the
   build wrapper supplies a small compatibility header in the copied build
-  tree; the vendored headers themselves remain the unmodified 3.2 package.
+  tree; the vendored headers themselves remain the unmodified 2.6.32 package.
 
 License:
   Linux kernel UAPI headers, GPL-2.0 WITH Linux-syscall-note (some files
   carry BSD-3-Clause or other permissive terms; see the individual file
-  headers for SPDX identifiers).
+  headers for copyright/license notices).
 
 The build wrapper adds this directory with -isystem.  Scepter's own code
 still uses the musl headers only.

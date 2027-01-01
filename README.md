@@ -134,7 +134,7 @@ make userland      # BusyBox + init/login/su/sudo/testmod + /etc users
 from `userland/` into `build/musl-root`, copies the musl loader/libc, runs
 `tools/mkusers.sh` for `/etc/passwd`, `/etc/group`, `/etc/shadow` and
 `/etc/sudoers`, and copies BusyBox to `/bin/busybox`.  BusyBox compiles
-against the Linux 3.2 UAPI headers vendored in `third_party/linux-uapi`.
+against the Linux 2.6.32 UAPI headers vendored in `third_party/linux-uapi` (compatibility baseline lowered from 3.2 to 2.6.32).
 
 ## Build and run
 

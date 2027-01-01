@@ -1,7 +1,6 @@
 # Linux i386 syscall completion plan
 
-Baseline: commit `05e920a`, Linux 3.2 i386 UAPI audit
-`179 implemented / 166 missing / 28 post-3.2 extensions`.
+Baseline: compatibility target is now **Linux 2.6.32 i386** (UAPI headers re-vendored from Debian 6 squeeze). Original audit was against Linux 3.2; current 2.6.32 audit is in [linux-cap.md](linux-cap.md): 333 names, 328 handled, 5 excluded NUMA calls, 40 post-2.6.32 extension numbers.
 This plan covers the missing non-SMP syscall surface, including legacy and
 deprecated ABI calls.  Performance/complexity does not change the plan: every
 call gets a dispatch entry and an ABI-appropriate implementation (or a
@@ -18,7 +17,7 @@ SMP/NUMA-only calls are excluded from the implementation target:
   `getcpu`318 and `membarrier`375 stay as CPU-0/query stubs; SMP scheduling is
   out of scope.
 
-Everything else in the 3.2 `asm/unistd_32.h` missing list is in scope,
+Everything else in the 2.6.32 `asm/unistd_32.h` baseline list is in scope,
 including the old 16-bit UID/stat/signal ABIs.
 
 ## Phase 1 — deprecated legacy ABI wrappers
