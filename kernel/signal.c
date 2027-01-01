@@ -341,6 +341,25 @@ int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
     if (!task || task->state == TASK_ZOMBIE || !task->sighand)
         return -ESRCH;
 
+    /* PID namespace init (namespace PID 1) only receives signals it has a
+     * handler for; SIGKILL/SIGSTOP are accepted only from an ancestor
+     * namespace.  Same-namespace SIGKILL/SIGSTOP are silently ignored. */
+    if (task->pid == task->tgid && task->pid_ns != pidns_root_id() &&
+        pidns_tgid_in(task, task->pid_ns) == 1) {
+        uint32_t h = task->sighand->handlers[signum];
+        int handled = (h != SIG_DFL && h != SIG_IGN);
+        int from_ancestor = current &&
+            current->pid_ns != task->pid_ns &&
+            pidns_is_ancestor(current->pid_ns, task->pid_ns);
+        if (!handled && !(from_ancestor &&
+                          (signum == SIGKILL || signum == SIGSTOP))) {
+            wake_up(&timer_wq);
+            if (task->state == TASK_BLOCKED)
+                wake_up(&task->wait);
+            return 0;
+        }
+    }
+
     /* Discard signals that are ignored by disposition.  Still wake blocked
      * waiters so wait4() can re-scan for a zombie child. */
     uint32_t handler = task->sighand->handlers[signum];

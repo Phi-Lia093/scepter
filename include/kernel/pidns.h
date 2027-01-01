@@ -17,5 +17,8 @@ uint32_t pidns_tgid_in(struct task_struct *t, uint32_t ns);
 struct task_struct *pidns_find_tgid(uint32_t ns, int pid);
 struct task_struct *pidns_find_tid(uint32_t ns, int tid);
 uint32_t pidns_own_ns(struct task_struct *t);
+int pidns_is_dead(uint32_t ns);
+void pidns_mark_dead(uint32_t ns);
+void pidns_kill_all(uint32_t ns, struct task_struct *except);
 
 #endif

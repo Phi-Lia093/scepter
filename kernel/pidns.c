@@ -11,6 +11,7 @@
 #include "kernel/sched.h"
 #include "kernel/process.h"
 #include "lib/string.h"
+#include "kernel/signal.h"
 
 #define PIDNS_MAX 64
 #define PIDNS_MAX_DEPTH 8
@@ -20,6 +21,7 @@ typedef struct {
     uint32_t parent;
     uint32_t next_nr;
     int used;
+    int dead;
 } pidns_entry_t;
 
 static pidns_entry_t pidns_table[PIDNS_MAX];
@@ -212,4 +214,33 @@ task_struct_t *pidns_find_tid(uint32_t ns, int tid)
             return t;
     }
     return NULL;
+}
+
+
+int pidns_is_dead(uint32_t ns)
+{
+    for (int i = 0; i < PIDNS_MAX; i++)
+        if (pidns_table[i].used && pidns_table[i].id == ns)
+            return pidns_table[i].dead;
+    return 0;
+}
+
+void pidns_mark_dead(uint32_t ns)
+{
+    for (int i = 0; i < PIDNS_MAX; i++)
+        if (pidns_table[i].used && pidns_table[i].id == ns)
+            pidns_table[i].dead = 1;
+}
+
+void pidns_kill_all(uint32_t ns, task_struct_t *except)
+{
+    list_head_t *pos, *tl = task_list_head();
+    list_for_each(pos, tl) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if (!t || t == except || t->pid == 0 || t->state == TASK_ZOMBIE)
+            continue;
+        if (pidns_nr_in(t, ns) == 0)
+            continue;
+        (void)send_signal_info(t->pid, SIGKILL, NULL);
+    }
 }

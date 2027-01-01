@@ -65,6 +65,16 @@ static void do_exit_common(int status, int group)
     if (task->pid != 0)
         ptrace_exit_stop(task, task->exit_code);
 
+    /* When a PID namespace's init (namespace PID 1) exits, the namespace
+     * dies and all remaining tasks in it (including descendants) are killed. */
+    if (task->pid != 0 && task->pid_ns != pidns_root_id() &&
+        task->pid == task->tgid &&
+        pidns_tgid_in(task, task->pid_ns) == 1) {
+        uint32_t dying_ns = task->pid_ns;
+        pidns_mark_dead(dying_ns);
+        pidns_kill_all(dying_ns, task);
+    }
+
     /* exit_group (and fatal-signal/exception teardown) terminates every
      * thread in the group.  sys_exit() passes group=0 for thread-only exit. */
     if (group && task->tgid) {
@@ -238,6 +248,8 @@ static void fork_cleanup_failed(task_struct_t *child)
 static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
 {
     task_struct_t *parent = current;
+    if (parent->ns && pidns_is_dead(parent->ns->pid_ns))
+        return -EINVAL;
 
     /* RLIMIT_NPROC: cap the number of processes for this real UID. */
     if (parent->rlimit_cur[RLIMIT_NPROC] != RLIM_INFINITY) {
@@ -458,6 +470,8 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
                                uint32_t tls_arg, uint32_t ctid)
 {
     task_struct_t *parent = current;
+    if (parent->ns && pidns_is_dead(parent->ns->pid_ns))
+        return -EINVAL;
     if (!(flags & CLONE_VM) || !(flags & CLONE_THREAD) ||
         !(flags & CLONE_SIGHAND))
         return -EINVAL;
