@@ -23,6 +23,7 @@ typedef struct mq_msg {
 } mq_msg_t;
 typedef struct mq_queue {
     int used, unlinked, refs;
+    uint32_t ipc_ns;
     char name[64];
     int maxmsg;
     int msgsize;
@@ -52,10 +53,17 @@ static int copy_mq_name(const char *uname, char *out, size_t n)
     out[n - 1] = 0;
     return -ENAMETOOLONG;
 }
+static uint32_t mq_ipc_ns(void)
+{
+    return (current && current->ns) ? current->ns->ipc_ns : 0;
+}
+
 static mq_queue_t *find_queue(const char *name)
 {
+    uint32_t ns = mq_ipc_ns();
     for (int i = 0; i < MAX_MQS; i++)
-        if (queues[i].used && !queues[i].unlinked && !strcmp(queues[i].name, name))
+        if (queues[i].used && !queues[i].unlinked && queues[i].ipc_ns == ns &&
+            !strcmp(queues[i].name, name))
             return &queues[i];
     return NULL;
 }
@@ -96,6 +104,7 @@ int sys_mq_open(const char *uname, int oflag, int mode, void *uattr)
         if (!q) return -ENFILE;
         memset(q, 0, sizeof(*q));
         q->used = 1; strncpy(q->name, name, sizeof(q->name) - 1);
+        q->ipc_ns = mq_ipc_ns();
         q->maxmsg = 10; q->msgsize = 256;
         q->uid = current->uid; q->gid = current->gid; q->mode = (uint32_t)(mode & 0777);
         if (uattr) {

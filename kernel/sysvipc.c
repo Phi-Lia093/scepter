@@ -14,6 +14,11 @@
 #include "timer.h"
 extern wait_queue_head_t select_wq;
 
+static uint32_t ipc_ns_id(void)
+{
+    return (current && current->ns) ? current->ns->ipc_ns : 0;
+}
+
 #define IPC_CREAT 01000
 #define IPC_EXCL 02000
 #define IPC_NOWAIT 04000
@@ -26,14 +31,14 @@ extern wait_queue_head_t select_wq;
 
 #define MAXVQ 32
 typedef struct vmsg { struct vmsg *next; long type; size_t len; unsigned char *data; } vmsg_t;
-typedef struct vmsgq { int used, key, id; vmsg_t *head; int cbytes, qbytes; uint32_t uid,gid,cuid,cgid,mode,cpid,lspid,lrpid,stime,rtime,ctime; } vmsgq_t;
+typedef struct vmsgq { int used, key, id; uint32_t ipc_ns; vmsg_t *head; int cbytes, qbytes; uint32_t uid,gid,cuid,cgid,mode,cpid,lspid,lrpid,stime,rtime,ctime; } vmsgq_t;
 static vmsgq_t vqs[MAXVQ];
 static int next_id = 1;
 static uint32_t sysv_now(void){ return rtc_get_real_boot_unix_time() + (uint32_t)(clock_monotonic_ns()/1000000000ULL); }
-static vmsgq_t *find_vq(int id) { for (int i=0;i<MAXVQ;i++) if (vqs[i].used && vqs[i].id==id) return &vqs[i]; return NULL; }
-static vmsgq_t *find_vq_key(int key) { for (int i=0;i<MAXVQ;i++) if (vqs[i].used && vqs[i].key==key) return &vqs[i]; return NULL; }
+static vmsgq_t *find_vq(int id) { uint32_t ns=ipc_ns_id(); for (int i=0;i<MAXVQ;i++) if (vqs[i].used && vqs[i].id==id && vqs[i].ipc_ns==ns) return &vqs[i]; return NULL; }
+static vmsgq_t *find_vq_key(int key) { uint32_t ns=ipc_ns_id(); for (int i=0;i<MAXVQ;i++) if (vqs[i].used && vqs[i].key==key && vqs[i].ipc_ns==ns) return &vqs[i]; return NULL; }
 static vmsgq_t *new_vq(int key) {
-    for (int i=0;i<MAXVQ;i++) if (!vqs[i].used) { memset(&vqs[i],0,sizeof(vqs[i])); vqs[i].used=1; vqs[i].key=key; vqs[i].id=next_id++; vqs[i].qbytes=16384; return &vqs[i]; }
+    for (int i=0;i<MAXVQ;i++) if (!vqs[i].used) { memset(&vqs[i],0,sizeof(vqs[i])); vqs[i].used=1; vqs[i].key=key; vqs[i].id=next_id++; vqs[i].ipc_ns=ipc_ns_id(); vqs[i].qbytes=16384; return &vqs[i]; }
     return NULL;
 }
 static int vmsg_perm(vmsgq_t *q, int want)
@@ -132,14 +137,15 @@ int sys_msgctl(int id, int cmd, void *buf) {
 
 #define SEM_MAX 32
 #define SEM_NSEM 16
-typedef struct vsem { int used, key, id, nsems; int val[SEM_NSEM]; uint32_t uid,gid,cuid,cgid,mode,cpid,otime,ctime; } vsem_t;
+typedef struct vsem { int used, key, id; uint32_t ipc_ns; int nsems; int val[SEM_NSEM]; uint32_t uid,gid,cuid,cgid,mode,cpid,otime,ctime; } vsem_t;
 static vsem_t vsems[SEM_MAX];
-static vsem_t *find_sem(int id){for(int i=0;i<SEM_MAX;i++)if(vsems[i].used&&vsems[i].id==id)return &vsems[i];return NULL;}
+static vsem_t *find_sem_any(int id){for(int i=0;i<SEM_MAX;i++)if(vsems[i].used&&vsems[i].id==id)return &vsems[i];return NULL;}
+static vsem_t *find_sem(int id){uint32_t ns=ipc_ns_id();for(int i=0;i<SEM_MAX;i++)if(vsems[i].used&&vsems[i].id==id&&vsems[i].ipc_ns==ns)return &vsems[i];return NULL;}
 int sys_semget(int key, int nsems, int flag) {
     if(nsems<=0||nsems>SEM_NSEM)return -EINVAL;
-    for(int i=0;i<SEM_MAX;i++)if(vsems[i].used&&vsems[i].key==key){ if((flag&IPC_CREAT)&&(flag&IPC_EXCL))return -EEXIST; return vsems[i].id; }
+    uint32_t ns=ipc_ns_id(); for(int i=0;i<SEM_MAX;i++)if(vsems[i].used&&vsems[i].key==key&&vsems[i].ipc_ns==ns){ if((flag&IPC_CREAT)&&(flag&IPC_EXCL))return -EEXIST; return vsems[i].id; }
     if(key!=IPC_PRIVATE && !(flag&IPC_CREAT)) return -ENOENT;
-    for(int i=0;i<SEM_MAX;i++)if(!vsems[i].used){memset(&vsems[i],0,sizeof(vsems[i]));vsems[i].used=1;vsems[i].key=key;vsems[i].id=next_id++;vsems[i].nsems=nsems;
+    for(int i=0;i<SEM_MAX;i++)if(!vsems[i].used){memset(&vsems[i],0,sizeof(vsems[i]));vsems[i].used=1;vsems[i].key=key;vsems[i].id=next_id++;vsems[i].ipc_ns=ipc_ns_id();vsems[i].nsems=nsems;
         vsems[i].uid=current->uid;vsems[i].gid=current->gid;vsems[i].cuid=current->uid;vsems[i].cgid=current->gid;
         vsems[i].mode=(uint32_t)(flag&0777);vsems[i].cpid=current->pid;vsems[i].ctime=sysv_now();return vsems[i].id;}
     return -ENOSPC;
@@ -161,7 +167,7 @@ void sysvipc_sem_exit(struct task_struct *task)
     for (int i=0;i<4;i++) {
         sem_undo_entry_t *u=&task->sem_undo[i];
         if (!u->used) continue;
-        vsem_t *s=find_sem(u->semid);
+        vsem_t *s=find_sem_any(u->semid);
         if (s) for (int j=0;j<s->nsems && j<16;j++) s->val[j]+=u->adj[j];
         memset(u,0,sizeof(*u));
     }
@@ -262,10 +268,11 @@ int sys_semctl(int id, int semnum, int cmd, unsigned long arg) {
 #define SHM_RND 020000
 #define SHM_REMAP 040000
 #define SHM_EXEC 0100000
-typedef struct vshm { int used,key,id,rmid,nattch,size,npages; uint32_t pages[SHM_MAX_PAGES]; uint32_t uid,gid,cuid,cgid,mode,cpid,lpid,atime,dtime,ctime; } vshm_t;
+typedef struct vshm { int used,key,id; uint32_t ipc_ns; int rmid,nattch,size,npages; uint32_t pages[SHM_MAX_PAGES]; uint32_t uid,gid,cuid,cgid,mode,cpid,lpid,atime,dtime,ctime; } vshm_t;
 static vshm_t shms[SHM_MAX_SEGS];
-static vshm_t *find_shm(int id){ for(int i=0;i<SHM_MAX_SEGS;i++) if(shms[i].used&&shms[i].id==id)return &shms[i]; return NULL; }
-static vshm_t *find_shm_key(int key){ for(int i=0;i<SHM_MAX_SEGS;i++) if(shms[i].used&&shms[i].key==key)return &shms[i]; return NULL; }
+static vshm_t *find_shm_any(int id){ for(int i=0;i<SHM_MAX_SEGS;i++) if(shms[i].used&&shms[i].id==id)return &shms[i]; return NULL; }
+static vshm_t *find_shm(int id){ uint32_t ns=ipc_ns_id(); for(int i=0;i<SHM_MAX_SEGS;i++) if(shms[i].used&&shms[i].id==id&&shms[i].ipc_ns==ns)return &shms[i]; return NULL; }
+static vshm_t *find_shm_key(int key){ uint32_t ns=ipc_ns_id(); for(int i=0;i<SHM_MAX_SEGS;i++) if(shms[i].used&&shms[i].key==key&&shms[i].ipc_ns==ns)return &shms[i]; return NULL; }
 static void shm_free_seg(vshm_t *s){ if(!s)return; for(int i=0;i<SHM_MAX_PAGES;i++) if(s->pages[i]){ page_free_phys(s->pages[i]); s->pages[i]=0; } memset(s,0,sizeof(*s)); }
 static uint32_t shm_now(void){ return rtc_get_real_boot_unix_time() + (uint32_t)(clock_monotonic_ns()/1000000000ULL); }
 int sys_shmget(int key, size_t size, int flag){
@@ -279,7 +286,7 @@ int sys_shmget(int key, size_t size, int flag){
     if(round==0||round>SHM_MAX_PAGES*4096)return -EINVAL;
     vshm_t *s=NULL; for(int i=0;i<SHM_MAX_SEGS;i++) if(!shms[i].used){s=&shms[i];break;}
     if(!s)return -ENOSPC;
-    memset(s,0,sizeof(*s)); s->used=1; s->key=key; s->id=next_id++; s->size=(int)round;
+    memset(s,0,sizeof(*s)); s->used=1; s->key=key; s->id=next_id++; s->ipc_ns=ipc_ns_id(); s->size=(int)round;
     s->npages=(int)(round/4096);
     s->uid=current->uid; s->gid=current->gid; s->cuid=current->uid; s->cgid=current->gid;
     s->mode=(uint32_t)(flag & 0777); s->cpid=current->pid; s->lpid=current->pid; s->ctime=shm_now();
@@ -389,13 +396,13 @@ int sys_shmctl(int id,int cmd,void *buf){
     return -EINVAL;
 }
 
-void sysvipc_shm_fork(int id){ vshm_t *s=find_shm(id); if(s)s->nattch++; }
+void sysvipc_shm_fork(int id){ vshm_t *s=find_shm_any(id); if(s)s->nattch++; }
 void sysvipc_shm_release_task(struct task_struct *task){
     if(!task||!task->mm)return;
     list_head_t *pos; list_for_each(pos,&task->mm->vma_list){
         vma_t *v=list_entry(pos,vma_t,list);
         if(!v->vm_shm_id)continue;
-        vshm_t *s=find_shm(v->vm_shm_id);
+        vshm_t *s=find_shm_any(v->vm_shm_id);
         if(s){ if(s->nattch>0)s->nattch--; if(s->rmid&&s->nattch==0)shm_free_seg(s); }
     }
 }
