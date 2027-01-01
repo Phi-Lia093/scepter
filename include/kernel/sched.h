@@ -169,6 +169,8 @@ typedef struct task_struct {
     char          name[32];
     int           priority;        /* nice value; lower = higher priority */
     uint32_t      wait_ticks;      /* ticks spent READY but not running (aging) */
+    uint64_t      child_uticks;    /* reaped children user CPU ticks */
+    uint64_t      child_sticks;    /* reaped children system CPU ticks */
     task_state_t  state;
     
     /* ---- Scheduler Links ---- */

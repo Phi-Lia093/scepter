@@ -118,4 +118,4 @@ script; commit and push.
 
 - **IPC, synchronization and event notification (in progress):** POSIX mq SIGEV_SIGNAL notification and atomic blocking SysV semop/GETALL/SETALL added; AIO deferred/asynchronous submission, pending cancellation and basic SysV shared memory added; SEM_UNDO edge semantics, keyctl and futex/notification edge cases remain pending.
 
-- **Process lifecycle/threads/scheduling (in progress):** waitid implemented with exit/stop/continue siginfo and WNOHANG/WNOWAIT; ptrace, acct, full namespace isolation and remaining process/wait edge semantics are pending.
+- **Process lifecycle/threads/scheduling (in progress):** waitid implemented with exit/stop/continue siginfo and WNOHANG/WNOWAIT; wait4 rusage and RUSAGE_CHILDREN accounting added; ptrace, acct, full namespace isolation and remaining process/wait edge semantics are pending.

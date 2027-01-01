@@ -3032,8 +3032,10 @@ int sys_getrusage(int who, void *user_ru)
 
     uint32_t uticks = current->uticks;
     uint32_t sticks = current->sticks;
-    if (who == 1)   /* RUSAGE_CHILDREN: no per-child accounting yet */
-        uticks = sticks = 0;
+    if (who == 1) { /* RUSAGE_CHILDREN: reaped children accumulated */
+        uticks = (uint32_t)current->child_uticks;
+        sticks = (uint32_t)current->child_sticks;
+    }
 
     ru.ru_utime.tv_sec  = uticks / 100;
     ru.ru_utime.tv_usec = (uticks % 100) * 10000;

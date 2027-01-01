@@ -665,6 +665,24 @@ int sys_vfork(registers_t *regs)
  * Wait for Child (wait)
  * ============================================================================ */
 
+struct wait_rusage_x {
+    int32_t utime_s, utime_us, stime_s, stime_us;
+    uint32_t fields[14];
+};
+static void wait_fill_rusage(task_struct_t *child, struct wait_rusage_x *ru)
+{
+    memset(ru, 0, sizeof(*ru));
+    ru->utime_s = (int32_t)(child->uticks / 100);
+    ru->utime_us = (int32_t)((child->uticks % 100) * 10000);
+    ru->stime_s = (int32_t)(child->sticks / 100);
+    ru->stime_us = (int32_t)((child->sticks % 100) * 10000);
+}
+static void wait_account_child(task_struct_t *parent, task_struct_t *child)
+{
+    parent->child_uticks += (uint64_t)child->uticks + child->child_uticks;
+    parent->child_sticks += (uint64_t)child->sticks + child->child_sticks;
+}
+
 /**
  * sys_wait4 - Wait for a child process to exit
  * @param pid   -1: any child; 0: any child in our group (treated as any);
@@ -677,6 +695,8 @@ int sys_vfork(registers_t *regs)
 int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
 {
     task_struct_t *parent = current;
+    if (rusage && !valid_user_pointer(rusage, sizeof(struct wait_rusage_x)))
+        return -EFAULT;
 
     /* Scan children once: reap a matching zombie, or note a live child. */
     int found_live_child = 0;
@@ -689,17 +709,24 @@ int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
             continue;   /* not the requested child */
         if (pid == 0 && child->pgid != parent->pgid)
             continue;   /* not in the caller's process group */
+        if (pid < -1 && child->pgid != (uint32_t)(-pid))
+            continue;   /* not in the requested process group */
 
         if (child->state == TASK_ZOMBIE) {
             /* Found a matching zombie! */
             int cpid = (int)child->pid;
             int status = child->exit_code;
 
-            /* Return status to user if requested */
+            /* Return status and rusage to user if requested */
             if (status_ptr) {
                 if (copy_to_user(status_ptr, &status, sizeof(status)) < 0)
                     return -EFAULT;
             }
+            if (rusage) {
+                struct wait_rusage_x wru; wait_fill_rusage(child, &wru);
+                if (copy_to_user(rusage, &wru, sizeof(wru)) < 0) return -EFAULT;
+            }
+            wait_account_child(parent, child);
 
             /* Remove from children list */
             list_del(&child->sibling);
@@ -800,6 +827,7 @@ int sys_waitid(int which, int pid, void *uinfo, int options, void *rusage)
                 memcpy(info+16, &cuid, 4); memcpy(info+20, &status, 4);
                 if (uinfo && copy_to_user(uinfo, info, sizeof(info)) < 0) return -EFAULT;
                 if (options & WNOWAIT) return 0;
+                wait_account_child(parent, child);
                 list_del(&child->sibling);
                 remove_task(child); free_task(child);
                 parent->pending &= ~SIG_BIT(SIGCHLD);
