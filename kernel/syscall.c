@@ -4340,6 +4340,44 @@ static int sys_phase3_unavailable(void)
     return -ENOSYS;
 }
 
+
+/* Phase 4: ustat(2) and i386 LDT ABI. */
+struct legacy_ustat {
+    uint32_t f_tfree;
+    uint32_t f_tinode;
+    char f_fname[6];
+    char f_fpack[6];
+};
+static int sys_ustat_legacy(uint32_t dev, void *ubuf)
+{
+    (void)dev;
+    if (!ubuf || !valid_user_pointer(ubuf, sizeof(struct legacy_ustat)))
+        return -EFAULT;
+    struct legacy_ustat u;
+    memset(&u, 0, sizeof(u));
+    if (copy_to_user(ubuf, &u, sizeof(u)) < 0) return -EFAULT;
+    return 0;
+}
+static int sys_modify_ldt_legacy(int func, void *ptr, uint32_t bytecount)
+{
+    if (!ptr || bytecount == 0) return 0;
+    if (func == 0) {
+        /* Read entry: no LDT entries are installed; return zeroed descriptors
+         * (this is what old i386 callers expect for unused slots). */
+        if (!valid_user_pointer(ptr, bytecount)) return -EFAULT;
+        unsigned char zero[64];
+        uint32_t left = bytecount;
+        while (left) {
+            uint32_t n = left > sizeof(zero) ? sizeof(zero) : left;
+            memset(zero, 0, n);
+            if (copy_to_user(ptr, zero, n) < 0) return -EFAULT;
+            ptr = (char *)ptr + n; left -= n;
+        }
+        return (int)bytecount;
+    }
+    return -ENOSYS;
+}
+
 int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
                     uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6)
 {
@@ -5157,6 +5195,10 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_PERF_EVENT_OPEN: case SYS_FANOTIFY_INIT: case SYS_FANOTIFY_MARK:
         case SYS_CLOCK_ADJTIME:
             return sys_phase3_unavailable();
+
+        /* ---- Phase 4 remaining legacy calls ---- */
+        case SYS_USTAT: return sys_ustat_legacy(arg1, (void *)arg2);
+        case SYS_MODIFY_LDT: return sys_modify_ldt_legacy((int)arg1, (void *)arg2, arg3);
 
         default:
             printk("[SYSCALL] Unknown syscall number: %d\n", num);

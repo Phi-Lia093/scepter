@@ -892,3 +892,11 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 #ifndef SYS_PROCESS_VM_WRITEV
 #define SYS_PROCESS_VM_WRITEV 348
 #endif
+
+/* ---- Phase 4 remaining legacy/admin calls ---- */
+#ifndef SYS_USTAT
+#define SYS_USTAT 62
+#endif
+#ifndef SYS_MODIFY_LDT
+#define SYS_MODIFY_LDT 123
+#endif
