@@ -10,9 +10,60 @@
 #include "timer.h"
 #include "lib/string.h"
 #include "lib/printk.h"
+#include "kernel/netns.h"
+#include "kernel/sched.h"
+#include "mm/slab.h"
 
 static net_iface_t *g_ifaces[NET_MAX_IFACES];
 static int          g_iface_count = 0;
+static uint32_t     g_rx_ns;
+static uint32_t     next_net_ns_id = 0x54000001u;
+static uint32_t     root_net_ns_id;
+
+uint32_t net_ns_root_id(void)
+{
+    if (!root_net_ns_id) root_net_ns_id = next_net_ns_id++;
+    return root_net_ns_id;
+}
+
+static uint32_t net_cur_ns(void)
+{
+    if (current && current->ns) return current->ns->net_ns;
+    return net_ns_root_id();
+}
+
+uint32_t net_active_ns(void)
+{
+    return g_rx_ns ? g_rx_ns : net_cur_ns();
+}
+
+static int netns_lo_transmit(net_iface_t *iface, const uint8_t *data, uint32_t len)
+{
+    net_rx(iface, data, len);
+    return 0;
+}
+
+uint32_t net_ns_create(uint32_t parent_ns)
+{
+    (void)parent_ns;
+    uint32_t id = next_net_ns_id++;
+    net_iface_t *lo = (net_iface_t *)kalloc(sizeof(net_iface_t));
+    if (!lo) return net_ns_root_id();
+    memset(lo, 0, sizeof(*lo));
+    strcpy(lo->name, "lo");
+    lo->type = NET_IFACE_LOOPBACK;
+    lo->flags = NET_IF_UP | NET_IF_LOOPBACK;
+    lo->mtu = NET_MTU_LOOPBACK;
+    lo->ip[0] = 127; lo->ip[3] = 1;
+    lo->ip6[15] = 1;
+    lo->netmask[0] = 255;
+    lo->transmit = netns_lo_transmit;
+    lo->net_ns = id;
+    init_waitqueue_head(&lo->rx_wq);
+    if (g_iface_count < NET_MAX_IFACES)
+        g_ifaces[g_iface_count++] = lo;
+    return id;
+}
 
 #define NET_POOL_SIZE 48
 static net_pkt_t  g_pool[NET_POOL_SIZE];
@@ -44,8 +95,11 @@ int net_register_iface(net_iface_t *iface)
 {
     if (!iface || g_iface_count >= NET_MAX_IFACES)
         return -1;
-    if (net_find_iface(iface->name))
-        return -1;
+    if (!iface->net_ns) iface->net_ns = net_cur_ns();
+    for (int i = 0; i < g_iface_count; i++)
+        if (g_ifaces[i]->net_ns == iface->net_ns &&
+            strcmp(g_ifaces[i]->name, iface->name) == 0)
+            return -1;
 
     init_waitqueue_head(&iface->rx_wq);
     iface->rx_head = iface->rx_tail = NULL;
@@ -58,8 +112,9 @@ net_iface_t *net_find_iface(const char *name)
 {
     if (!name)
         return NULL;
+    uint32_t ns = net_cur_ns();
     for (int i = 0; i < g_iface_count; i++) {
-        if (strcmp(g_ifaces[i]->name, name) == 0)
+        if (g_ifaces[i]->net_ns == ns && strcmp(g_ifaces[i]->name, name) == 0)
             return g_ifaces[i];
     }
     return NULL;
@@ -67,14 +122,21 @@ net_iface_t *net_find_iface(const char *name)
 
 net_iface_t *net_get_iface(int index)
 {
-    if (index < 0 || index >= g_iface_count)
-        return NULL;
-    return g_ifaces[index];
+    uint32_t ns = net_cur_ns();
+    for (int i = 0; i < g_iface_count; i++) {
+        if (g_ifaces[i]->net_ns != ns) continue;
+        if (index-- == 0) return g_ifaces[i];
+    }
+    return NULL;
 }
 
 int net_iface_count(void)
 {
-    return g_iface_count;
+    uint32_t ns = net_cur_ns();
+    int n = 0;
+    for (int i = 0; i < g_iface_count; i++)
+        if (g_ifaces[i]->net_ns == ns) n++;
+    return n;
 }
 
 int net_transmit(net_iface_t *iface, const uint8_t *data, uint32_t len)
@@ -101,6 +163,8 @@ void net_rx(net_iface_t *iface, const uint8_t *data, uint32_t len)
     if (!iface || !data || len == 0 || len > NET_MAX_FRAME)
         return;
 
+    uint32_t prev_rx_ns = g_rx_ns;
+    g_rx_ns = iface->net_ns;
     iface->stats.rx_packets++;
     iface->stats.rx_bytes += len;
 
@@ -110,8 +174,11 @@ void net_rx(net_iface_t *iface, const uint8_t *data, uint32_t len)
 
     /* ARP/IPv4/UDP/TCP/ICMP/DHCP are consumed by the stack.  Other frames
      * stay in the legacy raw queue for diagnostics. */
-    if (net_proto_rx(iface, data, len))
+    if (net_proto_rx(iface, data, len)) {
+        g_rx_ns = prev_rx_ns;
         return;
+    }
+    g_rx_ns = prev_rx_ns;
 
     net_pkt_t *pkt = pool_get();
     if (!pkt) {

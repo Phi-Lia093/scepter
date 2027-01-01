@@ -7,6 +7,7 @@
  * ========================================================================= */
 
 #include "net/net.h"
+#include "kernel/netns.h"
 #include "net/socket.h"
 #include "fs/fs.h"
 #include "mm/slab.h"
@@ -124,6 +125,8 @@ static int port_in_use(const socket_t *owner, uint16_t port, int kind)
     for (int i = 0; i < SOCK_MAX; i++) {
         const socket_t *s = &g_sockets[i];
         if (!s->used || s == owner || s->kind != kind || !s->local_port)
+            continue;
+        if (s->net_ns != owner->net_ns)
             continue;
         if (s->local_port == port)
             return 1;
@@ -278,6 +281,7 @@ socket_t *sock_alloc(int domain, int type, int protocol, int *err_out)
         s->domain = domain;
         s->type = base;
         s->protocol = protocol;
+        s->net_ns = net_active_ns();
         s->rcvbuf = (kind == SOCK_KIND_TCP) ? SOCK_TCP_RX_BUF : 65536;
         s->sndbuf = (kind == SOCK_KIND_TCP) ? SOCK_TCP_TX_BUF : 65536;
         if (kind == SOCK_KIND_TCP) {
@@ -633,7 +637,7 @@ void sock_raw_deliver(net_iface_t *iface, const uint8_t src_ip[4],
         return;
     for (int i = 0; i < SOCK_MAX; i++) {
         socket_t *s = &g_sockets[i];
-        if (!s->used ||
+        if (!s->used || s->net_ns != net_active_ns() ||
             (s->kind != SOCK_KIND_RAW_ICMP && s->kind != SOCK_KIND_RAW_IP) ||
             s->protocol != protocol)
             continue;
@@ -774,7 +778,8 @@ void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len)
     uint32_t fanout_pick = (uint32_t)net_now_ticks();
     for (int i = 0; i < SOCK_MAX; i++) {
         socket_t *s = &g_sockets[i];
-        if (!s->used || s->kind != SOCK_KIND_PACKET)
+        if (!s->used || s->kind != SOCK_KIND_PACKET ||
+            s->net_ns != net_active_ns())
             continue;
         if (s->ifindex && s->ifindex != index)
             continue;
@@ -794,7 +799,7 @@ void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len)
             for (int j = 0; j < SOCK_MAX; j++) {
                 socket_t *q = &g_sockets[j];
                 if (q->used && q->kind == SOCK_KIND_PACKET &&
-                    q->fanout_id == s->fanout_id) {
+                    q->net_ns == s->net_ns && q->fanout_id == s->fanout_id) {
                     if (q == s) group_pos = group_count;
                     group_count++;
                 }
@@ -832,7 +837,8 @@ void sock_udp_deliver(net_iface_t *iface, const uint8_t src_ip[4],
         return;
     for (int i = 0; i < SOCK_MAX; i++) {
         socket_t *s = &g_sockets[i];
-        if (!s->used || s->kind != SOCK_KIND_UDP)
+        if (!s->used || s->kind != SOCK_KIND_UDP ||
+            s->net_ns != net_active_ns())
             continue;
         if (s->local_port != dst_port)
             continue;
@@ -867,7 +873,7 @@ void sock_udp6_deliver(net_iface_t *iface, const uint8_t src[16],
     for (int i = 0; i < SOCK_MAX; i++) {
         socket_t *s = &g_sockets[i];
         if (!s->used || s->kind != SOCK_KIND_UDP ||
-            s->domain != AF_INET6)
+            s->domain != AF_INET6 || s->net_ns != net_active_ns())
             continue;
         if (s->local_port != dst_port)
             continue;
@@ -906,7 +912,8 @@ void sock_raw6_deliver(net_iface_t *iface, const uint8_t src[16],
     for (int i = 0; i < SOCK_MAX; i++) {
         socket_t *s = &g_sockets[i];
         if (!s->used || s->kind != SOCK_KIND_RAW_ICMP ||
-            s->domain != AF_INET6 || s->protocol != IPPROTO_ICMPV6)
+            s->domain != AF_INET6 || s->protocol != IPPROTO_ICMPV6 ||
+            s->net_ns != net_active_ns())
             continue;
         if (s->connected && memcmp(s->remote_ip6, src, 16) != 0)
             continue;
@@ -1382,6 +1389,7 @@ int sock_sys_bind(int fd, const void *addr, uint32_t len)
                     for (int i = 0; i < SOCK_MAX; i++)
                         if (g_sockets[i].used &&
                             g_sockets[i].kind == SOCK_KIND_NETLINK &&
+                            g_sockets[i].net_ns == s->net_ns &&
                             &g_sockets[i] != s &&
                             g_sockets[i].nl_pid == pid)
                             used = 1;

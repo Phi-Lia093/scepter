@@ -65,6 +65,7 @@ typedef struct net_iface {
     uint32_t        mtu;
     uint32_t        type;
     uint32_t        flags;
+    uint32_t        net_ns;       /* network namespace owner */
     net_stats_t     stats;
     net_transmit_fn transmit;
     net_pkt_t      *rx_head;

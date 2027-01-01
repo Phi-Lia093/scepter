@@ -469,6 +469,7 @@ typedef struct sock_dgram {
 typedef struct socket {
     int          used;
     int          orphaned;      /* no fd points at this TCP socket anymore */
+    uint32_t     net_ns;
     int          kind;
     int          domain;
     int          type;

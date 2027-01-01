@@ -9,6 +9,7 @@
  * ========================================================================= */
 
 #include "net/net.h"
+#include "kernel/netns.h"
 #include "net/socket.h"
 #include "lib/string.h"
 #include "errno.h"
@@ -843,7 +844,8 @@ void net_tcp_rx(net_iface_t *iface, const uint8_t src_ip[4],
     socket_t *listener = NULL;
     for (int i = 0; i < SOCK_MAX; i++) {
         socket_t *s = sock_get_slot(i);
-        if (!s || !s->used || s->kind != SOCK_KIND_TCP)
+        if (!s || !s->used || s->kind != SOCK_KIND_TCP ||
+            s->net_ns != net_active_ns())
             continue;
         if (s->tcp_state == TCP_CLOSED)
             continue;
@@ -897,7 +899,8 @@ void net_tcp6_rx(net_iface_t *iface, const uint8_t src_ip[16],
     for (int i = 0; i < SOCK_MAX; i++) {
         socket_t *s = sock_get_slot(i);
         if (!s || !s->used || s->kind != SOCK_KIND_TCP ||
-            s->domain != AF_INET6 || s->tcp_state == TCP_CLOSED)
+            s->domain != AF_INET6 || s->tcp_state == TCP_CLOSED ||
+            s->net_ns != net_active_ns())
             continue;
         if (s->tcp_state == TCP_LISTEN) {
             if (s->local_port == dport &&

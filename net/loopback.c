@@ -7,6 +7,7 @@
 
 #include "net/net.h"
 #include "lib/string.h"
+#include "kernel/netns.h"
 
 static net_iface_t g_lo;
 
@@ -28,6 +29,7 @@ void loopback_init(void)
     g_lo.ip6[15] = 1;                    /* ::1 */
     g_lo.netmask[0] = 255; g_lo.netmask[1] = 0; g_lo.netmask[2] = 0; g_lo.netmask[3] = 0;
     g_lo.transmit = lo_transmit;
+    g_lo.net_ns = net_ns_root_id();
 
     net_register_iface(&g_lo);
 }
