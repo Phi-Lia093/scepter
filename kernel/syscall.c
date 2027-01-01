@@ -865,6 +865,8 @@ static int sys_mprotect(uint32_t addr, size_t length, int prot)
 
     if ((addr & 0xFFF) != 0)
         return -EINVAL;
+    if (prot & ~0x7)
+        return -EINVAL;
     if (length == 0)
         return 0;
     if ((uint64_t)addr + length > (uint64_t)USER_STACK_TOP)
@@ -4158,7 +4160,7 @@ static int legacy_priv_zero(void)
 
 static int sys_msync_legacy(uint32_t start, uint32_t len, int flags)
 {
-    if ((start & 0xFFF) || (flags & ~0x0F))
+    if ((start & 0xFFF) || (flags & ~0x07) || !(flags & 0x05))
         return -EINVAL;
     if (!len)
         return 0;
