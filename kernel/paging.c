@@ -19,6 +19,7 @@
 #include "mm/buddy.h"
 #include "mm/highmem.h"
 #include "mm/vma.h"
+#include "fs/fs.h"
 #include "lib/printk.h"
 #include "lib/string.h"
 #include <stdint.h>
@@ -858,14 +859,26 @@ int mmu_copy_user(struct task_struct *parent, struct task_struct *child)
 
         vma = vma_find(parent, vaddr);
         if (!mmu_user_lookup(parent, vaddr, &phys, &flags)) {
-            if (vma && vma->vm_shared && !vma->vm_file &&
-                !(vma->vm_flags & VM_IO)) {
-                /* Populate untouched shared-anonymous pages so both address
-                 * spaces share the same physical page after fork. */
+            if (vma && vma->vm_shared && !(vma->vm_flags & VM_IO)) {
+                /* Populate untouched shared pages (anonymous or file-backed)
+                 * so both address spaces share the same physical page after
+                 * fork. */
                 uint64_t np = page_alloc_user_page();
                 if (!np) return -1;
-                void *mp = kmap_page(np);
-                if (mp) { memset(mp, 0, PAGE_SIZE); kunmap_page(mp); }
+                if (vma->vm_file) {
+                    void *scratch = page_alloc(PAGE_SIZE);
+                    if (!scratch) { page_free_phys(np); return -1; }
+                    memset(scratch, 0, PAGE_SIZE);
+                    uint32_t off = (uint32_t)(vma->vm_file_off + (vaddr - vma->vm_start));
+                    (void)fs_pread_file(vma->vm_file, scratch, PAGE_SIZE, off);
+                    void *mp = kmap_page(np);
+                    if (!mp) { page_free(scratch); page_free_phys(np); return -1; }
+                    memcpy(mp, scratch, PAGE_SIZE); kunmap_page(mp);
+                    page_free(scratch);
+                } else {
+                    void *mp = kmap_page(np);
+                    if (mp) { memset(mp, 0, PAGE_SIZE); kunmap_page(mp); }
+                }
                 uint32_t pf = 0x01 | 0x04 | ((vma->vm_flags & VM_WRITE) ? 0x02 : 0);
                 if (mmu_map_user(parent, vaddr, np, pf) < 0) {
                     page_free_phys(np);
