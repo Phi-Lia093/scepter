@@ -4,6 +4,7 @@
 
 #include "kernel/process.h"
 #include "kernel/sysvipc.h"
+#include "kernel/ptrace.h"
 #include "kernel/syscall.h"
 #include "kernel/sched.h"
 #include "kernel/exec.h"
@@ -58,6 +59,10 @@ static void do_exit_common(int status, int group)
         task->exit_code = (status & 0xff) << 8;
 
     if (is_leader && task->pid != 0) acct_process_exit(task);
+
+    /* PTRACE_EVENT_EXIT: stop the tracee before it is torn down. */
+    if (task->pid != 0)
+        ptrace_exit_stop(task, task->exit_code);
 
     /* exit_group (and fatal-signal/exception teardown) terminates every
      * thread in the group.  sys_exit() passes group=0 for thread-only exit. */
@@ -121,6 +126,9 @@ static void do_exit_common(int status, int group)
         list_for_each_safe(pos, tmp, &task->children) {
             task_struct_t *child = list_entry(pos, task_struct_t, sibling);
             
+            if (child->ptrace_traced && child->ptracer_pid == task->pid)
+                ptrace_tracer_exit(task, child);
+
             if (child->state == TASK_ZOMBIE) {
                 /* Auto-reap zombie children */
                 list_del(&child->sibling);
@@ -433,6 +441,7 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
     /* Add child to scheduler */
     child->state = TASK_READY;
     add_task(child);
+    ptrace_fork_event(parent, child, flags, regs);
     
     /* Return child PID to parent */
     return (int)child->pid;
@@ -609,6 +618,7 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
 
     child->state = TASK_READY;
     add_task(child);
+    ptrace_fork_event(parent, child, flags, regs);
     return (int)child->pid;
 }
 
@@ -789,9 +799,10 @@ int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
             return cpid;
         }
 
-        /* Stopped child: report once when WUNTRACED is requested. */
+        /* Stopped child: report once when WUNTRACED is requested, and
+         * always report ptrace stops to the tracing parent. */
         if (child->state == TASK_STOPPED && !child->stop_reported) {
-            if (options & WUNTRACED) {
+            if ((options & WUNTRACED) || child->ptrace_stopped) {
                 int status = (child->stop_sig << 8) | 0x7f;
                 if (status_ptr) {
                     if (copy_to_user(status_ptr, &status, sizeof(status)) < 0)
@@ -879,7 +890,8 @@ int sys_waitid(int which, int pid, void *uinfo, int options, void *rusage)
                 parent->pending &= ~SIG_BIT(SIGCHLD);
                 return 0;
             }
-            if (child->state == TASK_STOPPED && !child->stop_reported && (options & WUNTRACED)) {
+            if (child->state == TASK_STOPPED && !child->stop_reported &&
+                ((options & WUNTRACED) || child->ptrace_stopped)) {
                 code = 5; status = child->stop_sig;
                 memcpy(info, &signo, 4); memcpy(info+4, &err, 4);
                 memcpy(info+8, &code, 4); memcpy(info+12, &cpid, 4);
@@ -1407,6 +1419,9 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
 
     /* Close every fd marked FD_CLOEXEC (POSIX exec semantics). */
     fs_close_on_exec();
+
+    /* Traced execs stop with SIGTRAP after a successful image load. */
+    ptrace_exec_stop(task, &img.entry, &user_esp);
 
     /* Switch to the task's page directory */
     uint32_t cr3 = mmu_get_pgd_phys(task);

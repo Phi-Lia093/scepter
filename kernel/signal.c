@@ -22,6 +22,7 @@
 
 #include "kernel/signal.h"
 #include "kernel/sched.h"
+#include "kernel/ptrace.h"
 #include "kernel/process.h"
 #include "kernel/fpu.h"
 #include "cpu.h"
@@ -995,6 +996,10 @@ void do_signal(registers_t *regs)
     int was_syscall = task->syscall_active;
     task->syscall_active = 0;
 
+    if (task->ptrace_traced)
+        task->ptrace_orig_eax = was_syscall ? task->syscall_nr : 0xffffffffu;
+
+restart_scan:
     if (task->pending == 0)
         return;
 
@@ -1010,6 +1015,21 @@ void do_signal(registers_t *regs)
         struct linux_siginfo sig_info;
         if (!signal_dequeue_siginfo(task, sig, &sig_info))
             fill_siginfo(&sig_info, sig);
+
+        /* Traced tasks report a signal-delivery-stop before disposition.
+         * SIGKILL cannot be stopped by ptrace. */
+        if (task->ptrace_traced && sig != SIGKILL) {
+            int rs = ptrace_signal_stop(task, sig, &sig_info, regs);
+            if (rs == 0) {
+                sigsuspend_finish(task);
+                continue;
+            }
+            if (rs != sig) {
+                task->pending |= SIG_BIT(rs);
+                goto restart_scan;
+            }
+            memcpy(&sig_info, task->ptrace_siginfo, sizeof(sig_info));
+        }
 
         uint32_t handler = task->sighand->handlers[sig];
 

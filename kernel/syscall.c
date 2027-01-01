@@ -13,6 +13,7 @@
 #include "linux/statfs.h"
 #include "linux/dirent.h"
 #include "kernel/signal.h"
+#include "kernel/ptrace.h"
 #include "kernel/kmsg.h"
 #include "kernel/event.h"
 #include "kernel/posix_timer.h"
@@ -4925,14 +4926,11 @@ static int sys_adjtimex_legacy(void *utx)
     return 0;
 }
 
-int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
-                    uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6)
+static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
+                            uint32_t arg2, uint32_t arg3, uint32_t arg4,
+                            uint32_t arg5, uint32_t arg6)
 {
     (void)arg6;
-
-    current->syscall_nr = (uint32_t)num;
-    current->syscall_eip = regs->eip;
-    current->syscall_active = 1;
 
     switch (num) {
         case SYS_EXIT:
@@ -5712,7 +5710,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         /* ---- Phase 3 events/timers/IPC/process extension surface ---- */
         case SYS_RESTART_SYSCALL: return -EINTR;
-        case SYS_PTRACE: return -EPERM;
+        case SYS_PTRACE: return sys_ptrace((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
         case SYS_RT_SIGQUEUEINFO: return sys_rt_sigqueueinfo_legacy((int)arg1, (int)arg2, (void *)arg3);
         case SYS_SCHED_SETSCHEDULER: return sys_sched_setscheduler_legacy((int)arg1, (int)arg2, (void *)arg3);
         case SYS_CAPGET: return sys_capget_legacy((void *)arg1, (void *)arg2);
@@ -5785,4 +5783,42 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             printk("[SYSCALL] Unknown syscall number: %d\n", num);
             return -ENOSYS;
     }
+}
+
+int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
+                    uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6)
+{
+    task_struct_t *t = current;
+    (void)arg1; (void)arg2; (void)arg3; (void)arg4; (void)arg5; (void)arg6;
+
+    t->syscall_nr = (uint32_t)num;
+    t->syscall_eip = regs->eip;
+    t->syscall_active = 1;
+    t->ptrace_orig_eax = (uint32_t)num;
+
+    if (t->ptrace_traced)
+        ptrace_syscall_entry(t, regs);
+
+    if (t->ptrace_traced && t->ptrace_syscall_trace)
+        t->ptrace_syscall_phase = 1;
+    else
+        t->ptrace_syscall_phase = 0;
+
+    int n = (int)t->ptrace_orig_eax;
+    int ret;
+    if (n < 0 || n >= 4096) {
+        ret = -ENOSYS;
+    } else {
+        uint32_t a1 = regs->ebx, a2 = regs->ecx, a3 = regs->edx;
+        uint32_t a4 = regs->esi, a5 = regs->edi, a6 = regs->ebp;
+        ret = syscall_dispatch(regs, n, a1, a2, a3, a4, a5, a6);
+    }
+    regs->eax = (uint32_t)ret;
+
+    if (t->ptrace_traced && t->ptrace_syscall_trace &&
+        t->ptrace_syscall_phase == 1) {
+        ptrace_syscall_exit(t, regs);
+        t->ptrace_syscall_phase = 0;
+    }
+    return (int)regs->eax;
 }

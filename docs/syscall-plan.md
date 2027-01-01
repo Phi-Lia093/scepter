@@ -75,7 +75,7 @@ including the old 16-bit UID/stat/signal ABIs.
   `semtimedop_time64`420.
 - AIO `io_setup`245 `io_destroy`246 `io_getevents`247 `io_submit`248
   `io_cancel`249; `keyctl`286-288; `perf_event_open`336; `process_vm_readv`347
-  `process_vm_writev`348; `kcmp`349; `setns`346; `ptrace`26.
+  `process_vm_writev`348; `kcmp`349; `setns`346; `ptrace`26 (implemented in the process row).
 
 ## Phase 4 — process/system/admin and remaining calls
 
@@ -118,8 +118,8 @@ script; commit and push.
 
 - **IPC, synchronization and event notification (in progress):** POSIX mq SIGEV_SIGNAL SI_MESGQ siginfo, mq_getsetattr flag handling, ownership/mode permissions, epoll EPOLLONESHOT/EPOLLET, atomic blocking SysV semop/GETALL/SETALL and SysV message queue byte limits/blocking, metadata/IPC_64 stat/set and permission checks added; AIO deferred/asynchronous submission, pending cancellation, getevents timeout and basic SysV shared memory added; SEM_UNDO edge semantics, keyring graph/permission details, SHM_REMAP/page-lock and futex/notification edge cases remain pending (SETVAL/SETALL undo clearing added).
 
-- **Process lifecycle/threads/scheduling (in progress):** waitid implemented with exit/stop/continue siginfo and WNOHANG/WNOWAIT; wait4 rusage, RUSAGE_CHILDREN accounting, PR_SET_PDEATHSIG delivery, child-subreaper ancestor reparenting and corrected getrusage who mapping and self-only process_vm_readv/writev support added; ptrace, acct, full namespace isolation and remaining process/wait edge semantics are pending.
+- **Process lifecycle/threads/scheduling (in progress):** waitid implemented with exit/stop/continue siginfo and WNOHANG/WNOWAIT; wait4 rusage, RUSAGE_CHILDREN accounting, PR_SET_PDEATHSIG delivery, child-subreaper ancestor reparenting and corrected getrusage who mapping and self-only process_vm_readv/writev support added; ptrace (standard i386 tracing, events, register/memory access), acct, full namespace isolation and remaining process/wait edge semantics are now implemented or pending; hardware debug registers/SYSEMU remain pending.
 
-- **Modules/admin/security/namespaces (in progress):** basic process accounting (acct v2 records), syslog kmsg ring actions, v3/v1 capability state get/set and basic perf_event_open software-clock fds added; ptrace, syslog, quota, full capabilities/namespaces, seccomp/BPF and other admin/security surfaces remain pending.
+- **Modules/admin/security/namespaces (in progress):** basic process accounting (acct v2 records), syslog kmsg ring actions, v3/v1 capability state get/set and basic perf_event_open software-clock fds added; syslog, quota, full capabilities/namespaces, seccomp/BPF and other admin/security surfaces remain pending.
 
 - **Scheduling/limits (in progress):** sched_setscheduler/getscheduler policy and RT priority parameter semantics, parameter validation, priority min/max, non-root nice-lowering, Linux getpriority 20-nice encoding with PGRP/USER aggregation and ioprio storage/validation added; real-time scheduler queues, ioprio, ulimit and remaining accounting details are pending.

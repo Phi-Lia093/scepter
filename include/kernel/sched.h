@@ -242,6 +242,22 @@ typedef struct task_struct {
     int           stop_reported;   /* wait4(WUNTRACED) already reported stop  */
     int           continued;       /* SIGCONT delivered while stopped         */
 
+    /* ---- ptrace state ---- */
+    uint32_t      ptracer_pid;         /* tracer task PID                       */
+    uint32_t      ptrace_orig_eax;     /* orig_eax reported to tracer          */
+    uint32_t      ptrace_options;      /* PTRACE_O_* options                    */
+    uint32_t      ptrace_eventmsg;     /* PTRACE_GETEVENTMSG value              */
+    uint32_t      ptrace_stop_sig;     /* signal/event status of current stop   */
+    uint32_t      ptrace_resume_sig;   /* signal supplied by tracer on resume   */
+    uint32_t      ptrace_stop_kind;    /* PTRACE_STOP_* kind                    */
+    uint32_t      ptrace_saved_ppid;   /* original parent restored on detach    */
+    uint8_t       ptrace_traced;       /* is being traced                       */
+    uint8_t       ptrace_stopped;      /* currently in a ptrace stop            */
+    uint8_t       ptrace_syscall_trace;/* PTRACE_SYSCALL mode active            */
+    uint8_t       ptrace_syscall_phase;/* 0 entry, 1 exit                       */
+    registers_t  *ptrace_regs;         /* stopped task's user register frame    */
+    uint8_t       ptrace_siginfo[128]; /* last stop siginfo for GETSIGINFO      */
+
     /* ---- Interval timers ---- */
     /* ITIMER_REAL    -> SIGALRM   (real elapsed time, all ticks)      */
     uint32_t      itimer_remaining; /* ticks until SIGALRM (0 = off)    */

@@ -3,6 +3,7 @@
  * ============================================================================ */
 
 #include "cpu.h"
+#include "kernel/ptrace.h"
 #include "kernel/sched.h"
 #include "kernel/panic.h"
 #include "kernel/fpu_emu.h"
@@ -282,6 +283,21 @@ void panic_isr(regs_t *r)
         write_cr3(kernel_cr3);
         return;
     }
+
+    /* A debug exception is the architecture-defined single-step trap.
+     * Clear TF in the saved frame so resuming does not re-trap. */
+    if (from_userspace && r->int_no == 1 && current && current->ptrace_traced) {
+        registers_t f;
+        exception_to_registers(r, &f);
+        f.eflags &= ~0x100u;
+        r->eflags &= ~0x100u;
+        ptrace_trap_stop(current, &f);
+        registers_to_exception(r, &f);
+        return;
+    }
+
+    if (from_userspace && r->int_no == 1)
+        r->eflags &= ~0x100u;
 
     /* User-mode hardware exceptions become signals.  The default action
      * (for #UD/#FPE/#GP/...) terminates the task; an installed handler runs
