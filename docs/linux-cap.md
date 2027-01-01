@@ -127,8 +127,8 @@ compatibility layer.
   and tmpfs exist. No ext3/ext4, exFAT, NTFS, F2FS, Btrfs, XFS, NFS, CIFS,
   FUSE, overlayfs or quota support. VFS path semantics are partial:
   `AT_FDCWD`/`AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH` for statx; no
-  openat2/fchmodat2/execveat/renameat2 (except the extension handler where
-  listed); no leases, dnotify, full fcntl command set, ACLs, security labels,
+  openat2/fchmodat2/execveat; the post-baseline renameat2 extension supports
+  RENAME_NOREPLACE (EXCHANGE/WHITEOUT unsupported); no leases, dnotify, full fcntl command set, ACLs, security labels,
   quota, file handles, or inode-backed xattrs. Inotify/fanotify event support
   is a partial subset.
 - **Networking:** IPv4/IPv6 TCP/UDP/raw, ICMP/ICMPv6, ARP/NDP/SLAAC/DHCPv4/

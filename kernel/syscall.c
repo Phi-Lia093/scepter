@@ -2209,8 +2209,19 @@ static int sys_renameat(int olddirfd, const char *user_old,
 static int sys_renameat2(int olddirfd, const char *user_old,
                          int newdirfd, const char *user_new, int flags)
 {
-    if (flags != 0)
+    if (flags & ~0x1)
         return -EINVAL;
+    if (flags == 0)
+        return sys_renameat(olddirfd, user_old, newdirfd, user_new);
+    /* RENAME_NOREPLACE: reject an existing destination before rename. */
+    char oldp[MAX_PATH_LEN], newp[MAX_PATH_LEN];
+    int r = at_path_resolve(olddirfd, user_old, oldp, sizeof(oldp));
+    if (r < 0) return r;
+    r = at_path_resolve(newdirfd, user_new, newp, sizeof(newp));
+    if (r < 0) return r;
+    if (!strcmp(oldp, newp)) return 0;
+    stat_t st;
+    if (fs_stat(newp, &st) == 0) return -EEXIST;
     return sys_renameat(olddirfd, user_old, newdirfd, user_new);
 }
 
