@@ -23,6 +23,7 @@
 #include "kernel/signal.h"
 #include "kernel/sched.h"
 #include "kernel/ptrace.h"
+#include "kernel/pidns.h"
 #include "kernel/process.h"
 #include "kernel/fpu.h"
 #include "cpu.h"
@@ -467,7 +468,7 @@ int sys_kill(int pid, int signum)
     if (signum == 0) {
         /* kill(pid, 0) is an existence check: signal 0 never delivered. */
         if (pid > 0) {
-            task_struct_t *t = find_task_by_pid((uint32_t)pid);
+            task_struct_t *t = pidns_find_tgid(current->pid_ns, pid);
             if (!t)
                 return -ESRCH;
             return kill_permitted(t, signum) ? 0 : -EPERM;
@@ -478,8 +479,8 @@ int sys_kill(int pid, int signum)
         return -EINVAL;
 
     if (pid > 0) {
-        task_struct_t *t = find_task_by_pid((uint32_t)pid);
-        if (!t || (int)t->tgid != pid)
+        task_struct_t *t = pidns_find_tgid(current->pid_ns, pid);
+        if (!t)
             return -ESRCH;
         if (!kill_permitted(t, signum))
             return -EPERM;
@@ -503,6 +504,8 @@ int sys_kill(int pid, int signum)
             task_struct_t *t = list_entry(pos, task_struct_t, task_list);
             if (t->pid == 0 || (int)t->pgid != (int)current->pgid)
                 continue;
+            if (pidns_nr_in(t, current->pid_ns) == 0)
+                continue;
             if (!kill_permitted(t, signum))
                 return -EPERM;
             send_user_signal(t->pid, signum, 0);
@@ -522,6 +525,8 @@ int sys_kill(int pid, int signum)
             task_struct_t *t = list_entry(pos, task_struct_t, task_list);
             if (t->pid == 0 || t->pid == 1)
                 continue;
+            if (pidns_nr_in(t, current->pid_ns) == 0)
+                continue;
             if (current->euid != 0 && !kill_permitted(t, signum))
                 continue;
             send_user_signal(t->pid, signum, 0);
@@ -537,6 +542,8 @@ int sys_kill(int pid, int signum)
         list_for_each(pos, tl) {
             task_struct_t *t = list_entry(pos, task_struct_t, task_list);
             if (t->pid == 0 || (int)t->pgid != -pid)
+                continue;
+            if (pidns_nr_in(t, current->pid_ns) == 0)
                 continue;
             if (!kill_permitted(t, signum))
                 return -EPERM;

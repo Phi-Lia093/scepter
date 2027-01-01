@@ -159,6 +159,11 @@ typedef struct task_struct {
     uint32_t      pid;           /* Linux TID (per-thread)          */
     uint32_t      tgid;          /* thread-group ID (process PID)   */
     uint32_t      ppid;
+    uint32_t      pid_ns;        /* own PID namespace id                  */
+    uint8_t       pid_ns_depth;
+    uint32_t      pid_ns_ids[8]; /* own .. root PID namespace ids          */
+    uint32_t      pid_nrs[8];    /* tid in each namespace                 */
+    uint32_t      tgid_nrs[8];   /* tgid in each namespace                */
     uint32_t      pgid;          /* process group id (0 = none yet)  */
     uint32_t      sid;           /* session id (0 = none yet)        */
     uint32_t      uid;           /* real user id                     */

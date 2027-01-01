@@ -14,6 +14,7 @@
 #include "linux/dirent.h"
 #include "kernel/signal.h"
 #include "kernel/ptrace.h"
+#include "kernel/pidns.h"
 #include "kernel/kmsg.h"
 #include "kernel/event.h"
 #include "kernel/posix_timer.h"
@@ -329,7 +330,7 @@ static int sys_dup3(int oldfd, int newfd, int flags)
  */
 static int sys_getpid(void)
 {
-    return current->tgid ? (int)current->tgid : (int)current->pid;
+    return (int)pidns_tgid_in(current, pidns_own_ns(current));
 }
 
 /**
@@ -338,7 +339,9 @@ static int sys_getpid(void)
  */
 static int sys_getppid(void)
 {
-    return current->ppid;
+    task_struct_t *p = find_task_by_pid(current->ppid);
+    if (!p) return 0;
+    return (int)pidns_nr_in(p, current->pid_ns);
 }
 
 /**
@@ -2692,7 +2695,7 @@ int sys_tkill(int tid, int sig)
 {
     if (sig < 0 || sig >= NSIG)
         return -EINVAL;
-    task_struct_t *t = find_task_by_pid((uint32_t)tid);
+    task_struct_t *t = pidns_find_tid(current->pid_ns, tid);
     if (!t || t->state == TASK_ZOMBIE || !t->sighand)
         return -ESRCH;
     if (current->euid != 0 && current->euid != t->uid &&
@@ -2700,22 +2703,23 @@ int sys_tkill(int tid, int sig)
         return -EPERM;
     if (sig == 0)
         return 0;
-    return send_user_signal((uint32_t)tid, sig, -6) < 0 ? -ESRCH : 0; /* SI_TKILL */
+    return send_user_signal(t->pid, sig, -6) < 0 ? -ESRCH : 0; /* SI_TKILL */
 }
 
 int sys_tgkill(int tgid, int tid, int sig)
 {
     if (tgid <= 0 || tid <= 0 || sig < 0 || sig >= NSIG)
         return -EINVAL;
-    task_struct_t *t = find_task_by_pid((uint32_t)tid);
-    if (!t || (int)t->tgid != tgid || t->state == TASK_ZOMBIE || !t->sighand)
+    task_struct_t *t = pidns_find_tid(current->pid_ns, tid);
+    if (!t || (int)pidns_tgid_in(t, current->pid_ns) != tgid ||
+        t->state == TASK_ZOMBIE || !t->sighand)
         return -ESRCH;
     if (current->euid != 0 && current->euid != t->uid &&
         current->uid != t->uid)
         return -EPERM;
     if (sig == 0)
         return 0;
-    return send_user_signal((uint32_t)tid, sig, -6) < 0 ? -ESRCH : 0; /* SI_TKILL */
+    return send_user_signal(t->pid, sig, -6) < 0 ? -ESRCH : 0; /* SI_TKILL */
 }
 
 int sys_rseq(void *rseq, uint32_t len, int flags, uint32_t sig)
@@ -5004,7 +5008,7 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
             return sys_getpid();
 
         case SYS_GETTID:
-            return (int)current->pid;
+            return (int)pidns_nr_in(current, current->pid_ns);
 
         case SYS_FUTEX:
             return sys_futex((uint32_t *)arg1, (int)arg2, (uint32_t)arg3,

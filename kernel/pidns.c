@@ -1,0 +1,215 @@
+/* ============================================================================
+ * PID namespace translation
+ *
+ * Every task stores its PID/TGID number in its own PID namespace and in each
+ * ancestor namespace (up to PID_NS_MAX_DEPTH).  The global task->pid/tgid
+ * remains the root-namespace number, so existing scheduler/ID machinery keeps
+ * working; user-visible APIs translate through these tables.
+ * ============================================================================ */
+
+#include "kernel/pidns.h"
+#include "kernel/sched.h"
+#include "kernel/process.h"
+#include "lib/string.h"
+
+#define PIDNS_MAX 64
+#define PIDNS_MAX_DEPTH 8
+
+typedef struct {
+    uint32_t id;
+    uint32_t parent;
+    uint32_t next_nr;
+    int used;
+} pidns_entry_t;
+
+static pidns_entry_t pidns_table[PIDNS_MAX];
+static uint32_t next_pidns_id = 0x51000001u;
+static uint32_t root_pidns_id;
+
+uint32_t pidns_root_id(void)
+{
+    if (!root_pidns_id) {
+        root_pidns_id = next_pidns_id++;
+        pidns_table[0].used = 1;
+        pidns_table[0].id = root_pidns_id;
+        pidns_table[0].parent = 0;
+        pidns_table[0].next_nr = 1;
+    }
+    return root_pidns_id;
+}
+
+uint32_t pidns_create(uint32_t parent_ns)
+{
+    pidns_root_id();
+    for (int i = 0; i < PIDNS_MAX; i++) {
+        if (!pidns_table[i].used) {
+            pidns_table[i].used = 1;
+            pidns_table[i].id = next_pidns_id++;
+            pidns_table[i].parent = parent_ns;
+            pidns_table[i].next_nr = 1;
+            return pidns_table[i].id;
+        }
+    }
+    return 0;
+}
+
+static uint32_t pidns_parent(uint32_t ns)
+{
+    for (int i = 0; i < PIDNS_MAX; i++)
+        if (pidns_table[i].used && pidns_table[i].id == ns)
+            return pidns_table[i].parent;
+    return 0;
+}
+
+int pidns_is_ancestor(uint32_t anc_ns, uint32_t ns)
+{
+    uint32_t root = pidns_root_id();
+    if (anc_ns == root) return 1;
+    for (int depth = 0; depth < 128; depth++) {
+        if (ns == anc_ns) return 1;
+        if (ns == root || ns == 0) return 0;
+        uint32_t p = pidns_parent(ns);
+        if (!p || p == ns) return 0;
+        ns = p;
+    }
+    return 0;
+}
+
+static uint32_t pidns_alloc_nr(uint32_t ns)
+{
+    for (int i = 0; i < PIDNS_MAX; i++) {
+        if (pidns_table[i].used && pidns_table[i].id == ns)
+            return pidns_table[i].next_nr++;
+    }
+    return 1;
+}
+
+void pidns_init_task(task_struct_t *t)
+{
+    uint32_t root = pidns_root_id();
+    t->pid_ns = root;
+    t->pid_ns_depth = 1;
+    t->pid_ns_ids[0] = root;
+    t->pid_nrs[0] = t->pid;
+    t->tgid_nrs[0] = t->tgid ? t->tgid : t->pid;
+}
+
+static int build_ns_chain(uint32_t own_ns, uint32_t out_ids[PIDNS_MAX_DEPTH])
+{
+    uint32_t root = pidns_root_id();
+    int d = 0;
+    uint32_t ns = own_ns;
+    if (ns == 0) ns = root;
+    while (d < PIDNS_MAX_DEPTH) {
+        out_ids[d++] = ns;
+        if (ns == root) break;
+        uint32_t p = pidns_parent(ns);
+        if (!p || p == ns) {
+            if (d < PIDNS_MAX_DEPTH) out_ids[d++] = root;
+            break;
+        }
+        ns = p;
+    }
+    return d;
+}
+
+void pidns_init_child(task_struct_t *child, task_struct_t *parent,
+                      uint32_t clone_flags)
+{
+    uint32_t root = pidns_root_id();
+    uint32_t cns = (child->ns && child->ns->pid_ns) ? child->ns->pid_ns : root;
+    uint32_t ids[PIDNS_MAX_DEPTH];
+    int d;
+
+    if (cns == parent->pid_ns && parent->pid_ns_depth > 0) {
+        d = parent->pid_ns_depth;
+        for (int i = 0; i < d && i < PIDNS_MAX_DEPTH; i++)
+            ids[i] = parent->pid_ns_ids[i];
+    } else {
+        d = build_ns_chain(cns, ids);
+    }
+    if (d > PIDNS_MAX_DEPTH) d = PIDNS_MAX_DEPTH;
+    if (d <= 0) { ids[0] = root; d = 1; }
+
+    child->pid_ns = cns;
+    child->pid_ns_depth = (uint8_t)d;
+    for (int i = 0; i < d; i++) {
+        child->pid_ns_ids[i] = ids[i];
+        if (ids[i] == root)
+            child->pid_nrs[i] = child->pid;
+        else
+            child->pid_nrs[i] = pidns_alloc_nr(ids[i]);
+        if (clone_flags & CLONE_THREAD) {
+            uint32_t tg = pidns_tgid_in(parent, ids[i]);
+            child->tgid_nrs[i] = tg ? tg : child->pid_nrs[i];
+        } else {
+            child->tgid_nrs[i] = child->pid_nrs[i];
+        }
+    }
+    for (int i = d; i < PIDNS_MAX_DEPTH; i++) {
+        child->pid_ns_ids[i] = 0;
+        child->pid_nrs[i] = 0;
+        child->tgid_nrs[i] = 0;
+    }
+}
+
+uint32_t pidns_nr_in(task_struct_t *t, uint32_t ns)
+{
+    if (!t) return 0;
+    uint32_t root = pidns_root_id();
+    if (ns == root) return t->pid;
+    for (int i = 0; i < t->pid_ns_depth && i < PIDNS_MAX_DEPTH; i++)
+        if (t->pid_ns_ids[i] == ns)
+            return t->pid_nrs[i];
+    return 0;
+}
+
+uint32_t pidns_tgid_in(task_struct_t *t, uint32_t ns)
+{
+    if (!t) return 0;
+    uint32_t root = pidns_root_id();
+    if (ns == root) return t->tgid ? t->tgid : t->pid;
+    for (int i = 0; i < t->pid_ns_depth && i < PIDNS_MAX_DEPTH; i++)
+        if (t->pid_ns_ids[i] == ns)
+            return t->tgid_nrs[i];
+    return 0;
+}
+
+uint32_t pidns_own_ns(task_struct_t *t)
+{
+    if (!t) return 0;
+    return t->pid_ns ? t->pid_ns : pidns_root_id();
+}
+
+task_struct_t *pidns_find_tgid(uint32_t ns, int pid)
+{
+    if (pid <= 0) return NULL;
+    uint32_t root = pidns_root_id();
+    if (ns == root) {
+        task_struct_t *t = find_task_by_pid((uint32_t)pid);
+        if (t && t->tgid == (uint32_t)pid) return t;
+        return NULL;
+    }
+    list_head_t *pos, *tl = task_list_head();
+    list_for_each(pos, tl) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if (t->pid != 0 && t->pid == t->tgid &&
+            pidns_tgid_in(t, ns) == (uint32_t)pid)
+            return t;
+    }
+    return NULL;
+}
+
+task_struct_t *pidns_find_tid(uint32_t ns, int tid)
+{
+    if (tid <= 0) return NULL;
+    uint32_t root = pidns_root_id();
+    if (ns == root) return find_task_by_pid((uint32_t)tid);
+    list_head_t *pos, *tl = task_list_head();
+    list_for_each(pos, tl) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if (t->pid != 0 && pidns_nr_in(t, ns) == (uint32_t)tid)
+            return t;
+    }
+    return NULL;
+}

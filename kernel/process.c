@@ -5,6 +5,7 @@
 #include "kernel/process.h"
 #include "kernel/sysvipc.h"
 #include "kernel/ptrace.h"
+#include "kernel/pidns.h"
 #include "kernel/syscall.h"
 #include "kernel/sched.h"
 #include "kernel/exec.h"
@@ -173,7 +174,7 @@ static void do_exit_common(int status, int group)
             else { cstat = (cst >> 8) & 0xff; ccode = 1; }
             si.si_signo = SIGCHLD; si.si_errno = 0; si.si_code = ccode;
             uint32_t *fx = (uint32_t *)si._sifields;
-            fx[0] = task->pid; fx[1] = task->uid; fx[2] = (uint32_t)cstat;
+            fx[0] = pidns_tgid_in(task, pidns_own_ns(parent)); fx[1] = task->uid; fx[2] = (uint32_t)cstat;
             fx[3] = task->uticks; fx[4] = task->sticks;
             (void)send_signal_info(parent->pid, SIGCHLD, &si);
             wake_up(&parent->wait);
@@ -441,11 +442,12 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
     
     /* Add child to scheduler */
     child->state = TASK_READY;
+    pidns_init_child(child, parent, flags);
     add_task(child);
     ptrace_fork_event(parent, child, flags, regs);
     
-    /* Return child PID to parent */
-    return (int)child->pid;
+    /* Return child PID as visible in the parent's PID namespace. */
+    return (int)pidns_tgid_in(child, pidns_own_ns(parent));
 }
 
 /* Create a real CLONE_VM|CLONE_SIGHAND|CLONE_THREAD task.  The new task
@@ -609,18 +611,19 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     }
 
     if ((flags & CLONE_PARENT_SETTID) && ptid) {
-        uint32_t tid = child->pid;
+        uint32_t tid = pidns_nr_in(child, pidns_own_ns(parent));
         copy_to_user((void *)ptid, &tid, sizeof(tid));
     }
     if ((flags & CLONE_CHILD_SETTID) && ctid) {
-        uint32_t tid = child->pid;
+        uint32_t tid = pidns_nr_in(child, child->pid_ns);
         copy_to_user((void *)ctid, &tid, sizeof(tid));
     }
 
     child->state = TASK_READY;
+    pidns_init_child(child, parent, flags);
     add_task(child);
     ptrace_fork_event(parent, child, flags, regs);
-    return (int)child->pid;
+    return (int)pidns_tgid_in(child, pidns_own_ns(parent));
 }
 
 int sys_fork(registers_t *regs)
@@ -762,7 +765,8 @@ int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
     list_for_each_safe(pos, tmp, &parent->children) {
         task_struct_t *child = list_entry(pos, task_struct_t, sibling);
 
-        if (pid > 0 && child->pid != (uint32_t)pid)
+        int child_pid_ns = (int)pidns_tgid_in(child, pidns_own_ns(parent));
+        if (pid > 0 && child_pid_ns != pid)
             continue;   /* not the requested child */
         if (pid == 0 && child->pgid != parent->pgid)
             continue;   /* not in the caller's process group */
@@ -771,7 +775,7 @@ int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
 
         if (child->state == TASK_ZOMBIE) {
             /* Found a matching zombie! */
-            int cpid = (int)child->pid;
+            int cpid = child_pid_ns;
             int status = child->exit_code;
 
             /* Return status and rusage to user if requested */
@@ -810,7 +814,7 @@ int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
                         return -EFAULT;
                 }
                 child->stop_reported = 1;
-                return (int)child->pid;
+                return child_pid_ns;
             }
             found_live_child = 1;
             continue;
@@ -867,12 +871,13 @@ int sys_waitid(int which, int pid, void *uinfo, int options, void *rusage)
         list_head_t *pos, *tmp;
         list_for_each_safe(pos, tmp, &parent->children) {
             task_struct_t *child = list_entry(pos, task_struct_t, sibling);
-            if (which == 1 && child->pid != (uint32_t)pid) continue;
+            int child_pid_ns = (int)pidns_tgid_in(child, pidns_own_ns(parent));
+            if (which == 1 && child_pid_ns != pid) continue;
             if (which == 2 && child->pgid != (uint32_t)pid) continue;
 
             unsigned char info[128];
             memset(info, 0, sizeof(info));
-            int signo = SIGCHLD, err = 0, code = 0, cpid = (int)child->pid;
+            int signo = SIGCHLD, err = 0, code = 0, cpid = child_pid_ns;
             uint32_t cuid = child->uid; int status = 0;
 
             if (child->state == TASK_ZOMBIE && (options & WEXITED)) {
