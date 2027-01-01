@@ -8,6 +8,30 @@
 
 struct task_struct;
 
+/* clone(2) flags (Linux i386 UAPI values). */
+#ifndef CLONE_VM
+#define CLONE_VM          0x00000100
+#define CLONE_FS          0x00000200
+#define CLONE_FILES       0x00000400
+#define CLONE_SIGHAND     0x00000800
+#define CLONE_VFORK       0x00004000
+#define CLONE_PARENT      0x00008000
+#define CLONE_THREAD      0x00010000
+#define CLONE_NEWNS       0x00020000
+#define CLONE_SYSVSEM     0x00040000
+#define CLONE_SETTLS      0x00080000
+#define CLONE_PARENT_SETTID 0x00100000
+#define CLONE_CHILD_CLEARTID 0x00200000
+#define CLONE_DETACHED    0x00400000
+#define CLONE_CHILD_SETTID 0x01000000
+#define CLONE_NEWUTS      0x04000000
+#define CLONE_NEWIPC      0x08000000
+#define CLONE_NEWUSER     0x10000000
+#define CLONE_NEWPID      0x20000000
+#define CLONE_NEWNET      0x40000000
+#endif
+
+
 /* =========================================================================
  * Executable argument/environment copying
  *
@@ -65,6 +89,11 @@ int setup_initial_stack(void *stack_pages, uintptr_t stack_vaddr,
  * This function never returns.
  */
 void sys_exit(int status) __attribute__((noreturn));
+int sys_futex(uint32_t *uaddr, int op, uint32_t val, void *timeout,
+              uint32_t *uaddr2, uint32_t val3);
+int sys_set_robust_list(uintptr_t head, size_t len);
+int sys_get_robust_list(int pid, void *head_ptr, void *len_ptr);
+void futex_wake_all(void);
 
 /**
  * do_exit - Terminate the current process (shared core for sys_exit and
@@ -72,6 +101,7 @@ void sys_exit(int status) __attribute__((noreturn));
  * @param status Exit status code
  */
 void do_exit(int status) __attribute__((noreturn));
+void do_thread_exit(int status) __attribute__((noreturn));
 
 /**
  * sys_fork - Create a copy of the current process

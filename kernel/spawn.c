@@ -129,10 +129,10 @@ int spawn_init(const char *path)
     fs_close(fd);
     
     /* Update memory regions */
-    task->mm.code_start = img.code_start;
-    task->mm.code_end   = img.code_end;
-    task->mm.brk_start  = img.brk_start;
-    task->mm.brk_end    = img.brk_start;
+    task->mm->code_start = img.code_start;
+    task->mm->code_end   = img.code_end;
+    task->mm->brk_start  = img.brk_start;
+    task->mm->brk_end    = img.brk_start;
     
     /* Allocate two independent lowmem stack pages and a contiguous
      * temporary buffer used to build the initial user stack image. */
@@ -217,7 +217,7 @@ int spawn_init(const char *path)
      * load_binary(); here we only add the stack VMA. */
     
     /* Create stack VMA (read + write + grows down) */
-    vma_t *stack_vma = vma_create(task->mm.stack_start, task->mm.stack_end,
+    vma_t *stack_vma = vma_create(task->mm->stack_start, task->mm->stack_end,
                                    VM_READ | VM_WRITE | VM_GROWSDOWN, VMA_STACK);
     if (stack_vma) {
         vma_insert(task, stack_vma);

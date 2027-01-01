@@ -65,6 +65,7 @@ typedef struct mm_struct {
     uint32_t mlock_future;      /* MCL_FUTURE: new mappings are VM_LOCKED */
     uint64_t total_vm;          /* total mapped bytes (RLIMIT_AS accounting) */
     uint64_t locked_vm;         /* bytes charged to RLIMIT_MEMLOCK */
+    uint32_t refcount;          /* shared by CLONE_VM threads */
 } mm_struct_t;
 
 /* =========================================================================
@@ -98,7 +99,8 @@ typedef struct mm_struct {
 
 typedef struct task_struct {
     /* ---- Process Identity ---- */
-    uint32_t      pid;
+    uint32_t      pid;           /* Linux TID (per-thread)          */
+    uint32_t      tgid;          /* thread-group ID (process PID)   */
     uint32_t      ppid;
     uint32_t      pgid;          /* process group id (0 = none yet)  */
     uint32_t      sid;           /* session id (0 = none yet)        */
@@ -144,7 +146,7 @@ typedef struct task_struct {
     uint8_t fpu_state[512] __attribute__((aligned(16)));
     
     /* ---- Memory Management (EMBEDDED!) ---- */
-    mm_struct_t   mm;            /* Page directory + tables + regions */
+    mm_struct_t  *mm;            /* Shared page tables + regions (CLONE_VM) */
     uintptr_t kernel_stack;  /* Kernel stack base (direct-mapped) */
     uintptr_t kernel_stack_guard; /* Unmapped page just below kernel_stack */
     
@@ -156,6 +158,9 @@ typedef struct task_struct {
     
     /* ---- Exit Status ---- */
     int           exit_code;
+    int           thread_reap;      /* non-leader zombie ready for cleanup */
+    uintptr_t     robust_list;      /* set_robust_list() head */
+    size_t        robust_len;
 
     /* ---- Signals ---- */
     uint32_t      pending;            /* pending signal mask (bit i = signal i) */
@@ -247,6 +252,8 @@ task_struct_t *alloc_task(void);
  * Free a task structure
  */
 void free_task(task_struct_t *task);
+void mm_get_task(task_struct_t *task);
+void mm_put_task(task_struct_t *task);
 
 /**
  * Initialize memory management for a task

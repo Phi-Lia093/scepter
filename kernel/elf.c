@@ -123,7 +123,7 @@ static int elf_load_common(struct task_struct *task, int fd,
             total += (uint64_t)(regions[r].hi - regions[r].lo);
         if (total > (48ULL << 20) ||
             (task->rlimit_cur[RLIMIT_AS] != RLIM_INFINITY &&
-             total + task->mm.total_vm > task->rlimit_cur[RLIMIT_AS])) {
+             total + task->mm->total_vm > task->rlimit_cur[RLIMIT_AS])) {
             kfree(regions);
             return -ENOMEM;
         }

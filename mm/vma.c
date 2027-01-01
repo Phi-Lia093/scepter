@@ -71,7 +71,7 @@ vma_t *vma_find(task_struct_t *task, uint32_t addr)
     if (!task) return NULL;
     
     list_head_t *pos;
-    list_for_each(pos, &task->mm.vma_list) {
+    list_for_each(pos, &task->mm->vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
         
         /* For stack VMAs with VM_GROWSDOWN, check if address is below start
@@ -126,7 +126,7 @@ void vma_insert(task_struct_t *task, vma_t *vma)
     
     /* Insert VMA sorted by start address */
     list_head_t *pos;
-    list_for_each(pos, &task->mm.vma_list) {
+    list_for_each(pos, &task->mm->vma_list) {
         vma_t *existing = list_entry(pos, vma_t, list);
         if (vma->vm_start < existing->vm_start) {
             list_add_tail(&vma->list, pos);
@@ -135,7 +135,7 @@ void vma_insert(task_struct_t *task, vma_t *vma)
     }
     
     /* Add at end if no earlier position found */
-    list_add_tail(&vma->list, &task->mm.vma_list);
+    list_add_tail(&vma->list, &task->mm->vma_list);
 }
 
 void vma_remove(task_struct_t *task, vma_t *vma)
@@ -150,7 +150,7 @@ int vma_overlaps(task_struct_t *task, uint32_t start, uint32_t end)
     if (!task) return 0;
     
     list_head_t *pos;
-    list_for_each(pos, &task->mm.vma_list) {
+    list_for_each(pos, &task->mm->vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
         
         /* Check for overlap: [start, end) overlaps [vma_start, vma_end) */
@@ -198,12 +198,12 @@ uint32_t vma_find_free_region(task_struct_t *task, uint32_t length, uint32_t hin
     length = PAGE_ALIGN(length);
     
     /* Start search at mmap_base or hint */
-    uint32_t search_start = hint ? PAGE_ALIGN(hint) : task->mm.mmap_base;
-    uint32_t search_end = task->mm.mmap_end;
+    uint32_t search_start = hint ? PAGE_ALIGN(hint) : task->mm->mmap_base;
+    uint32_t search_end = task->mm->mmap_end;
     
     /* If hint provided, validate it's in mmap region */
-    if (hint && (hint < task->mm.mmap_base || hint >= task->mm.mmap_end)) {
-        search_start = task->mm.mmap_base;
+    if (hint && (hint < task->mm->mmap_base || hint >= task->mm->mmap_end)) {
+        search_start = task->mm->mmap_base;
     }
     
     /* Simple linear search for free region */
@@ -234,7 +234,7 @@ void vma_dump(task_struct_t *task)
     
     list_head_t *pos;
     int count = 0;
-    list_for_each(pos, &task->mm.vma_list) {
+    list_for_each(pos, &task->mm->vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
         
         const char *type_str;
@@ -273,7 +273,7 @@ void mm_writeback_shared(task_struct_t *task)
         return;
 
     list_head_t *pos;
-    list_for_each(pos, &task->mm.vma_list) {
+    list_for_each(pos, &task->mm->vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
 
         if (vma->vm_type != VMA_MMAP || !vma->vm_file || !vma->vm_shared)

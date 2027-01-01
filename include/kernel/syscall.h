@@ -326,6 +326,27 @@ typedef struct timeval {
     int32_t tv_usec;   /* microseconds     */
 } timeval_t;
 
+
+/* ---- Thread/futex UAPI additions ---- */
+#ifndef SYS_GETTID
+#define SYS_GETTID   224
+#endif
+#ifndef SYS_FUTEX
+#define SYS_FUTEX    240
+#endif
+#ifndef SYS_SCHED_SETAFFINITY
+#define SYS_SCHED_SETAFFINITY 241
+#endif
+#ifndef SYS_SCHED_GETAFFINITY
+#define SYS_SCHED_GETAFFINITY 242
+#endif
+#ifndef SYS_SET_ROBUST_LIST
+#define SYS_SET_ROBUST_LIST 311
+#endif
+#ifndef SYS_GET_ROBUST_LIST
+#define SYS_GET_ROBUST_LIST 312
+#endif
+
 /* =========================================================================
  * utsname (system identification)
  * ========================================================================= */

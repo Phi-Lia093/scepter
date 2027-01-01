@@ -381,7 +381,7 @@ int swap_reclaim_one_page(void)
     if (!page)
         return 0;
 
-    list_for_each(pos, &task->mm.vma_list) {
+    list_for_each(pos, &task->mm->vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
         if (vma->vm_type != VMA_MMAP || vma->vm_shared ||
             (vma->vm_flags & (VM_IO | VM_LOCKED | VM_SHARED)))

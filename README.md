@@ -13,8 +13,9 @@ The current ABI, CPU, boot and hardware plan is in
 [docs/roadmap.md](docs/roadmap.md).  Current implementation references:
 [driver/CPU/memory reference](docs/drivers.md),
 [syscall reference](docs/syscalls.md),
-[Linux UAPI support on x86](docs/linux-cap.md) and the
-[networking chapter](docs/net.md).
+[Linux UAPI support on x86](docs/linux-cap.md), the
+[networking chapter](docs/net.md) and the
+[threading chapter](docs/threads.md).
 
 ## Requirements
 

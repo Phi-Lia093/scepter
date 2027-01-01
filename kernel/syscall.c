@@ -320,7 +320,7 @@ static int sys_dup3(int oldfd, int newfd, int flags)
  */
 static int sys_getpid(void)
 {
-    return current->pid;
+    return current->tgid ? (int)current->tgid : (int)current->pid;
 }
 
 /**
@@ -567,16 +567,16 @@ static int sys_brk(uint32_t addr)
     
     /* Query current brk */
     if (addr == 0) {
-        return (int)task->mm.brk_end;
+        return (int)task->mm->brk_end;
     }
     
     /* Validate address is in heap region */
-    if (addr < task->mm.brk_start) {
+    if (addr < task->mm->brk_start) {
         return -ENOMEM;
     }
     
     /* Don't allow heap to grow into mmap region */
-    if (addr >= task->mm.mmap_base) {
+    if (addr >= task->mm->mmap_base) {
         return -ENOMEM;
     }
     
@@ -588,7 +588,7 @@ static int sys_brk(uint32_t addr)
     /* Find or create heap VMA */
     vma_t *heap_vma = NULL;
     list_head_t *pos;
-    list_for_each(pos, &task->mm.vma_list) {
+    list_for_each(pos, &task->mm->vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
         if (vma->vm_type == VMA_HEAP) {
             heap_vma = vma;
@@ -598,9 +598,9 @@ static int sys_brk(uint32_t addr)
     
     /* Create heap VMA if it doesn't exist */
     if (!heap_vma) {
-        heap_vma = vma_create(task->mm.brk_start, addr,
+        heap_vma = vma_create(task->mm->brk_start, addr,
                               VM_READ | VM_WRITE |
-                              (task->mm.mlock_future ? VM_LOCKED : 0),
+                              (task->mm->mlock_future ? VM_LOCKED : 0),
                               VMA_HEAP);
         if (!heap_vma) {
             return -ENOMEM;
@@ -611,12 +611,12 @@ static int sys_brk(uint32_t addr)
         if (vma_expand(heap_vma, addr) < 0) {
             return -ENOMEM;
         }
-        if (task->mm.mlock_future)
+        if (task->mm->mlock_future)
             heap_vma->vm_flags |= VM_LOCKED;
     }
     
     /* Update brk_end */
-    task->mm.brk_end = addr;
+    task->mm->brk_end = addr;
     
     /* Pages will be allocated on-demand via page fault handler */
     
@@ -642,7 +642,7 @@ static int mm_unmap_range(task_struct_t *task, uint32_t start, uint32_t end)
     for (;;) {
         vma_t *vma = NULL;
         list_head_t *pos;
-        list_for_each(pos, &task->mm.vma_list) {
+        list_for_each(pos, &task->mm->vma_list) {
             vma_t *v = list_entry(pos, vma_t, list);
             if (v->vm_end > start && v->vm_start < end) {
                 vma = v;
@@ -746,7 +746,7 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
 
     /* Enforce RLIMIT_AS: existing mapped bytes plus this mapping. */
     if (task->rlimit_cur[RLIMIT_AS] != RLIM_INFINITY) {
-        uint64_t total = page_len + task->mm.total_vm;
+        uint64_t total = page_len + task->mm->total_vm;
         if (total > task->rlimit_cur[RLIMIT_AS])
             return -ENOMEM;
     }
@@ -824,7 +824,7 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
 
     vma_insert(task, vma);
 
-    if (task->mm.mlock_future)
+    if (task->mm->mlock_future)
         vma->vm_flags |= VM_LOCKED;
 
     if (flags & LINUX_MAP_LOCKED) {
@@ -838,7 +838,7 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
         vma->vm_flags |= VM_LOCKED;
     }
 
-    task->mm.total_vm += page_len;
+    task->mm->total_vm += page_len;
 
     /* Other pages are allocated on-demand via the page fault handler. */
     return (int)map_addr;
@@ -877,7 +877,7 @@ static int sys_mprotect(uint32_t addr, size_t length, int prot)
      * backing fd to have been opened writable. */
     if (vm_flags & VM_WRITE) {
         list_head_t *pos;
-        list_for_each(pos, &task->mm.vma_list) {
+        list_for_each(pos, &task->mm->vma_list) {
             vma_t *v = list_entry(pos, vma_t, list);
             if (v->vm_end <= start || v->vm_start >= end)
                 continue;
@@ -2645,15 +2645,32 @@ int sys_exit_group(int status)
 
 int sys_tkill(int tid, int sig)
 {
-    /* No threads yet: a tid is a pid. */
-    return sys_kill(tid, sig);
+    if (sig < 0 || sig >= NSIG)
+        return -EINVAL;
+    task_struct_t *t = find_task_by_pid((uint32_t)tid);
+    if (!t)
+        return -ESRCH;
+    if (current->euid != 0 && current->euid != t->uid &&
+        current->uid != t->uid)
+        return -EPERM;
+    if (sig == 0)
+        return 0;
+    return send_signal((uint32_t)tid, sig) < 0 ? -ESRCH : 0;
 }
 
 int sys_tgkill(int tgid, int tid, int sig)
 {
-    if (tgid != tid)
-        return -EINVAL;   /* no threads yet: tgid must equal tid */
-    return sys_kill(tid, sig);
+    if (tgid <= 0 || tid <= 0 || sig < 0 || sig >= NSIG)
+        return -EINVAL;
+    task_struct_t *t = find_task_by_pid((uint32_t)tid);
+    if (!t || (int)t->tgid != tgid)
+        return -ESRCH;
+    if (current->euid != 0 && current->euid != t->uid &&
+        current->uid != t->uid)
+        return -EPERM;
+    if (sig == 0)
+        return 0;
+    return send_signal((uint32_t)tid, sig) < 0 ? -ESRCH : 0;
 }
 
 int sys_set_tid_address(void *cleartid_ptr)
@@ -2662,6 +2679,77 @@ int sys_set_tid_address(void *cleartid_ptr)
         return -EFAULT;
     current->cleartid = (uintptr_t)cleartid_ptr;
     return (int)current->pid;
+}
+
+int sys_set_robust_list(uintptr_t head, size_t len)
+{
+    if (head && !valid_user_pointer((void *)head, sizeof(uintptr_t)))
+        return -EFAULT;
+    if (len > 4096)
+        return -EINVAL;
+    current->robust_list = head;
+    current->robust_len = len;
+    return 0;
+}
+
+int sys_get_robust_list(int pid, void *head_ptr, void *len_ptr)
+{
+    task_struct_t *t = current;
+    if (pid > 0) {
+        t = find_task_by_pid((uint32_t)pid);
+        if (!t)
+            return -ESRCH;
+    } else if (pid < 0) {
+        return -EINVAL;
+    }
+    if (!head_ptr || !len_ptr)
+        return -EFAULT;
+    uintptr_t head = t->robust_list;
+    size_t len = t->robust_len;
+    if (copy_to_user(head_ptr, &head, sizeof(head)) < 0 ||
+        copy_to_user(len_ptr, &len, sizeof(len)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+static int sys_sched_setaffinity(int pid, uint32_t len, void *mask)
+{
+    task_struct_t *t = current;
+    if (pid > 0) {
+        t = find_task_by_pid((uint32_t)pid);
+        if (!t)
+            return -ESRCH;
+    } else if (pid < 0) {
+        return -EINVAL;
+    }
+    if (len < sizeof(uint32_t) || !mask ||
+        !valid_user_pointer(mask, sizeof(uint32_t)))
+        return -EINVAL;
+    uint32_t bits = 0;
+    if (copy_from_user(&bits, mask, sizeof(bits)) < 0)
+        return -EFAULT;
+    if (!bits)
+        return -EINVAL;
+    return 0;                       /* single CPU: affinity is always CPU 0 */
+}
+
+static int sys_sched_getaffinity(int pid, uint32_t len, void *mask)
+{
+    task_struct_t *t = current;
+    if (pid > 0) {
+        t = find_task_by_pid((uint32_t)pid);
+        if (!t)
+            return -ESRCH;
+    } else if (pid < 0) {
+        return -EINVAL;
+    }
+    (void)t;
+    if (len < sizeof(uint32_t) || !mask)
+        return -EINVAL;
+    uint32_t bits = 1;
+    if (copy_to_user(mask, &bits, sizeof(bits)) < 0)
+        return -EFAULT;
+    return 0;
 }
 
 /* prctl - only PR_SET_NAME / PR_GET_NAME are supported. */
@@ -3273,19 +3361,19 @@ static int mm_lock_vma(task_struct_t *task, vma_t *vma, int lock)
         if (vma->vm_flags & VM_LOCKED)
             return 0;
         if (task->rlimit_cur[RLIMIT_MEMLOCK] != RLIM_INFINITY &&
-            task->mm.locked_vm + bytes > task->rlimit_cur[RLIMIT_MEMLOCK])
+            task->mm->locked_vm + bytes > task->rlimit_cur[RLIMIT_MEMLOCK])
             return -ENOMEM;
         for (uintptr_t p = vma->vm_start; p < vma->vm_end; p += PAGE_SIZE) {
             if (mm_fault_in_page((uint32_t)p) < 0)
                 return -ENOMEM;
         }
         vma->vm_flags |= VM_LOCKED;
-        task->mm.locked_vm += bytes;
+        task->mm->locked_vm += bytes;
     } else {
         if (vma->vm_flags & VM_LOCKED) {
             uint64_t bytes = vma->vm_end - vma->vm_start;
-            task->mm.locked_vm = task->mm.locked_vm >= bytes
-                                     ? task->mm.locked_vm - bytes : 0;
+            task->mm->locked_vm = task->mm->locked_vm >= bytes
+                                     ? task->mm->locked_vm - bytes : 0;
         }
         vma->vm_flags &= ~VM_LOCKED;
     }
@@ -3387,14 +3475,14 @@ int sys_mlockall(int flags)
 
     if (flags & LINUX_MCL_CURRENT) {
         list_head_t *pos;
-        list_for_each(pos, &task->mm.vma_list) {
+        list_for_each(pos, &task->mm->vma_list) {
             vma_t *vma = list_entry(pos, vma_t, list);
             if (mm_lock_vma(task, vma, 1) < 0)
                 return -ENOMEM;
         }
     }
     if (flags & LINUX_MCL_FUTURE)
-        task->mm.mlock_future = 1;
+        task->mm->mlock_future = 1;
     return 0;
 }
 
@@ -3405,11 +3493,11 @@ int sys_munlockall(void)
 
     if (!task)
         return -EINVAL;
-    list_for_each(pos, &task->mm.vma_list) {
+    list_for_each(pos, &task->mm->vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
         vma->vm_flags &= ~VM_LOCKED;
     }
-    task->mm.mlock_future = 0;
+    task->mm->mlock_future = 0;
     return 0;
 }
 
@@ -3572,6 +3660,28 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_GETPID:
             return sys_getpid();
+
+        case SYS_GETTID:
+            return (int)current->pid;
+
+        case SYS_FUTEX:
+            return sys_futex((uint32_t *)arg1, (int)arg2, (uint32_t)arg3,
+                             (void *)arg4, (uint32_t *)arg5, (uint32_t)arg6);
+
+        case SYS_SCHED_SETAFFINITY:
+            return sys_sched_setaffinity((int)arg1, (uint32_t)arg2,
+                                         (void *)arg3);
+
+        case SYS_SCHED_GETAFFINITY:
+            return sys_sched_getaffinity((int)arg1, (uint32_t)arg2,
+                                         (void *)arg3);
+
+        case SYS_SET_ROBUST_LIST:
+            return sys_set_robust_list((uintptr_t)arg1, (size_t)arg2);
+
+        case SYS_GET_ROBUST_LIST:
+            return sys_get_robust_list((int)arg1, (void *)arg2,
+                                       (void *)arg3);
 
         case SYS_MOUNT:
             return sys_mount((const char *)arg1, (const char *)arg2,

@@ -168,7 +168,7 @@ APM BIOS INT 15h calls and ACPI tables above 4 GiB are not supported.
 
 | Subsystem | Present | Material gaps |
 | --- | --- | --- |
-| CPU | 486+ detection (CPUID or AC probe), full basic/extended feature reporting, x87/MMX/SSE/SSE2 state and software x87 emulation, 3-slot TLS, GDT/TSS/IDT with #DF task gate, runtime PAE/legacy paging, NX/PSE/PGE, CR0.WP and SMEP/SMAP; see [cpu.md](cpu.md) | No 386 support, SMP, user threads, AVX/XSAVE support or MTRR write-combining; #AC remains detection-only |
+| CPU | 486+ detection (CPUID or AC probe), full basic/extended feature reporting, x87/MMX/SSE/SSE2 state and software x87 emulation, 3-slot TLS, GDT/TSS/IDT with #DF task gate, runtime PAE/legacy paging, NX/PSE/PGE, CR0.WP and SMEP/SMAP; see [cpu.md](cpu.md) | No 386 support, SMP, AVX/XSAVE support or MTRR write-combining; shared-VM user threads exist but no kernel threads; #AC remains detection-only |
 | Interrupts | PIC, local APIC, I/O APIC, ACPI MADT (incl. x2APIC entries), MSI programming, PCI INTx/PIRQ, ISA IRQ/DMA ownership | No full AML `_PRT`, MSI-X or multi-CPU dispatch |
 | Timers | LAPIC timer (vector 0x70) / HPET timer 1 / PIT scheduler tick priority, PIT mode-2 latchable counter, RTC, HPET/TSC/PIT clocksource, clock_getres, interval timers; see [timer.md](timer.md) | No tickless idle, POSIX timer devices or SMP per-CPU tick distribution |
 | Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap with runtime layout, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, mlock/mlockall, RAM-sized block cache, swapon/swapoff (partition/file swap); see [mem.md](mem.md) | No reclaim shrinkers; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB |
@@ -176,7 +176,7 @@ APM BIOS INT 15h calls and ACPI tables above 4 GiB are not supported.
 | Input | PS/2 keyboard/mouse, serial tty | No USB HID, touchpad or serial mouse |
 | Storage | IDE default (LBA48/LBA28, DMA/PIO), ATAPI CD (DMA, PIO fallback), AHCI unchanged, floppy A/B with media format detection (1.44M/1.2M/720K/360K/320K/180K/160K/2.88M), MBR primary + extended/logical with EBR loopback/bounds safety, GPT (protective MBR, header/entry CRC), media update reprobe ioctl, write-through cache; see [storage.md](storage.md) | No SCSI, USB storage, floppy/CD install boot |
 | Filesystems | ext2, minix3, FAT12/16/32, ISO9660, bootfs, devfs, procfs, tmpfs | No exFAT, ext3 journal, Joliet/Rock Ridge, backup FSInfo, ISO multi-extent |
-| Network | loopback, RTL8139, ARP/ICMP | No socket ABI, TCP/UDP, DHCP, DNS, other NICs |
+| Network | loopback/RTL8139, IPv4/IPv6, ARP/NDP/SLAAC/DHCPv4/DHCPv6, ICMP/UDP/TCP, Linux socket ABI, AF_PACKET/BPF/fanout, NETLINK_ROUTE, HTTPS | No additional NIC drivers; IPv6 forwarding/DAD/IA_PD and full Linux TCP/CC/netlink write surface remain out of scope |
 | Sound | PC speaker | No SB16/AdLib/AC'97/PCM audio |
 | Power | ACPI S1/S5 via evaluated `_Sx`, FADT reset register reboot, power/sleep button, GPE/EC events, batteries (`_BIF`/`_BIX`/`_BST`), AC (`_PSR`), thermal zones (`_TMP`/`_CRT`/`_PSV`/`_HOT`), fans (`_FAN`/`_FST`), `/proc/acpi`, `/proc/acpi_sleep`, ACPI-backed `/dev/apm_bios`; see [acpi.md](acpi.md) | No S3/S4 resume or hibernate; APM is an ACPI compatibility layer, not a BIOS INT 15h driver; no third-party power daemon policy |
 | Laptop/bus | PCI, ACPI battery/AC/thermal/fan devices, Embedded Controller region transport | No CardBus/PCMCIA or docking; EC/GPE paths not exercisable under QEMU (no EC) |

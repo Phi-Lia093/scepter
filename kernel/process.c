@@ -9,6 +9,8 @@
 #include "kernel/tls.h"
 #include "kernel/fpu.h"
 #include "cpu.h"
+#include "gdt.h"
+#include "asm/ldt.h"
 #include "paging.h"
 #include "timer.h"
 #include "mm/mm.h"
@@ -37,9 +39,10 @@
  * its parent via wait().  Called both from the exit() syscall and from the
  * kill-on-fault / default-signal paths.
  */
-void do_exit(int status)
+static void do_exit_common(int status, int group)
 {
     task_struct_t *task = current;
+    int is_leader = (task->pid == task->tgid);
     
     /* Encode the wait status (POSIX layout):
      *   - normal exit(code)          -> (code & 0xff) << 8
@@ -49,6 +52,20 @@ void do_exit(int status)
         task->exit_code = (status - 128) & 0x7f;
     else
         task->exit_code = (status & 0xff) << 8;
+
+    /* exit_group (and fatal-signal/exception teardown) terminates every
+     * thread in the group.  sys_exit() passes group=0 for thread-only exit. */
+    if (group && task->tgid) {
+        list_head_t *gp, *gt;
+        list_for_each_safe(gp, gt, task_list_head()) {
+            task_struct_t *t = list_entry(gp, task_struct_t, task_list);
+            if (t == task || t->pid == 0 || t->tgid != task->tgid)
+                continue;
+            t->exit_code = task->exit_code;
+            t->state = TASK_ZOMBIE;
+            t->thread_reap = (t->pid != t->tgid);
+        }
+    }
 
     /* A session leader exiting hangs up its controlling terminal and sends
      * SIGHUP plus SIGCONT to the foreground process group. */
@@ -63,7 +80,16 @@ void do_exit(int status)
     /* Write back MAP_SHARED file-backed pages while fds are still open. */
     extern void mm_writeback_shared(task_struct_t *task);
     mm_writeback_shared(task);
-    
+
+    /* Clear the thread ID while the address space is still installed.  This
+     * is what CLONE_CHILD_CLEARTID and set_tid_address() waiters observe. */
+    if (task->cleartid) {
+        uint32_t zero = 0;
+        copy_to_user((void *)task->cleartid, &zero, sizeof(zero));
+        extern void futex_wake_all(void);
+        futex_wake_all();
+    }
+
     /* Close all open file descriptors (with proper reference counting) */
     if (!list_empty(&task->files)) {
         list_for_each_safe(pos, tmp, &task->files) {
@@ -75,29 +101,14 @@ void do_exit(int status)
         }
     }
     
-    /* Free user memory (pages, page tables, VMAs) */
-    /* Note: We keep the kernel stack and task_struct for parent to reap */
-    
-    /* Switch to kernel CR3 immediately - we'll map page tables as needed */
+    /* Free user memory when this is the last reference to the address
+     * space.  CLONE_VM siblings keep their shared mm alive. */
     __asm__ volatile("mov %0, %%cr3" : : "r"(kernel_pgdir_phys()));
+    mm_put_task(task);
     
-    /* Free all VMAs and their pages */
-    list_for_each_safe(pos, tmp, &task->mm.vma_list) {
-        vma_t *vma = list_entry(pos, vma_t, list);
-        
-        /* Free all pages mapped in this VMA (walk the page tables) */
-        mmu_free_user_pages(task, vma->vm_start, vma->vm_end);
-        
-        vma_destroy(vma);  /* vma_destroy handles list_del internally */
-    }
-    
-    /* Free the user page tables (also clears the user half of pgdir) */
-    mmu_free_user_tables(task);
-    /* Free the page-directory itself (task teardown). */
-    mmu_free_pgd(task);
-    
-    /* Reparent children to init (PID 1) or auto-reap them */
-    if (!list_empty(&task->children)) {
+    /* Reparent children to init (PID 1) or auto-reap them.  Non-leader
+     * threads never own a child list entry of their own. */
+    if (is_leader && !list_empty(&task->children)) {
         
         list_for_each_safe(pos, tmp, &task->children) {
             task_struct_t *child = list_entry(pos, task_struct_t, sibling);
@@ -123,18 +134,15 @@ void do_exit(int status)
         }
     }
     
-    /* Transition to ZOMBIE state */
+    /* Transition to ZOMBIE state.  Non-leader thread zombies are reaped by
+     * the scheduler's thread-zombie sweep; the group leader remains visible
+     * to its parent for wait4(). */
     task->state = TASK_ZOMBIE;
+    task->thread_reap = (task->pid != task->tgid) ? 1 : 0;
     
-    /* Clear the thread ID if set_tid_address() was called (Linux CLONE_*
-     * semantics; lets userland detect thread death). */
-    if (task->cleartid) {
-        uint32_t zero = 0;
-        copy_to_user((void *)task->cleartid, &zero, sizeof(zero));
-    }
-    
-    /* Wake up parent if it's waiting in wait() and notify it (SIGCHLD). */
-    {
+    /* Wake up parent if it's waiting in wait() and notify it (SIGCHLD).
+     * Thread-only exits do not generate a separate SIGCHLD. */
+    if (is_leader) {
         task_struct_t *parent = find_task_by_pid(task->ppid);
         if (parent && parent != task) {
             send_signal(parent->pid, SIGCHLD);
@@ -149,12 +157,22 @@ void do_exit(int status)
     while(1);
 }
 
+void do_exit(int status)
+{
+    do_exit_common(status, 1);
+}
+
+void do_thread_exit(int status)
+{
+    do_exit_common(status, 0);
+}
+
 /**
  * sys_exit - exit() syscall entry point.
  */
 void sys_exit(int status)
 {
-    do_exit(status);
+    do_thread_exit(status);
 }
 
 /* ============================================================================
@@ -305,7 +323,7 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
     }
     
     /* Duplicate memory: VMAs (metadata) */
-    list_for_each(pos, &parent->mm.vma_list) {
+    list_for_each(pos, &parent->mm->vma_list) {
         vma_t *pvma = list_entry(pos, vma_t, list);
         
         /* Create matching VMA in child */
@@ -332,15 +350,15 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
     }
     
     /* Copy memory region info */
-    child->mm.code_start = parent->mm.code_start;
-    child->mm.code_end = parent->mm.code_end;
-    child->mm.brk_start = parent->mm.brk_start;
-    child->mm.brk_end = parent->mm.brk_end;
-    child->mm.stack_start = parent->mm.stack_start;
-    child->mm.stack_end = parent->mm.stack_end;
-    child->mm.mmap_base = parent->mm.mmap_base;
-    child->mm.mmap_end = parent->mm.mmap_end;
-    child->mm.mlock_future = 0;
+    child->mm->code_start = parent->mm->code_start;
+    child->mm->code_end = parent->mm->code_end;
+    child->mm->brk_start = parent->mm->brk_start;
+    child->mm->brk_end = parent->mm->brk_end;
+    child->mm->stack_start = parent->mm->stack_start;
+    child->mm->stack_end = parent->mm->stack_end;
+    child->mm->mmap_base = parent->mm->mmap_base;
+    child->mm->mmap_end = parent->mm->mmap_end;
+    child->mm->mlock_future = 0;
     
     /* Set up child's kernel stack for first execution.
      * When fork returns, the child should get EAX=0 (return value for
@@ -365,22 +383,171 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
     return (int)child->pid;
 }
 
+/* Create a real CLONE_VM|CLONE_SIGHAND|CLONE_THREAD task.  The new task
+ * shares the parent's mm_struct (and therefore page tables, VMAs and brk/mmap
+ * state) while keeping its own kernel stack, TLS, pending signals and tid. */
+static int thread_clone_common(registers_t *regs, uint32_t flags,
+                               uint32_t child_stack, uint32_t ptid,
+                               uint32_t tls_arg, uint32_t ctid)
+{
+    task_struct_t *parent = current;
+    if (!(flags & CLONE_VM) || !(flags & CLONE_THREAD) ||
+        !(flags & CLONE_SIGHAND))
+        return -EINVAL;
+    if (flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
+                 CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET))
+        return -EINVAL;
+
+    if (parent->rlimit_cur[RLIMIT_NPROC] != RLIM_INFINITY) {
+        unsigned long n = 0;
+        list_head_t *tl = task_list_head(), *lp;
+        list_for_each(lp, tl) {
+            task_struct_t *t = list_entry(lp, task_struct_t, task_list);
+            if (t->pid != 0 && t->uid == parent->uid)
+                n++;
+        }
+        if (n >= parent->rlimit_cur[RLIMIT_NPROC])
+            return -EAGAIN;
+    }
+
+    task_struct_t *child = alloc_task();
+    if (!child)
+        return -ENOMEM;
+
+    /* Drop the fresh empty address space created by alloc_task and attach to
+     * the parent's shared mm. */
+    mm_put_task(child);
+    child->mm = parent->mm;
+    child->mm->refcount++;
+
+    child->tgid = parent->tgid ? parent->tgid : parent->pid;
+    child->ppid = parent->ppid;
+    strncpy(child->name, parent->name, sizeof(child->name));
+    strncpy(child->cwd, parent->cwd, sizeof(child->cwd));
+    strncpy(child->root, parent->root, sizeof(child->root));
+    child->next_fd = parent->next_fd;
+    child->pgid = parent->pgid;
+    child->sid  = parent->sid;
+    child->uid  = parent->uid;
+    child->euid = parent->euid;
+    child->suid = parent->suid;
+    child->gid  = parent->gid;
+    child->egid = parent->egid;
+    child->sgid = parent->sgid;
+    child->fsuid = parent->fsuid;
+    child->fsgid = parent->fsgid;
+    child->ngroups = parent->ngroups;
+    memcpy(child->groups, parent->groups, sizeof(child->groups));
+    child->umask = parent->umask;
+    child->personality = parent->personality;
+    child->no_new_privs = parent->no_new_privs;
+    child->dumpable = parent->dumpable;
+    memcpy(child->rlimit_cur, parent->rlimit_cur, sizeof(child->rlimit_cur));
+    memcpy(child->rlimit_max, parent->rlimit_max, sizeof(child->rlimit_max));
+    memcpy(child->tls, parent->tls, sizeof(child->tls));
+    child->cleartid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
+
+    /* CLONE_SETTLS on i386 supplies a user_desc, not a raw base. */
+    if ((flags & CLONE_SETTLS) && tls_arg) {
+        struct user_desc ud;
+        if (copy_from_user(&ud, (void *)tls_arg, sizeof(ud)) == 0 &&
+            ud.entry_number >= GDT_TLS_FIRST_INDEX &&
+            ud.entry_number < GDT_TLS_FIRST_INDEX + GDT_TLS_SLOTS &&
+            ud.limit <= 0xFFFFFu) {
+            int slot = (int)ud.entry_number - GDT_TLS_FIRST_INDEX;
+            uint32_t limit = ud.limit;
+            child->tls[slot].base = ud.base_addr;
+            child->tls[slot].limit = limit;
+            child->tls[slot].access = 0xF2u;
+            child->tls[slot].gran = (uint8_t)((ud.limit_in_pages ? 0x80u : 0u) |
+                                               (ud.seg_32bit ? 0x40u : 0u) |
+                                               ((limit >> 16) & 0x0Fu));
+            child->tls[slot].valid = true;
+        }
+    }
+
+    fpu_save_task(parent);
+    memcpy(child->fpu_state, parent->fpu_state, sizeof(child->fpu_state));
+    fpu_restore_task(parent);
+    child->priority = parent->priority;
+    child->itimer_remaining = child->itimer_interval = 0;
+    child->vtimer_remaining = child->vtimer_interval = 0;
+    child->ptimer_remaining = child->ptimer_interval = 0;
+    child->uticks = child->sticks = 0;
+
+    memcpy(child->sig_handlers, parent->sig_handlers, sizeof(child->sig_handlers));
+    memcpy(child->sig_hmask,    parent->sig_hmask,    sizeof(child->sig_hmask));
+    memcpy(child->sig_hflags,   parent->sig_hflags,   sizeof(child->sig_hflags));
+    memcpy(child->sig_restorer, parent->sig_restorer, sizeof(child->sig_restorer));
+    child->altstack_sp = parent->altstack_sp;
+    child->altstack_size = parent->altstack_size;
+    child->pending = 0;
+    child->blocked = parent->blocked;
+    child->sigsuspend_active = 0;
+    child->stop_sig = 0;
+    child->stop_reported = 0;
+    child->continued = 0;
+
+    /* Each thread starts with a private fd-entry list sharing the same open
+     * file descriptions.  Reading/writing and file offsets are therefore
+     * shared; closing in one thread only removes that thread's reference. */
+    list_head_t *pos;
+    list_for_each(pos, &parent->files) {
+        fd_entry_t *pfd = list_entry(pos, fd_entry_t, node);
+        fd_entry_t *cfd = (fd_entry_t *)kalloc(sizeof(fd_entry_t));
+        if (!cfd) {
+            free_task(child);
+            return -ENOMEM;
+        }
+        cfd->fd = pfd->fd;
+        cfd->file = pfd->file;
+        cfd->cloexec = pfd->cloexec;
+        INIT_LIST_HEAD(&cfd->node);
+        if (cfd->file)
+            cfd->file->refcount++;
+        list_add_tail(&cfd->node, &child->files);
+    }
+
+    if (child_stack) {
+        registers_t cregs = *regs;
+        cregs.user_esp = child_stack;
+        setup_first_stack(child, 0, 0, &cregs);
+    } else {
+        setup_first_stack(child, 0, 0, regs);
+    }
+
+    if ((flags & CLONE_PARENT_SETTID) && ptid) {
+        uint32_t tid = child->pid;
+        copy_to_user((void *)ptid, &tid, sizeof(tid));
+    }
+    if ((flags & CLONE_CHILD_SETTID) && ctid) {
+        uint32_t tid = child->pid;
+        copy_to_user((void *)ctid, &tid, sizeof(tid));
+    }
+
+    child->state = TASK_READY;
+    add_task(child);
+    return (int)child->pid;
+}
+
 int sys_fork(registers_t *regs)
 {
     return fork_common(regs, 0);
 }
 
-/* M1 has no shared address spaces/threads, so clone with CLONE_VM is a COW
- * fork that honors the child-stack argument.  This is enough for musl
- * posix_spawn (which uses CLONE_VM|CLONE_VFORK only to avoid copying memory
- * before exec). */
+/* i386 clone ABI: flags, child_stack, parent_tidptr, user_desc *tls,
+ * child_tidptr.  CLONE_THREAD creates a true shared-VM task; CLONE_VM without
+ * CLONE_THREAD (vfork/posix_spawn) keeps the safer COW fallback. */
 int sys_clone(registers_t *regs, uint32_t flags, uint32_t child_stack,
-              uint32_t ptid, uint32_t ctid, uint32_t tls)
+              uint32_t ptid, uint32_t tls_arg, uint32_t ctid)
 {
-    (void)flags;
-    (void)ptid;
-    (void)ctid;
-    (void)tls;
+    if (flags & CLONE_THREAD) {
+        if ((flags & (CLONE_VM | CLONE_SIGHAND)) !=
+            (CLONE_VM | CLONE_SIGHAND))
+            return -EINVAL;
+        return thread_clone_common(regs, flags, child_stack, ptid,
+                                   tls_arg, ctid);
+    }
     return fork_common(regs, child_stack);
 }
 
@@ -832,7 +999,7 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     
     /* Free all existing user memory (VMAs and pages) */
     list_head_t *pos, *tmp;
-    list_for_each_safe(pos, tmp, &task->mm.vma_list) {
+    list_for_each_safe(pos, tmp, &task->mm->vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
         
         /* Free all pages mapped in this VMA (walk the page tables) */
@@ -840,7 +1007,7 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
         
         vma_destroy(vma);
     }
-    task->mm.mlock_future = 0;
+    task->mm->mlock_future = 0;
     
     /* Free all user page tables (also clears the user half of pgdir) */
     mmu_free_user_tables(task);
@@ -881,10 +1048,10 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     fs_close(fd);
     
     /* Update memory regions from the loader result. */
-    task->mm.code_start = img.code_start;
-    task->mm.code_end   = img.code_end;
-    task->mm.brk_start  = img.brk_start;
-    task->mm.brk_end    = img.brk_start;
+    task->mm->code_start = img.code_start;
+    task->mm->code_end   = img.code_end;
+    task->mm->brk_start  = img.brk_start;
+    task->mm->brk_end    = img.brk_start;
     
     /* Allocate two independent lowmem stack pages (the top page holds the
      * argc/argv/envp block; the lower page gives immediate stack room). */
@@ -951,7 +1118,7 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     page_free(stack_tmp);
 
     /* Create stack VMA */
-    vma_t *stack_vma = vma_create(task->mm.stack_start, task->mm.stack_end,
+    vma_t *stack_vma = vma_create(task->mm->stack_start, task->mm->stack_end,
                                    VM_READ | VM_WRITE | VM_GROWSDOWN, VMA_STACK);
     if (stack_vma) {
         vma_insert(task, stack_vma);

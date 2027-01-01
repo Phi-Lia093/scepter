@@ -948,7 +948,12 @@ void do_signal(registers_t *regs)
 
         uint32_t old_esp = REGS_USER_SP(regs);
         uint32_t signal_esp = old_esp;
-        uint32_t stack_limit = task->mm.stack_start;
+        uint32_t stack_limit = task->mm->stack_start;
+        /* Thread stacks are mmap allocations at the lower mmap region, not
+         * the main stack just below USER_STACK_TOP.  Only require that a
+         * thread signal frame stays in plausible user space. */
+        if (task->pid != task->tgid)
+            stack_limit = 0x1000u;
         if ((flags & SA_ONSTACK) && task->altstack_size &&
             !altstack_on(task, old_esp)) {
             signal_esp = task->altstack_sp + task->altstack_size;

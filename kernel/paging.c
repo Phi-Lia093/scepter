@@ -517,7 +517,7 @@ static inline int user_index_ok(uintptr_t vaddr)
 
 static uint64_t *user_pte64(struct task_struct *task, uintptr_t vaddr)
 {
-    mmu_state_t *mmu = &task->mm.mmu;
+    mmu_state_t *mmu = &task->mm->mmu;
     uint32_t pdpt_idx = (uint32_t)(vaddr >> 30);
     uint32_t pd_idx = (uint32_t)((vaddr >> 21) & 0x1FF);
     uint32_t pti = (uint32_t)((vaddr >> 12) & 0x1FF);
@@ -535,7 +535,7 @@ static uint64_t *user_pte64(struct task_struct *task, uintptr_t vaddr)
 
 static uint32_t *user_pte32(struct task_struct *task, uintptr_t vaddr)
 {
-    mmu_state_t *mmu = &task->mm.mmu;
+    mmu_state_t *mmu = &task->mm->mmu;
     uint32_t pdi = (uint32_t)(vaddr >> 22);
     uint32_t pti = (uint32_t)((vaddr >> 12) & 0x3FF);
 
@@ -548,15 +548,15 @@ static uint32_t *user_pte32(struct task_struct *task, uintptr_t vaddr)
 
 void mmu_init(struct task_struct *task)
 {
-    memset(&task->mm.mmu, 0, sizeof(task->mm.mmu));
+    memset(&task->mm->mmu, 0, sizeof(task->mm->mmu));
 
     if (paging_use_pae) {
         /* Entry 3 is the shared kernel page directory.  User PDPT entries
          * are installed lazily by mmu_map_user(). */
-        task->mm.mmu.pdpt[3] =
+        task->mm->mmu.pdpt[3] =
             (uint64_t)VIRT_TO_PHYS((uintptr_t)boot_page_directory) | 0x3ULL;
     } else {
-        memcpy(&task->mm.mmu.pgdir[768], &boot_page_directory[768],
+        memcpy(&task->mm->mmu.pgdir[768], &boot_page_directory[768],
                256 * sizeof(uint32_t));
     }
 }
@@ -569,7 +569,7 @@ int mmu_map_user(struct task_struct *task, uintptr_t vaddr, uint64_t phys,
         return -1;
 
     if (paging_use_pae) {
-        mmu_state_t *mmu = &task->mm.mmu;
+        mmu_state_t *mmu = &task->mm->mmu;
         uint32_t pdpt_idx = (uint32_t)(vaddr >> 30);
         uint32_t pd_idx = (uint32_t)((vaddr >> 21) & 0x1FF);
         uint32_t pti = (uint32_t)((vaddr >> 12) & 0x1FF);
@@ -607,7 +607,7 @@ int mmu_map_user(struct task_struct *task, uintptr_t vaddr, uint64_t phys,
     }
 
     {
-        mmu_state_t *mmu = &task->mm.mmu;
+        mmu_state_t *mmu = &task->mm->mmu;
         uint32_t pdi = (uint32_t)(vaddr >> 22);
         uint32_t pti = (uint32_t)((vaddr >> 12) & 0x3FF);
 
@@ -736,8 +736,8 @@ uint32_t mmu_get_pgd_phys(struct task_struct *task)
     if (!task)
         return 0;
     if (paging_use_pae)
-        return VIRT_TO_PHYS((uintptr_t)&task->mm.mmu.pdpt[0]);
-    return VIRT_TO_PHYS((uintptr_t)&task->mm.mmu.pgdir[0]);
+        return VIRT_TO_PHYS((uintptr_t)&task->mm->mmu.pdpt[0]);
+    return VIRT_TO_PHYS((uintptr_t)&task->mm->mmu.pgdir[0]);
 }
 
 int mmu_user_present(struct task_struct *task, uintptr_t vaddr)
@@ -811,7 +811,7 @@ void mmu_free_user_tables(struct task_struct *task)
         return;
 
     if (paging_use_pae) {
-        mmu_state_t *mmu = &task->mm.mmu;
+        mmu_state_t *mmu = &task->mm->mmu;
         for (uint32_t i = 0; i < 1536; i++) {
             if (mmu->page_tables[i]) {
                 page_free(mmu->page_tables[i]);
@@ -829,10 +829,10 @@ void mmu_free_user_tables(struct task_struct *task)
     }
 
     for (uint32_t i = 0; i < 768; i++) {
-        if (task->mm.mmu.page_tables[i]) {
-            page_free(task->mm.mmu.page_tables[i]);
-            task->mm.mmu.page_tables[i] = NULL;
-            task->mm.mmu.pgdir[i] = 0;
+        if (task->mm->mmu.page_tables[i]) {
+            page_free(task->mm->mmu.page_tables[i]);
+            task->mm->mmu.page_tables[i] = NULL;
+            task->mm->mmu.pgdir[i] = 0;
         }
     }
 }

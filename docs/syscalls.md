@@ -41,14 +41,30 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
 - **Identity:** only the 32-bit Linux i386 identity calls (`*32`) are provided.
   The legacy 16-bit uid/gid calls were removed. Supplementary groups are
   capped at 16 entries.
-- **Process creation:** `fork`, `vfork` and `clone` all produce COW child
-  processes. `clone` ignores flags, ptid, ctid and tls and honors
-  `child_stack`; Scepter has no shared-address-space threads. `exit_group`
-  uses the same path as `exit`; `set_tid_address` records a clear-tid pointer;
-  `tkill` behaves like `kill`; `tgkill` requires `tgid == tid`.
-- **Signals:** Linux real-time signal ABI handlers, signal masks, alternate
-  stacks, `rt_sigreturn`/`sigreturn`, `pause`, `alarm` and interval timers are
-  provided for the single-threaded process model.
+- **Process/thread creation:** `fork` and `vfork` produce COW child processes.
+  `clone` with `CLONE_VM|CLONE_THREAD|CLONE_SIGHAND` creates a true shared-VM
+  thread with a per-thread kernel stack, TLS and pending/blocked signal masks;
+  CLONE_SETTLS, CLONE_PARENT_SETTID, CLONE_CHILD_SETTID and
+  CLONE_CHILD_CLEARTID are honored (the i386 tls argument is a
+  `struct user_desc`). Without CLONE_THREAD, clone keeps the COW/child-stack
+  path. `fork`/`vfork` children get their own tgid; threads share the leader
+  tgid. `exit` ends the calling thread, `exit_group` ends the group; `gettid`
+  returns the per-thread tid and `getpid` returns the tgid. `tkill` targets a
+  tid and `tgkill` verifies the tgid. Namespace clone flags, CLONE_FILES/
+  CLONE_FS sharing (currently copied), shared sighand changes, robust-list
+  kernel walking and clone3 are not implemented.
+- **Thread synchronization:** `futex` implements WAIT/WAKE and
+  WAIT_BITSET/WAKE_BITSET with private/realtime flag bits and relative WAIT
+  timeout; all waiters share one queue and recheck the user word. PI/requeue/
+  wake-op futexes and futex_waitv are absent. `set_tid_address` records a
+  clear-tid pointer; `set_robust_list`/`get_robust_list` store/return the
+  pointer but do not walk the list in-kernel. Single-CPU
+  `sched_setaffinity`/`sched_getaffinity` accept/write CPU 0.
+- **Signals:** Linux real-time signal ABI handlers, masks, alternate stacks,
+  `rt_sigreturn`/`sigreturn`, `pause`, `alarm` and interval timers work.
+  Per-thread pending masks and `tkill`/`tgkill` are supported; thread signal
+  frames are placed on their mmap stacks. `kill(2)` targets the group leader;
+  full process-wide signal fanout and `rt_tgsigqueueinfo` are absent.
 - **File I/O:** open/read/write paths use Linux flag conversion. `pread` and
   `pwrite` take 32-bit offsets; `llseek` returns a 64-bit result;
   `truncate64`/`ftruncate64` reject a nonzero high word with `-EFBIG`.
@@ -115,14 +131,15 @@ fanout/TPACKET_V1 rings, `AF_NETLINK/NETLINK_ROUTE` dumps and basic setters,
 and `AF_UNIX` socketpair/named stream sockets are implemented through both
 `socketcall` and direct syscalls; `sendmmsg`/`recvmmsg` work for `mmsghdr`
 arrays.  IPv6 has Ethernet NDP/SLAAC/DHCPv6, while the subsystem still has
-documented compatibility gaps (see [net.md](net.md)). No
-`futex`, System V IPC, POSIX
-message queues, AIO, `epoll`/`eventfd`/`timerfd`/`signalfd`,
+documented compatibility gaps (see [net.md](net.md)). Shared-VM threads,
+`gettid`, `tkill`/`tgkill`, `exit_group`, `futex(WAIT|WAKE)`, robust-list
+registration and single-CPU affinity stubs are implemented. No System V IPC,
+POSIX message queues, AIO, `epoll`/`eventfd`/`timerfd`/`signalfd`,
 `inotify`/`fanotify`, `openat2`, `seccomp`, `bpf`, `keyctl`, `arch_prctl`,
-or full thread-group support is implemented. Unknown syscall numbers return
-`-ENOSYS`. `clone(CLONE_VM...)`
-remains a COW process. The classic `mmap` syscall (number 90) is not defined;
-userland uses `mmap2` (192). There is no legacy 16-bit uid/gid ABI.
+PI/requeue futexes, namespaces or clone3 are implemented. Unknown syscall
+numbers return `-ENOSYS`. `clone` without CLONE_THREAD remains a COW process.
+The classic `mmap` syscall (number 90) is not defined; userland uses `mmap2`
+(192). There is no legacy 16-bit uid/gid ABI.
 
 ## Syscall table
 
@@ -263,8 +280,10 @@ shown without the `SYS_` prefix.
 | 215 | `SETFSUID32` | `sys_setfsuid` |
 | 216 | `SETFSGID32` | `sys_setfsgid` |
 | 220 | `GETDENTS64` | `sys_getdents64` |
-| 221 | `FCNTL64` | `sys_fcntl` |
-| 238 | `TKILL` | `sys_tkill` |
+| 224 | `GETTID` | `syscall_handler` inline |
+| 240 | `FUTEX` | `sys_futex` |
+| 241 | `SCHED_SETAFFINITY` | `sys_sched_setaffinity` |
+| 242 | `SCHED_GETAFFINITY` | `sys_sched_getaffinity` |
 | 243 | `SET_THREAD_AREA` | `sys_set_thread_area` |
 | 244 | `GET_THREAD_AREA` | `sys_get_thread_area` |
 | 250 | `FADVISE64` | `sys_fadvise64` |
@@ -290,6 +309,8 @@ shown without the `SYS_` prefix.
 | 305 | `READLINKAT` | `sys_readlinkat` |
 | 306 | `FCHMODAT` | `sys_fchmodat` |
 | 307 | `FACCESSAT` | `sys_faccessat` |
+| 311 | `SET_ROBUST_LIST` | `sys_set_robust_list` |
+| 312 | `GET_ROBUST_LIST` | `sys_get_robust_list` |
 | 318 | `GETCPU` | `sys_getcpu` |
 | 320 | `UTIMENSAT` | `sys_utimensat` |
 | 330 | `DUP3` | `sys_dup3` |

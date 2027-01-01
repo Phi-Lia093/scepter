@@ -41,27 +41,34 @@ static uint32_t next_pid = 1;
  */
 void init_task_mm(task_struct_t *task)
 {
-    if (!task) return;
-    
-    /* Clear entire mm structure */
-    memset(&task->mm, 0, sizeof(mm_struct_t));
+    if (!task)
+        return;
+    if (!task->mm) {
+        task->mm = (mm_struct_t *)kalloc(sizeof(mm_struct_t));
+        if (!task->mm) {
+            printk("[MM] Failed to allocate mm_struct\n");
+            return;
+        }
+    }
+    memset(task->mm, 0, sizeof(mm_struct_t));
+    task->mm->refcount = 1;
     
     /* Set up i386 MMU state (zero user half, map kernel
      * half of the page directory). */
     mmu_init(task);
     
     /* Set up memory region defaults */
-    task->mm.code_start = USER_TEXT_START;
-    task->mm.code_end = USER_TEXT_START;
-    task->mm.brk_start = USER_HEAP_START;
-    task->mm.brk_end = USER_HEAP_START;
-    task->mm.stack_start = USER_STACK_TOP - USER_STACK_SIZE;
-    task->mm.stack_end = USER_STACK_TOP;
+    task->mm->code_start = USER_TEXT_START;
+    task->mm->code_end = USER_TEXT_START;
+    task->mm->brk_start = USER_HEAP_START;
+    task->mm->brk_end = USER_HEAP_START;
+    task->mm->stack_start = USER_STACK_TOP - USER_STACK_SIZE;
+    task->mm->stack_end = USER_STACK_TOP;
     
     /* Initialize VMA list */
-    INIT_LIST_HEAD(&task->mm.vma_list);
-    task->mm.mmap_base = 0x40000000U;  /* 1GB */
-    task->mm.mmap_end = 0xBF000000U;   /* 3GB - 16MB */
+    INIT_LIST_HEAD(&task->mm->vma_list);
+    task->mm->mmap_base = 0x40000000U;  /* 1GB */
+    task->mm->mmap_end = 0xBF000000U;   /* 3GB - 16MB */
 }
 
 /* ============================================================================
@@ -108,8 +115,9 @@ task_struct_t *alloc_task(void)
     INIT_LIST_HEAD(&task->files);
     init_waitqueue_head(&task->wait);
     
-    /* Assign PID */
+    /* Assign a per-thread tid and a process/task-group id. */
     task->pid = next_pid++;
+    task->tgid = task->pid;
     task->state = TASK_READY;
     task->next_fd = 0;
     
@@ -143,6 +151,38 @@ task_struct_t *alloc_task(void)
     return task;
 }
 
+/* Reference-count helpers for shared CLONE_VM address spaces.  The last
+ * reference frees all VMAs, user pages, page tables and the mm_struct. */
+void mm_get_task(task_struct_t *task)
+{
+    if (task && task->mm)
+        task->mm->refcount++;
+}
+
+void mm_put_task(task_struct_t *task)
+{
+    if (!task || !task->mm)
+        return;
+    mm_struct_t *mm = task->mm;
+    if (mm->refcount > 1) {
+        mm->refcount--;
+        task->mm = NULL;
+        return;
+    }
+    if (task->pid != 0) {
+        list_head_t *pos, *tmp;
+        list_for_each_safe(pos, tmp, &mm->vma_list) {
+            vma_t *vma = list_entry(pos, vma_t, list);
+            mmu_free_user_pages(task, vma->vm_start, vma->vm_end);
+            vma_destroy(vma);
+        }
+        mmu_free_user_tables(task);
+        mmu_free_pgd(task);
+    }
+    task->mm = NULL;
+    kfree(mm);
+}
+
 /**
  * Free a task structure
  */
@@ -166,9 +206,8 @@ void free_task(task_struct_t *task)
      * user page tables themselves.  (sys_exec keeps the mmu_state state in
      * sync with the active CR3, so this walks the process's real, current
      * mappings.) */
-    mmu_free_user_pages(task, 0, USER_STACK_TOP);
-    mmu_free_user_tables(task);
-    mmu_free_pgd(task);
+    if (task->mm)
+        mm_put_task(task);
 
     /* task_struct is a large kalloc allocation backed by one buddy block;
      * kfree() releases the whole block in the new allocator. */
@@ -418,8 +457,24 @@ task_struct_t *pick_next_task(void)
     return next;
 }
 
+static void reap_thread_zombies(void)
+{
+    list_head_t *pos, *tmp;
+    list_for_each_safe(pos, tmp, &task_list) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if (t == current || t->pid == 0)
+            continue;
+        if (t->state == TASK_ZOMBIE && t->thread_reap &&
+            t->pid != t->tgid) {
+            list_del(&t->task_list);
+            free_task(t);
+        }
+    }
+}
+
 void schedule(void)
 {
+    reap_thread_zombies();
     task_struct_t *prev = current;
     task_struct_t *next = pick_next_task();
     
@@ -485,6 +540,7 @@ void sched_init(void)
     fpu_init_task(&kernel_task);
     
     kernel_task.pid = 0;
+    kernel_task.tgid = 0;
     kernel_task.ppid = 0;
     kernel_task.state = TASK_RUNNING;
     strncpy(kernel_task.name, "kernel", sizeof(kernel_task.name) - 1);
@@ -494,7 +550,6 @@ void sched_init(void)
     INIT_LIST_HEAD(&kernel_task.children);
     INIT_LIST_HEAD(&kernel_task.sibling);
     INIT_LIST_HEAD(&kernel_task.files);
-    INIT_LIST_HEAD(&kernel_task.mm.vma_list);
     init_task_mm(&kernel_task);
     init_waitqueue_head(&kernel_task.wait);
     

@@ -17,7 +17,7 @@
  * check_user_range - Verify a user memory range is mapped in the current
  * task's page tables.
  *
- * Walks current->mm.page_tables[] (the same table the running user CR3 is
+ * Walks current->mm->page_tables[] (the same table the running user CR3 is
  * built from).  Every page in [addr, addr+len) must be present; when
  * need_write is set, pages must also be writable.  Returns 1 if valid,
  * 0 otherwise.
