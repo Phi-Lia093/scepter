@@ -4432,6 +4432,42 @@ static int sys_modify_ldt_legacy(int func, void *ptr, uint32_t bytecount)
     return -ENOSYS;
 }
 
+
+/* Linux adjtimex(2) query/basic offset support (Time and timers area). */
+struct legacy_timex {
+    uint32_t modes;
+    int32_t offset, freq, maxerror, esterror, status, constant;
+    int32_t precision, tolerance;
+    struct timeval time;
+    int32_t tick, ppsfreq, jitter, shift;
+    int32_t stabil, jitcnt, calcnt, errcnt, stbcnt, tai;
+    uint8_t pad[44];
+} __attribute__((packed));
+static int sys_adjtimex_legacy(void *utx)
+{
+    if (!utx || !valid_user_pointer(utx, sizeof(struct legacy_timex)))
+        return -EFAULT;
+    struct legacy_timex tx;
+    memset(&tx, 0, sizeof(tx));
+    if (copy_from_user(&tx, utx, sizeof(tx)) < 0) return -EFAULT;
+    uint64_t ns = 0;
+    (void)clock_get_ns(KERNEL_CLOCK_REALTIME, &ns);
+    tx.time.tv_sec = (int32_t)(ns / 1000000000ULL);
+    tx.time.tv_usec = (int32_t)((ns % 1000000000ULL) / 1000ULL);
+    tx.precision = 1; tx.tolerance = 500; tx.tick = 10000; tx.status = 64;
+    if (tx.modes) {
+        if (current->euid != 0) return -EPERM;
+        if (!(tx.modes & 0x0001) && !(tx.modes & 0x8000)) return -EINVAL;
+        int64_t new_sec = (int64_t)tx.time.tv_sec + tx.offset / 1000000;
+        uint32_t mono = (uint32_t)(clock_monotonic_ns() / 1000000000ULL);
+        uint32_t base = rtc_get_real_boot_unix_time() + mono;
+        rtc_set_time_offset((int32_t)new_sec - (int32_t)base);
+        tx.modes = 0;
+    }
+    if (copy_to_user(utx, &tx, sizeof(tx)) < 0) return -EFAULT;
+    return 0;
+}
+
 int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
                     uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6)
 {
@@ -5224,12 +5260,13 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_IOPRIO_SET: return sys_ioprio_set_legacy((int)arg1, (int)arg2, (int)arg3);
         case SYS_IOPRIO_GET: return sys_ioprio_get_legacy((int)arg1, (int)arg2);
         case SYS_CLOCK_SETTIME: return sys_clock_settime_legacy((int)arg1, (void *)arg2);
+        case SYS_ADJTIMEX: return sys_adjtimex_legacy((void *)arg1);
         case SYS_PSELECT6: return sys_pselect6_legacy((int)arg1, (void *)arg2, (void *)arg3, (void *)arg4, (void *)arg5, (void *)arg6);
         case SYS_PPOLL: return sys_ppoll_legacy((struct pollfd *)arg1, (int)arg2, (void *)arg3, (void *)arg4, (size_t)arg5);
         case SYS_PROCESS_VM_READV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 0);
         case SYS_PROCESS_VM_WRITEV: return -EPERM;
         case SYS_SETNS: return -ENOSYS;
-        case SYS_ACCT: case SYS_SYSLOG: case SYS_ADJTIMEX:
+        case SYS_ACCT: case SYS_SYSLOG:
         case SYS_CREATE_MODULE: case SYS_GET_KERNEL_SYMS: case SYS_QUOTACTL:
         case SYS_BDFLUSH: case SYS_SYSFS: case SYS_AFS_SYSCALL: case SYS_VM86:
         case SYS_QUERY_MODULE: case SYS_NFSSERVCTL: case SYS_GETPMSG:
