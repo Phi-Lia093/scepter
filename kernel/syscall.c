@@ -4325,6 +4325,7 @@ static int sys_xattr_legacy(int dirfd, const char *path, const char *name, void 
             if (value && total + nl <= size) { memcpy((char *)value + total, xattr_table[i].name, nl); }
             total += nl;
         }
+        if (value && total > size) return -ERANGE;
         if (value && total <= size && total) memcpy((char *)value + total - 1, "", 1);
         return (int)total;
     }
@@ -4332,8 +4333,8 @@ static int sys_xattr_legacy(int dirfd, const char *path, const char *name, void 
     struct legacy_xattr *x = xattr_find(kp, kn);
     if (getop) {
         if (!x) return -ENODATA;
-        if (!value || flags_or_size == 0) return (int)x->len;
-        if ((size_t)flags_or_size < x->len) return -ERANGE;
+        if (!value || size == 0) return (int)x->len;
+        if (size < x->len) return -ERANGE;
         if (copy_to_user(value, x->val, x->len) < 0) return -EFAULT;
         return (int)x->len;
     }
@@ -4347,6 +4348,45 @@ static int sys_xattr_legacy(int dirfd, const char *path, const char *name, void 
     } else if (flags_or_size & 1) return -EEXIST;
     if (size && (!value || copy_from_user(x->val, value, size) < 0)) return -EFAULT;
     x->len = size; return 0;
+}
+
+static int xattr_path_match(const char *stored, const char *query)
+{
+    if (!strcmp(stored, query)) return 1;
+    size_t sl = strlen(stored), ql = strlen(query);
+    if (sl < ql && !strcmp(query + (ql - sl), stored)) return 1;
+    if (ql < sl && !strcmp(stored + (sl - ql), query)) return 1;
+    return 0;
+}
+void xattr_remove_path(const char *path)
+{
+    if (!path) return;
+    for (int i = 0; i < 32; i++)
+        if (xattr_table[i].used && xattr_path_match(xattr_table[i].path, path))
+            xattr_table[i].used = 0;
+}
+void xattr_rename_path(const char *old_path, const char *new_path)
+{
+    if (!old_path || !new_path || !strcmp(old_path, new_path)) return;
+    size_t np = strlen(new_path);
+    for (int i = 0; i < 32; i++) {
+        if (!xattr_table[i].used || !xattr_path_match(xattr_table[i].path, old_path))
+            continue;
+        char target[128];
+        size_t sp = strlen(xattr_table[i].path);
+        size_t op = strlen(old_path);
+        if (!strcmp(xattr_table[i].path, old_path)) {
+            strncpy(target, new_path, sizeof(target)-1); target[sizeof(target)-1] = 0;
+        } else if (op > sp) {
+            size_t prefix = op - sp;
+            if (np >= prefix) { strncpy(target, new_path + prefix, sizeof(target)-1); target[sizeof(target)-1] = 0; }
+            else { strncpy(target, new_path, sizeof(target)-1); target[sizeof(target)-1] = 0; }
+        } else {
+            strncpy(target, new_path, sizeof(target)-1); target[sizeof(target)-1] = 0;
+        }
+        strncpy(xattr_table[i].path, target, 127);
+        xattr_table[i].path[127] = 0;
+    }
 }
 
 static int sys_remap_file_pages_legacy(uint32_t addr, uint32_t size,

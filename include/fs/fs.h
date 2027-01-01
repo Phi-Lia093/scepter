@@ -380,6 +380,8 @@ int fs_rmdir(const char *path);
 
 /** Delete a file. */
 int fs_unlink(const char *path);
+void xattr_remove_path(const char *path);
+void xattr_rename_path(const char *old_path, const char *new_path);
 
 /** Rename / move old_path to new_path (must be on the same filesystem). */
 int fs_rename(const char *old_path, const char *new_path);

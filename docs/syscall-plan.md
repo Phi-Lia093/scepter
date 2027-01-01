@@ -114,4 +114,4 @@ script; commit and push.
 
 - **Memory (in progress):** MREMAP_FIXED move/shrink support added; MREMAP_FIXED, MADV_DONTNEED and in-place tail growth added; file-backed MADV_DONTNEED reload added; remaining file-backed mremap and shared-mapping page-cache semantics are pending.
 
-- **Files, directories and metadata (in progress):** tee/vmsplice basic pipe semantics added; inotify overflow coalescing, directory child names, rename move cookies and IN_IGNORED on rm_watch added; remaining splice zero-copy/offset, xattr inode backing, full inotify/fanotify semantics, file-handle/quotactl/etc. are pending.
+- **Files, directories and metadata (in progress):** tee/vmsplice basic pipe semantics added; inotify overflow coalescing, directory child names, rename move cookies and IN_IGNORED on rm_watch added; xattr getxattr copy/ERANGE and rename/unlink lifecycle hooks fixed; remaining splice zero-copy/offset, inode-backed xattr, full inotify/fanotify semantics, file-handle/quotactl/etc. are pending.

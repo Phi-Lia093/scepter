@@ -1473,8 +1473,10 @@ int fs_unlink(const char *path)
         }
     }
     int ur = fs_drivers[fs_id].ops.unlink(mp->fs_private, rel);
-    if (ur == 0)
+    if (ur == 0) {
+        xattr_remove_path(abs);
         inotify_notify(abs, IN_DELETE, NULL);
+    }
     return ur;
 }
 
@@ -1511,6 +1513,7 @@ int fs_rename(const char *old_path, const char *new_path)
     }
     int rr = fs_drivers[fs_id].ops.rename(mp_old->fs_private, rel_old, rel_new);
     if (rr == 0) {
+        xattr_rename_path(abs_old, abs_new);
         inotify_notify_move(abs_old, abs_new);
     }
     return rr;
