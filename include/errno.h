@@ -83,4 +83,6 @@
 
 #define EOVERFLOW       75
 
+#define ENOMSG          42
+
 #endif /* KERNEL_ERRNO_H */

@@ -16,6 +16,7 @@
 #include "kernel/event.h"
 #include "kernel/posix_timer.h"
 #include "kernel/posix_mq.h"
+#include "kernel/sysvipc.h"
 #include "linux/fcntl.h"
 #include "linux/stat.h"
 #include "linux/mman.h"
@@ -5178,7 +5179,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_PROCESS_VM_READV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 0);
         case SYS_PROCESS_VM_WRITEV: return -EPERM;
         case SYS_SETNS: return -ENOSYS;
-        case SYS_ACCT: case SYS_SYSLOG: case SYS_IPC: case SYS_ADJTIMEX:
+        case SYS_ACCT: case SYS_SYSLOG: case SYS_ADJTIMEX:
         case SYS_CREATE_MODULE: case SYS_GET_KERNEL_SYMS: case SYS_QUOTACTL:
         case SYS_BDFLUSH: case SYS_SYSFS: case SYS_AFS_SYSCALL: case SYS_VM86:
         case SYS_QUERY_MODULE: case SYS_NFSSERVCTL: case SYS_GETPMSG:
@@ -5208,6 +5209,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_MQ_TIMEDRECEIVE: return sys_mq_timedreceive((int)arg1, (char *)arg2, (size_t)arg3, (unsigned *)arg4, (void *)arg5);
         case SYS_MQ_NOTIFY: return sys_mq_notify((int)arg1, (void *)arg2);
         case SYS_MQ_GETSETATTR: return sys_mq_getsetattr((int)arg1, (void *)arg2, (void *)arg3);
+        case SYS_IPC: return sys_ipc_call((int)arg1, (int)arg2, (int)arg3, (int)arg4, (void *)arg5, (long)arg6);
         case SYS_TIMER_CREATE: return sys_timer_create((int)arg1, (void *)arg2, (void *)arg3);
         case SYS_TIMER_SETTIME: return sys_timer_settime((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
         case SYS_TIMER_GETTIME: return sys_timer_gettime((int)arg1, (void *)arg2);
