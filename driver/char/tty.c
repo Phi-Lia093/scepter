@@ -276,12 +276,39 @@ static void vt_newline(vt_t *v)
     vt_scroll_up(v, v->top_margin, v->bottom_margin, 1);
 }
 
+/* Raw input queue helpers.  raw_pos/raw_len only move forward, so the queue
+ * must be recycled once it drains; without this raw_len eventually reaches
+ * TTY_LINE_MAX and all further keyboard input is silently dropped (the
+ * "terminal freezes after typing enough characters" bug). */
+static void vt_raw_compact(vt_t *v)
+{
+    if (v->raw_pos >= v->raw_len) {
+        v->raw_pos = 0;
+        v->raw_len = 0;
+    }
+}
+
+static int vt_raw_append(vt_t *v, char c)
+{
+    vt_raw_compact(v);
+    if (v->raw_len >= TTY_LINE_MAX)
+        return -1;
+    v->raw_buf[v->raw_len++] = c;
+    return 0;
+}
+
+static int vt_raw_has_space(vt_t *v)
+{
+    vt_raw_compact(v);
+    return v->raw_len < TTY_LINE_MAX;
+}
+
 /* Queue bytes into the VT's input side (terminal replies to DSR/DA). */
 static void vt_reply(vt_t *v, const char *s)
 {
     while (*s) {
-        if (v->raw_len < TTY_LINE_MAX)
-            v->raw_buf[v->raw_len++] = *s;
+        if (vt_raw_append(v, *s) < 0)
+            break;
         s++;
     }
 }
@@ -946,18 +973,21 @@ static void vt_process_byte(vt_t *v, int c)
         }
         return;
     }
-    if (v->raw_len < TTY_LINE_MAX) {
-        v->raw_buf[v->raw_len++] = (char)c;
+    if (vt_raw_append(v, (char)c) == 0) {
         if (v->termios.c_lflag & ECHO)
             vt_echo_char(v, c);
     }
 }
 
-/* Drain keyboard bytes into the active VT. */
+/* Drain keyboard bytes into the active VT.  In raw mode stop while the raw
+ * queue is full: the bytes stay in the keyboard ring until the reader has
+ * consumed some, instead of being dropped. */
 static void vt_pump(void)
 {
     vt_t *v = &vts[active_vt];
     while (char_poll(3, 0)) {
+        if (!(v->termios.c_lflag & ICANON) && !vt_raw_has_space(v))
+            break;
         int c = cread(3, 0);
         if (c <= 0)
             break;
@@ -1028,7 +1058,7 @@ static int vt_read(vt_t *v)
                 if (char_poll(3, 0)) {
                     int c = cread(3, 0);
                     if (c > 0) {
-                        v->raw_buf[v->raw_len++] = (char)c;
+                        vt_raw_append(v, (char)c);
                         start = timer_get_ticks();
                         limit = vtime ? start + (uint32_t)vtime * 10 : 0;
                         continue;
@@ -1040,7 +1070,7 @@ static int vt_read(vt_t *v)
                 if (c < 0)
                     return c;
                 if (c > 0) {
-                    v->raw_buf[v->raw_len++] = (char)c;
+                    vt_raw_append(v, (char)c);
                     start = timer_get_ticks();
                     limit = vtime ? start + (uint32_t)vtime * 10 : 0;
                 }

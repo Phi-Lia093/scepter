@@ -81,6 +81,31 @@ static void serial_tty_reset(serial_tty_t *s)
     s->raw_len = 0; s->raw_pos = 0;
 }
 
+/* Raw input queue helpers: recycle the buffer when drained (same bug as
+ * the VT raw queue: a monotonic raw_len eventually blocks all input). */
+static void serial_raw_compact(serial_tty_t *s)
+{
+    if (s->raw_pos >= s->raw_len) {
+        s->raw_pos = 0;
+        s->raw_len = 0;
+    }
+}
+
+static int serial_raw_append(serial_tty_t *s, char c)
+{
+    serial_raw_compact(s);
+    if (s->raw_len >= SERIAL_TTY_LINE_MAX)
+        return -1;
+    s->raw[s->raw_len++] = c;
+    return 0;
+}
+
+static int serial_raw_has_space(serial_tty_t *s)
+{
+    serial_raw_compact(s);
+    return s->raw_len < SERIAL_TTY_LINE_MAX;
+}
+
 static void serial_tty_erase(serial_tty_t *s)
 {
     if (s->line_len <= 0)
@@ -158,8 +183,7 @@ static void serial_tty_process(serial_tty_t *s, int c)
         }
         return;
     }
-    if (s->raw_len < SERIAL_TTY_LINE_MAX) {
-        s->raw[s->raw_len++] = (char)c;
+    if (serial_raw_append(s, (char)c) == 0) {
         if (s->termios.c_lflag & ECHO)
             serial_tty_echo(s, c);
     }
@@ -172,7 +196,14 @@ static int serial_tty_drain(serial_tty_t *s)
     int c;
     if (!s->active)
         return 0;
-    while ((c = serial_try_read(port)) >= 0) {
+    for (;;) {
+        /* Leave bytes in the UART while the raw queue is full instead of
+         * dropping them. */
+        if (!(s->termios.c_lflag & ICANON) && !serial_raw_has_space(s))
+            break;
+        c = serial_try_read(port);
+        if (c < 0)
+            break;
         serial_tty_process(s, c);
         got = 1;
     }
