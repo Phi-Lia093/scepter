@@ -28,6 +28,7 @@ typedef struct mq_queue {
     int msgsize;
     mq_msg_t *head;
     int curmsgs;
+    uint32_t uid, gid, mode;
     int notify_active;
     int notify_pid;
     int notify_signo;
@@ -64,9 +65,18 @@ static mq_handle_t *get_handle(int fd)
     return (h && type == EVENT_TYPE_MQ) ? h : NULL;
 }
 
+static int mq_perm(mq_queue_t *q, int want)
+{
+    if (current->euid == 0) return 1;
+    uint32_t bits;
+    if (current->euid == q->uid) bits = (q->mode >> 6) & 7;
+    else if (current->egid == q->gid) bits = (q->mode >> 3) & 7;
+    else bits = q->mode & 7;
+    return (bits & want) == want;
+}
+
 int sys_mq_open(const char *uname, int oflag, int mode, void *uattr)
 {
-    (void)mode;
     char name[64];
     int r = copy_mq_name(uname, name, sizeof(name));
     if (r < 0) return r;
@@ -75,12 +85,18 @@ int sys_mq_open(const char *uname, int oflag, int mode, void *uattr)
     if (!(oflag & O_CREAT)) {
         if (!q) return -ENOENT;
     } else if (q && (oflag & O_EXCL)) return -EEXIST;
+    if (q) {
+        int acc = oflag & O_ACCMODE;
+        int want = (acc == O_RDONLY) ? 4 : (acc == O_WRONLY) ? 2 : 6;
+        if (!mq_perm(q, want)) return -EACCES;
+    }
     if (!q) {
         for (int i = 0; i < MAX_MQS; i++) if (!queues[i].used) { q = &queues[i]; break; }
         if (!q) return -ENFILE;
         memset(q, 0, sizeof(*q));
         q->used = 1; strncpy(q->name, name, sizeof(q->name) - 1);
         q->maxmsg = 10; q->msgsize = 256;
+        q->uid = current->uid; q->gid = current->gid; q->mode = (uint32_t)(mode & 0777);
         if (uattr) {
             int32_t a[8];
             if (copy_from_user(a, uattr, sizeof(a)) < 0) return -EFAULT;
@@ -103,6 +119,7 @@ int sys_mq_unlink(const char *uname)
     if (r < 0) return r;
     mq_queue_t *q = find_queue(name);
     if (!q) return -ENOENT;
+    if (current->euid != 0 && current->uid != q->uid && current->euid != q->uid) return -EPERM;
     q->unlinked = 1;
     return 0;
 }
