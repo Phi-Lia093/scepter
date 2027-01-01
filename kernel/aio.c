@@ -104,10 +104,20 @@ int sys_io_getevents(unsigned long ctx, long min_nr, long nr, void *uevents, voi
     aio_ctx_t *c=find_ctx(ctx); if(!c)return -EINVAL;
     if(min_nr<0||nr<=0||nr>AIO_MAX_EVENTS)return -EINVAL;
     if(!uevents||!valid_user_pointer(uevents,(size_t)nr*sizeof(struct io_event_x)))return -EFAULT;
-    (void)timeout;
+    int32_t ts_sec=0, ts_nsec=0;
+    if(timeout){
+        if(!valid_user_pointer(timeout,8))return -EFAULT;
+        struct { int32_t sec,nsec; } ts;
+        if(copy_from_user(&ts,timeout,sizeof(ts))<0)return -EFAULT;
+        if(ts.sec<0||ts.nsec<0||ts.nsec>=1000000000)return -EINVAL;
+        ts_sec=ts.sec; ts_nsec=ts.nsec;
+    }
+    uint64_t ticks=0; uint32_t start=timer_get_ticks();
+    if(timeout){ ticks=(uint64_t)ts_sec*100ULL+((uint64_t)ts_nsec+9999999ULL)/10000000ULL; if(ticks>0xFFFFFFFEULL)ticks=0xFFFFFFFEULL; }
     aio_drain(c);
     while(c->count<min_nr){
-        if(current->pending)return -EINTR;
+        if(timeout && (uint32_t)(timer_get_ticks()-start)>=ticks) break;
+        if(current->pending) return c->count ? (int)c->count : -EINTR;
         sleep_on(&select_wq);
         aio_drain(c);
     }
