@@ -1469,7 +1469,10 @@ int fs_unlink(const char *path)
                 return pr;
         }
     }
-    return fs_drivers[fs_id].ops.unlink(mp->fs_private, rel);
+    int ur = fs_drivers[fs_id].ops.unlink(mp->fs_private, rel);
+    if (ur == 0)
+        inotify_notify(abs, IN_DELETE, NULL);
+    return ur;
 }
 
 int fs_rename(const char *old_path, const char *new_path)
