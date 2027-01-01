@@ -141,9 +141,14 @@ int sys_inotify_add_watch(int fd,const char *path,uint32_t mask) {
     int type=0; inotify_obj_t *o=(inotify_obj_t*)fs_get_event_object(fd,&type);
     if(!o||type!=EVENT_TYPE_INOTIFY)return -EINVAL;
     char kp[IN_PATH_MAX]; int r=copy_in_path(path,kp,sizeof(kp)); if(r<0)return r;
-    for(int i=0;i<IN_MAX_WATCH;i++) if(watches[i].used&&watches[i].owner==o&&!strcmp(watches[i].path,kp)){ watches[i].mask=mask; return watches[i].wd; }
+    uint32_t addflags=mask & (IN_ONLYDIR|IN_DONT_FOLLOW|IN_EXCL_UNLINK|IN_MASK_ADD);
+    uint32_t evmask=mask & ~addflags;
+    for(int i=0;i<IN_MAX_WATCH;i++) if(watches[i].used&&watches[i].owner==o&&!strcmp(watches[i].path,kp)){
+        if(addflags & IN_MASK_ADD) watches[i].mask |= evmask; else watches[i].mask = evmask;
+        return watches[i].wd;
+    }
     for(int i=0;i<IN_MAX_WATCH;i++) if(!watches[i].used){
-        watches[i].used=1; watches[i].owner=o; watches[i].wd=o->next_wd++; watches[i].mask=mask;
+        watches[i].used=1; watches[i].owner=o; watches[i].wd=o->next_wd++; watches[i].mask=evmask;
         strncpy(watches[i].path,kp,IN_PATH_MAX-1); return watches[i].wd;
     }
     return -ENOSPC;
