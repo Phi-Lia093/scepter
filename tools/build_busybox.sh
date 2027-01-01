@@ -78,6 +78,19 @@ if [ -f "$BUILD/busybox-sysroot.stamp" ] &&
 fi
 printf '%s\n' "$sysroot_print" >"$BUILD/busybox-sysroot.stamp"
 
+# The UAPI tree is passed with -isystem, so kbuild cannot track it as a normal
+# dependency.  Fingerprint it and force a fresh copied build tree whenever the
+# vendored Linux headers change (for example a 6.6 -> 3.2 downgrade).
+uapi_print="$(
+    find "$UAPI" -type f -printf '%P %s %T@\n' 2>/dev/null |
+        LC_ALL=C sort | sha256sum | awk '{print $1}'
+)"
+if [ -f "$BUILD/busybox-uapi.stamp" ] &&
+    [ "$(cat "$BUILD/busybox-uapi.stamp")" != "$uapi_print" ]; then
+    rm -rf "$SRC"
+fi
+printf '%s\n' "$uapi_print" >"$BUILD/busybox-uapi.stamp"
+
 if [ ! -d "$SRC" ] || [ ! -f "$SRC/Makefile" ] ||
     [ ! -f "$marker" ] || [ "$(cat "$marker")" != "$rev" ]; then
     rm -rf "$SRC"

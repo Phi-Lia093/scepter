@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 #ifndef __HDLC_IOCTL_H__
 #define __HDLC_IOCTL_H__
 
@@ -35,15 +34,13 @@
 #define LMI_CCITT		3 /* ITU-T Annex A */
 #define LMI_CISCO		4 /* The "original" LMI, aka Gang of Four */
 
-#ifndef __ASSEMBLY__
-
-typedef struct {
+typedef struct { 
 	unsigned int clock_rate; /* bits per second */
 	unsigned int clock_type; /* internal, external, TX-internal etc. */
 	unsigned short loopback;
 } sync_serial_settings;          /* V.35, V.24, X.21 */
 
-typedef struct {
+typedef struct { 
 	unsigned int clock_rate; /* bits per second */
 	unsigned int clock_type; /* internal, external, TX-internal etc. */
 	unsigned short loopback;
@@ -79,16 +76,6 @@ typedef struct {
     unsigned int timeout;
 } cisco_proto;
 
-typedef struct {
-	unsigned short dce; /* 1 for DCE (network side) operation */
-	unsigned int modulo; /* modulo (8 = basic / 128 = extended) */
-	unsigned int window; /* frame window size */
-	unsigned int t1; /* timeout t1 */
-	unsigned int t2; /* timeout t2 */
-	unsigned int n2; /* frame retry counter */
-} x25_hdlc_proto;
-
 /* PPP doesn't need any info now - supply length = 0 to ioctl */
 
-#endif /* __ASSEMBLY__ */
 #endif /* __HDLC_IOCTL_H__ */

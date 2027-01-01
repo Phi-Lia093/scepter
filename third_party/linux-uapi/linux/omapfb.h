@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0+ WITH Linux-syscall-note */
 /*
  * File: include/linux/omapfb.h
  *
@@ -220,4 +219,4 @@ struct omapfb_display_info {
 };
 
 
-#endif /* __LINUX_OMAPFB_H__ */
+#endif /* __OMAPFB_H */

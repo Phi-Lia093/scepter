@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0+ WITH Linux-syscall-note */
 /***************************************************************************
  * Linux PPP over L2TP (PPPoL2TP) Socket Implementation (RFC 2661)
  *
@@ -17,12 +16,10 @@
 #define __LINUX_IF_PPPOL2TP_H
 
 #include <linux/types.h>
-#include <linux/in.h>
-#include <linux/in6.h>
-#include <linux/l2tp.h>
+
 
 /* Structure used to connect() the socket to a particular tunnel UDP
- * socket over IPv4.
+ * socket.
  */
 struct pppol2tp_addr {
 	__kernel_pid_t	pid;		/* pid that owns the fd.
@@ -33,20 +30,6 @@ struct pppol2tp_addr {
 
 	__u16 s_tunnel, s_session;	/* For matching incoming packets */
 	__u16 d_tunnel, d_session;	/* For sending outgoing packets */
-};
-
-/* Structure used to connect() the socket to a particular tunnel UDP
- * socket over IPv6.
- */
-struct pppol2tpin6_addr {
-	__kernel_pid_t	pid;		/* pid that owns the fd.
-					 * 0 => current */
-	int	fd;			/* FD of UDP socket to use */
-
-	__u16 s_tunnel, s_session;	/* For matching incoming packets */
-	__u16 d_tunnel, d_session;	/* For sending outgoing packets */
-
-	struct sockaddr_in6 addr;	/* IP address and port to send to */
 };
 
 /* The L2TPv3 protocol changes tunnel and session ids from 16 to 32
@@ -63,19 +46,8 @@ struct pppol2tpv3_addr {
 	__u32 d_tunnel, d_session;	/* For sending outgoing packets */
 };
 
-struct pppol2tpv3in6_addr {
-	__kernel_pid_t	pid;		/* pid that owns the fd.
-					 * 0 => current */
-	int	fd;			/* FD of UDP or IP socket to use */
-
-	__u32 s_tunnel, s_session;	/* For matching incoming packets */
-	__u32 d_tunnel, d_session;	/* For sending outgoing packets */
-
-	struct sockaddr_in6 addr;	/* IP address and port to send to */
-};
-
 /* Socket options:
- * DEBUG	- bitmask of debug message categories (not used)
+ * DEBUG	- bitmask of debug message categories
  * SENDSEQ	- 0 => don't send packets with sequence numbers
  *		  1 => send packets with sequence numbers
  * RECVSEQ	- 0 => receive packet sequence numbers are optional
@@ -92,14 +64,16 @@ enum {
 	PPPOL2TP_SO_REORDERTO	= 5,
 };
 
-/* Debug message categories for the DEBUG socket option (deprecated) */
+/* Debug message categories for the DEBUG socket option */
 enum {
-	PPPOL2TP_MSG_DEBUG	= L2TP_MSG_DEBUG,
-	PPPOL2TP_MSG_CONTROL	= L2TP_MSG_CONTROL,
-	PPPOL2TP_MSG_SEQ	= L2TP_MSG_SEQ,
-	PPPOL2TP_MSG_DATA	= L2TP_MSG_DATA,
+	PPPOL2TP_MSG_DEBUG	= (1 << 0),	/* verbose debug (if
+						 * compiled in) */
+	PPPOL2TP_MSG_CONTROL	= (1 << 1),	/* userspace - kernel
+						 * interface */
+	PPPOL2TP_MSG_SEQ	= (1 << 2),	/* sequence numbers */
+	PPPOL2TP_MSG_DATA	= (1 << 3),	/* data packets */
 };
 
 
 
-#endif /* __LINUX_IF_PPPOL2TP_H */
+#endif

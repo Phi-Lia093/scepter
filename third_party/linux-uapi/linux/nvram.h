@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 #ifndef _LINUX_NVRAM_H
 #define _LINUX_NVRAM_H
 
@@ -14,4 +13,4 @@
 #define NVRAM_OFFSET(x)   ((x)-NVRAM_FIRST_BYTE)
 
 
-#endif /* _LINUX_NVRAM_H */
+#endif  /* _LINUX_NVRAM_H */

@@ -1,9 +1,12 @@
-/* SPDX-License-Identifier: GPL-2.0+ WITH Linux-syscall-note */
+#ifndef __HID_H
+#define __HID_H
+
 /*
  *  Copyright (c) 1999 Andreas Gal
  *  Copyright (c) 2000-2001 Vojtech Pavlik
  *  Copyright (c) 2006-2007 Jiri Kosina
  */
+
 /*
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -23,10 +26,6 @@
  * e-mail - mail your message to <vojtech@ucw.cz>, or by paper mail:
  * Vojtech Pavlik, Simunkova 1594, Prague 8, 182 00 Czech Republic
  */
-#ifndef __HID_H
-#define __HID_H
-
-
 
 /*
  * USB HID (Human Interface Device) interface class code
@@ -43,29 +42,15 @@
 #define USB_INTERFACE_PROTOCOL_MOUSE	2
 
 /*
- * HID report types --- Ouch! HID spec says 1 2 3!
- */
-
-enum hid_report_type {
-	HID_INPUT_REPORT		= 0,
-	HID_OUTPUT_REPORT		= 1,
-	HID_FEATURE_REPORT		= 2,
-
-	HID_REPORT_TYPES,
-};
-
-/*
  * HID class requests
  */
 
-enum hid_class_request {
-	HID_REQ_GET_REPORT		= 0x01,
-	HID_REQ_GET_IDLE		= 0x02,
-	HID_REQ_GET_PROTOCOL		= 0x03,
-	HID_REQ_SET_REPORT		= 0x09,
-	HID_REQ_SET_IDLE		= 0x0A,
-	HID_REQ_SET_PROTOCOL		= 0x0B,
-};
+#define HID_REQ_GET_REPORT		0x01
+#define HID_REQ_GET_IDLE		0x02
+#define HID_REQ_GET_PROTOCOL		0x03
+#define HID_REQ_SET_REPORT		0x09
+#define HID_REQ_SET_IDLE		0x0A
+#define HID_REQ_SET_PROTOCOL		0x0B
 
 /*
  * HID class descriptor types
@@ -78,4 +63,5 @@ enum hid_class_request {
 #define HID_MAX_DESCRIPTOR_SIZE		4096
 
 
-#endif /* __HID_H */
+#endif
+

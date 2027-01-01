@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 #ifndef _ASM_X86_SIGNAL_H
 #define _ASM_X86_SIGNAL_H
 
@@ -16,7 +15,6 @@ struct siginfo;
 typedef unsigned long sigset_t;
 
 #endif /* __ASSEMBLY__ */
-
 
 #define SIGHUP		 1
 #define SIGINT		 2
@@ -60,7 +58,37 @@ typedef unsigned long sigset_t;
 #define SIGRTMIN	32
 #define SIGRTMAX	_NSIG
 
+/*
+ * SA_FLAGS values:
+ *
+ * SA_ONSTACK indicates that a registered stack_t will be used.
+ * SA_RESTART flag to get restarting signals (which were the default long ago)
+ * SA_NOCLDSTOP flag to turn off SIGCHLD when children stop.
+ * SA_RESETHAND clears the handler when the signal is delivered.
+ * SA_NOCLDWAIT flag on SIGCHLD to inhibit zombies.
+ * SA_NODEFER prevents the current signal from being masked in the handler.
+ *
+ * SA_ONESHOT and SA_NOMASK are the historical Linux names for the Single
+ * Unix names RESETHAND and NODEFER respectively.
+ */
+#define SA_NOCLDSTOP	0x00000001u
+#define SA_NOCLDWAIT	0x00000002u
+#define SA_SIGINFO	0x00000004u
+#define SA_ONSTACK	0x08000000u
+#define SA_RESTART	0x10000000u
+#define SA_NODEFER	0x40000000u
+#define SA_RESETHAND	0x80000000u
+
+#define SA_NOMASK	SA_NODEFER
+#define SA_ONESHOT	SA_RESETHAND
+
 #define SA_RESTORER	0x04000000
+
+/*
+ * sigaltstack controls
+ */
+#define SS_ONSTACK	1
+#define SS_DISABLE	2
 
 #define MINSIGSTKSZ	2048
 #define SIGSTKSZ	8192
@@ -70,8 +98,10 @@ typedef unsigned long sigset_t;
 #ifndef __ASSEMBLY__
 
 
-/* Here we must cater to libcs that poke about in kernel headers.  */
+#define __ARCH_HAS_SA_RESTORER
+
 #ifdef __i386__
+/* Here we must cater to libcs that poke about in kernel headers.  */
 
 struct sigaction {
 	union {
@@ -95,12 +125,16 @@ struct sigaction {
 	sigset_t sa_mask;		/* mask last for extensibility */
 };
 
+struct k_sigaction {
+	struct sigaction sa;
+};
+
 #endif /* !__i386__ */
 
 typedef struct sigaltstack {
 	void *ss_sp;
 	int ss_flags;
-	__kernel_size_t ss_size;
+	size_t ss_size;
 } stack_t;
 
 #endif /* __ASSEMBLY__ */

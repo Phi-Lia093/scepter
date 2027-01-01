@@ -1,4 +1,6 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+#ifndef _GAMEPORT_H
+#define _GAMEPORT_H
+
 /*
  *  Copyright (c) 1999-2002 Vojtech Pavlik
  *
@@ -6,9 +8,6 @@
  * under the terms of the GNU General Public License version 2 as published by
  * the Free Software Foundation.
  */
-#ifndef _GAMEPORT_H
-#define _GAMEPORT_H
-
 
 
 #define GAMEPORT_MODE_DISABLED		0
@@ -26,4 +25,4 @@
 #define GAMEPORT_ID_VENDOR_GRAVIS	0x0009
 #define GAMEPORT_ID_VENDOR_GUILLEMOT	0x000a
 
-#endif /* _GAMEPORT_H */
+#endif

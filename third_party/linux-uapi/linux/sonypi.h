@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0+ WITH Linux-syscall-note */
 /*
  * Sony Programmable I/O Control Device driver for VAIO
  *
@@ -144,4 +143,4 @@
 #define SONYPI_IOCGTEMP		_IOR('v', 12, __u8)
 
 
-#endif /* _SONYPI_H_ */
+#endif				/* _SONYPI_H_ */

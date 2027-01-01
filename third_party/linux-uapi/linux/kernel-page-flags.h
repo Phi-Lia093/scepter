@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 #ifndef LINUX_KERNEL_PAGE_FLAGS_H
 #define LINUX_KERNEL_PAGE_FLAGS_H
 
@@ -31,10 +30,6 @@
 #define KPF_NOPAGE		20
 
 #define KPF_KSM			21
-#define KPF_THP			22
-#define KPF_OFFLINE		23
-#define KPF_ZERO_PAGE		24
-#define KPF_IDLE		25
-#define KPF_PGTABLE		26
+
 
 #endif /* LINUX_KERNEL_PAGE_FLAGS_H */

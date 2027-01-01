@@ -1,4 +1,6 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
+#ifndef _SERIO_H
+#define _SERIO_H
+
 /*
  * Copyright (C) 1999-2002 Vojtech Pavlik
 *
@@ -6,10 +8,7 @@
  * under the terms of the GNU General Public License version 2 as published by
  * the Free Software Foundation.
  */
-#ifndef _SERIO_H
-#define _SERIO_H
 
-#include <linux/const.h>
 #include <linux/ioctl.h>
 
 #define SPIOCSTYPE	_IOW('q', 0x01, unsigned long)
@@ -18,10 +17,9 @@
 /*
  * bit masks for use in "interrupt" flags (3rd argument)
  */
-#define SERIO_TIMEOUT	_BITUL(0)
-#define SERIO_PARITY	_BITUL(1)
-#define SERIO_FRAME	_BITUL(2)
-#define SERIO_OOB_DATA	_BITUL(3)
+#define SERIO_TIMEOUT	1
+#define SERIO_PARITY	2
+#define SERIO_FRAME	4
 
 /*
  * Serio types
@@ -78,10 +76,5 @@
 #define SERIO_HAMPSHIRE	0x3b
 #define SERIO_PS2MULT	0x3c
 #define SERIO_TSC40	0x3d
-#define SERIO_WACOM_IV	0x3e
-#define SERIO_EGALAX	0x3f
-#define SERIO_PULSE8_CEC	0x40
-#define SERIO_RAINSHADOW_CEC	0x41
-#define SERIO_FSIA6B	0x42
 
-#endif /* _SERIO_H */
+#endif

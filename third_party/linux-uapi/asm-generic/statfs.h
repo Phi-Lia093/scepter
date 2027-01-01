@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 #ifndef _GENERIC_STATFS_H
 #define _GENERIC_STATFS_H
 
@@ -14,7 +13,7 @@
  */
 #ifndef __statfs_word
 #if __BITS_PER_LONG == 64
-#define __statfs_word __kernel_long_t
+#define __statfs_word long
 #else
 #define __statfs_word __u32
 #endif
@@ -81,4 +80,4 @@ struct compat_statfs64 {
 	__u32 f_spare[4];
 } ARCH_PACK_COMPAT_STATFS64;
 
-#endif /* _GENERIC_STATFS_H */
+#endif

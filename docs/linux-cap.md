@@ -8,18 +8,23 @@ syscall and structure layouts.)
 
 References used for the audit:
 
-- vendored Linux UAPI headers: `third_party/linux-uapi` (Alpine
-  `linux-headers-6.6-r0`, x86 package: `linux/`, `asm/`, `asm-generic/`,
-  `misc/`, `mtd/`, `rdma/`, `scsi/`, `sound/`, `video/`, `xen/`).  These are
-  the 6.6 headers; the reference syscall table is `asm/unistd_32.h` (442
-  `__NR_*` names).  The package also contains the x86-64 (`*_64`) headers;
-  they are **not** a supported ABI here.
+- vendored Linux UAPI headers: `third_party/linux-uapi` (Linux 3.2 UAPI from
+  Debian 7 wheezy, `linux-libc-dev` 3.2.41-2+deb7u2 i386: `linux/`, `asm/`,
+  `asm-generic/`, `mtd/`, `rdma/`, `sound/`, `video/`, `xen/`).  The reference
+  syscall table is `asm/unistd_32.h` (345 `__NR_*` names).  The tree was
+  switched from Linux 6.6 to the 3.2 baseline for this audit; post-3.2 calls
+  that Scepter happens to implement are listed separately in Appendix C.
 - Scepter's syscall numbers: `include/kernel/syscall.h`, `kernel/syscall.c`
   and the detailed per-call reference in [syscalls.md](syscalls.md).
 - kernel source: `kernel/process.c`, `kernel/signal.c`, `fs/fs.h`,
   `include/linux/*.h`, `include/asm/ldt.h`, device ioctl handlers.
 
 ## 1. Syscall coverage in one table
+
+The coverage table below is audited against the Linux 3.2 i386 baseline.
+Entries with numbers above 348 (statx, time64 calls, direct socket calls,
+close_range, and similar) are post-3.2 extensions shown for orientation and
+excluded from the 3.2 counts; Appendix C lists those that Scepter implements.
 
 | Area | Supported (i386 numbers) | Not supported / partial |
 | --- | --- | --- |
@@ -34,13 +39,21 @@ References used for the audit:
 | Modules, kernel and admin | `init_module`128, `delete_module`129, `reboot`88, `sethostname`74, `setdomainname`121, `uname`122, `sysinfo`116 | `finit_module`350, `syslog`103, `kexec_load`283, `quotactl_fd`443, `perf_event_open`336, `bpf`357, `seccomp`354, `keyctl`286-288, `kcmp`349, `acct`51, `pivot_root`217, `uselib`86, obsolete module calls 127/130/167, `sysfs`135, `_sysctl`149, `nfsservctl`169, `afs_syscall`137, `getpmsg`188/`putpmsg`189, `vserver`273, `idle`112, `break`17, `stty`31, `gtty`32, prof/profil 44/98, lock/mpx/ustat 53/56/62. |
 | Security / namespaces / cgroups | — (none) | `seccomp`, `bpf`, Landlock (444-446), `userfaultfd`, `memfd_secret`447, `process_mrelease`448, `futex_waitv`449, `cachestat`451; `unshare`310, `setns`346, `clone3`435, new mount API 428-433, `mount_setattr`442, `open_tree`428/`move_mount`429, cgroup and keyring UAPI. |
 
-Counts: of the 442 Linux i386 syscall names in the 6.6 UAPI header,
-**196 numbers have a dispatch entry in `syscall_handler`** (195 effective
-handlers plus `clock_nanosleep_time64` returning `-ENOSYS`) and **246 numbers
-have no handler** (unknown numbers log
-`[SYSCALL] Unknown syscall number` and return `-ENOSYS`).  `docs/syscalls.md`
-lists the implemented table with dispatch targets and behavioural notes; the
-appendix below lists the missing i386 numbers.
+Counts against the Linux 3.2 i386 UAPI (`asm/unistd_32.h`):
+
+- **345 `__NR_*` names** exist in the vendored 3.2 syscall table.
+- **171 of those names have a dispatch entry in `syscall_handler`**, and all
+  171 have effective handlers.
+- **174 have no handler** (unknown numbers log `[SYSCALL] Unknown syscall
+  number` and return `-ENOSYS`).
+- Scepter's kernel header also defines **25 post-3.2 numbers** (Appendix C):
+  24 are implemented and `clock_nanosleep_time64` is an intentional `-ENOSYS`
+  fallback.  The total dispatch table is therefore **196 entries: 195 effective
+  handlers plus one ENOSYS stub**.
+
+`docs/syscalls.md` lists the dispatch table with targets and behavioural
+notes.  Appendix A lists the missing 3.2 names, Appendix B the implemented 3.2
+names, and Appendix C the post-3.2 implemented extensions.
 
 ## 2. x86 (i386) architecture specifics
 
@@ -127,13 +140,15 @@ compatibility layer.  Supported/known groups:
 
 - **IPC:** none of the Linux IPC namespace (SysV IPC, POSIX message queues,
   futex, eventfd, epoll, AIO, io_uring).
-- **Header caveat:** `third_party/linux-uapi` contains ~1000 headers (Linux
-  6.6, x86 package).  Having a header (e.g. `linux/bpf.h`, `linux/io_uring.h`,
-  `linux/epoll.h`, `linux/inotify.h`, `linux/futex.h`, `linux/keyctl.h`,
-  `linux/seccomp.h`, `asm/prctl.h`, `asm/ptrace.h`) does **not** mean the
-  kernel implements the corresponding ABI; only the groups listed above are
-  supported.  Conversely Scepter mirrors the small subset it needs in
-  `include/linux/*.h` and `include/asm/ldt.h`.
+- **Header caveat:** `third_party/linux-uapi` contains 654 headers from the
+  Linux 3.2 i386 `linux-libc-dev` package.  Having a header (for example
+  `linux/netlink.h`, `linux/inotify.h`, `linux/futex.h`, `linux/keyctl.h`,
+  `linux/if_packet.h`, `asm/ptrace.h`) does **not** mean the kernel implements
+  the corresponding ABI; only the groups listed above are supported.
+  Conversely Scepter mirrors the small subset it needs in `include/linux/*.h`
+  and `include/asm/ldt.h`.  Linux 3.2 predates many modern headers and calls;
+  those are not part of this baseline.  Scepter's own syscall header still
+  carries 25 post-3.2 extension numbers (Appendix C).
 
 ## 5. Practical compatibility notes
 
@@ -151,11 +166,11 @@ compatibility layer.  Supported/known groups:
   `faccessat`/`fchmodat` flag handling, statx basic fields, `prctl`
   `PR_SET_NAME` only, etc.) see [syscalls.md](syscalls.md).
 
-## Appendix A — i386 syscall numbers without a handler (246)
+## Appendix A — Linux 3.2 i386 syscall numbers without a handler (174)
 
-The following Linux i386 `__NR_*` names (from `asm/unistd_32.h`, 6.6 headers)
-have no `syscall_handler` case.  Also see the compatibility families in
-section 1 for which of these are obsolete 16-bit/old ABI calls.
+The following Linux 3.2 i386 `__NR_*` names (from `asm/unistd_32.h`) have no
+`syscall_handler` case.  Also see the compatibility families in section 1 for
+which of these are obsolete 16-bit/old ABI calls.
 
 ```text
 0 restart_syscall, 16 lchown, 17 break, 18 oldstat, 23 setuid, 24 getuid
@@ -165,48 +180,36 @@ section 1 for which of these are obsolete 16-bit/old ABI calls.
 67 sigaction, 68 sgetmask, 69 ssetmask, 70 setreuid, 71 setregid, 72 sigsuspend
 73 sigpending, 80 getgroups, 81 setgroups, 84 oldlstat, 86 uselib, 89 readdir
 90 mmap, 95 fchown, 98 profil, 99 statfs, 100 fstatfs, 101 ioperm
-103 syslog, 106 stat, 107 lstat, 108 fstat, 109 olduname
-110 iopl, 111 vhangup, 112 idle, 113 vm86old, 117 ipc, 123 modify_ldt
-124 adjtimex, 126 sigprocmask, 127 create_module, 130 get_kernel_syms, 131 quotactl, 134 bdflush
-135 sysfs, 137 afs_syscall, 138 setfsuid, 139 setfsgid, 141 getdents, 142 _newselect
-144 msync, 149 _sysctl, 156 sched_setscheduler, 163 mremap, 164 setresuid, 165 getresuid
-166 vm86, 167 query_module, 169 nfsservctl, 170 setresgid, 171 getresgid, 178 rt_sigqueueinfo
-182 chown, 184 capget, 185 capset, 188 getpmsg, 189 putpmsg, 217 pivot_root
-218 mincore, 219 madvise, 224 gettid, 225 readahead, 226 setxattr, 227 lsetxattr
-228 fsetxattr, 229 getxattr, 230 lgetxattr, 231 fgetxattr, 232 listxattr, 233 llistxattr
-234 flistxattr, 235 removexattr, 236 lremovexattr, 237 fremovexattr, 239 sendfile64, 240 futex
-241 sched_setaffinity, 242 sched_getaffinity, 245 io_setup, 246 io_destroy, 247 io_getevents, 248 io_submit
-249 io_cancel, 253 lookup_dcookie, 254 epoll_create, 255 epoll_ctl, 256 epoll_wait, 257 remap_file_pages
-259 timer_create, 260 timer_settime, 261 timer_gettime, 262 timer_getoverrun, 263 timer_delete, 264 clock_settime
-272 fadvise64_64, 273 vserver, 274 mbind, 275 get_mempolicy, 276 set_mempolicy, 277 mq_open
-278 mq_unlink, 279 mq_timedsend, 280 mq_timedreceive, 281 mq_notify, 282 mq_getsetattr, 283 kexec_load
-284 waitid, 286 add_key, 287 request_key, 288 keyctl, 289 ioprio_set, 290 ioprio_get
-291 inotify_init, 292 inotify_add_watch, 293 inotify_rm_watch, 294 migrate_pages, 308 pselect6, 309 ppoll
-310 unshare, 311 set_robust_list, 312 get_robust_list, 313 splice, 314 sync_file_range, 315 tee
-316 vmsplice, 317 move_pages, 319 epoll_pwait, 321 signalfd, 322 timerfd_create, 323 eventfd
-324 fallocate, 325 timerfd_settime, 326 timerfd_gettime, 327 signalfd4, 328 eventfd2, 329 epoll_create1
-332 inotify_init1, 333 preadv, 334 pwritev, 335 rt_tgsigqueueinfo, 336 perf_event_open
-338 fanotify_init, 339 fanotify_mark, 341 name_to_handle_at, 342 open_by_handle_at, 343 clock_adjtime
-346 setns, 347 process_vm_readv, 348 process_vm_writev, 349 kcmp, 350 finit_module, 351 sched_setattr
-352 sched_getattr, 354 seccomp, 356 memfd_create, 357 bpf, 358 execveat
-374 userfaultfd, 376 mlock2, 377 copy_file_range, 378 preadv2
-379 pwritev2, 380 pkey_mprotect, 381 pkey_alloc, 382 pkey_free, 384 arch_prctl, 385 io_pgetevents
-386 rseq, 393 semget, 394 semctl, 395 shmget, 396 shmctl, 397 shmat
-398 shmdt, 399 msgget, 400 msgsnd, 401 msgrcv, 402 msgctl, 404 clock_settime64
-405 clock_adjtime64, 408 timer_gettime64, 409 timer_settime64, 410 timerfd_gettime64, 411 timerfd_settime64, 413 pselect6_time64
-414 ppoll_time64, 416 io_pgetevents_time64, 417 recvmmsg_time64, 418 mq_timedsend_time64, 419 mq_timedreceive_time64, 420 semtimedop_time64
-422 futex_time64, 423 sched_rr_get_interval_time64, 424 pidfd_send_signal, 425 io_uring_setup, 426 io_uring_enter, 427 io_uring_register
-428 open_tree, 429 move_mount, 430 fsopen, 431 fsconfig, 432 fsmount, 433 fspick
-434 pidfd_open, 435 clone3, 437 openat2, 438 pidfd_getfd, 439 faccessat2, 440 process_madvise
-441 epoll_pwait2, 442 mount_setattr, 443 quotactl_fd, 444 landlock_create_ruleset, 445 landlock_add_rule, 446 landlock_restrict_self
-447 memfd_secret, 448 process_mrelease, 449 futex_waitv, 450 set_mempolicy_home_node, 451 cachestat, 452 fchmodat2
+103 syslog, 106 stat, 107 lstat, 108 fstat, 109 olduname, 110 iopl
+111 vhangup, 112 idle, 113 vm86old, 117 ipc, 123 modify_ldt, 124 adjtimex
+126 sigprocmask, 127 create_module, 130 get_kernel_syms, 131 quotactl, 134 bdflush, 135 sysfs
+137 afs_syscall, 138 setfsuid, 139 setfsgid, 141 getdents, 142 _newselect, 144 msync
+149 _sysctl, 156 sched_setscheduler, 163 mremap, 164 setresuid, 165 getresuid, 166 vm86
+167 query_module, 169 nfsservctl, 170 setresgid, 171 getresgid, 178 rt_sigqueueinfo, 182 chown
+184 capget, 185 capset, 188 getpmsg, 189 putpmsg, 217 pivot_root, 218 mincore
+219 madvise1, 224 gettid, 225 readahead, 226 setxattr, 227 lsetxattr, 228 fsetxattr
+229 getxattr, 230 lgetxattr, 231 fgetxattr, 232 listxattr, 233 llistxattr, 234 flistxattr
+235 removexattr, 236 lremovexattr, 237 fremovexattr, 239 sendfile64, 240 futex, 241 sched_setaffinity
+242 sched_getaffinity, 245 io_setup, 246 io_destroy, 247 io_getevents, 248 io_submit, 249 io_cancel
+253 lookup_dcookie, 254 epoll_create, 255 epoll_ctl, 256 epoll_wait, 257 remap_file_pages, 259 timer_create
+260 timer_settime, 261 timer_gettime, 262 timer_getoverrun, 263 timer_delete, 264 clock_settime, 272 fadvise64_64
+273 vserver, 274 mbind, 275 get_mempolicy, 276 set_mempolicy, 277 mq_open, 278 mq_unlink
+279 mq_timedsend, 280 mq_timedreceive, 281 mq_notify, 282 mq_getsetattr, 283 kexec_load, 284 waitid
+286 add_key, 287 request_key, 288 keyctl, 289 ioprio_set, 290 ioprio_get, 291 inotify_init
+292 inotify_add_watch, 293 inotify_rm_watch, 294 migrate_pages, 308 pselect6, 309 ppoll, 310 unshare
+311 set_robust_list, 312 get_robust_list, 313 splice, 314 sync_file_range, 315 tee, 316 vmsplice
+317 move_pages, 319 epoll_pwait, 321 signalfd, 322 timerfd_create, 323 eventfd, 324 fallocate
+325 timerfd_settime, 326 timerfd_gettime, 327 signalfd4, 328 eventfd2, 329 epoll_create1, 332 inotify_init1
+333 preadv, 334 pwritev, 335 rt_tgsigqueueinfo, 336 perf_event_open, 338 fanotify_init, 339 fanotify_mark
+341 name_to_handle_at, 342 open_by_handle_at, 343 clock_adjtime, 346 setns, 347 process_vm_readv, 348 process_vm_writev
 ```
 
+## Appendix B — implemented Linux 3.2 i386 syscall numbers (171)
 
-## Appendix B — implemented i386 syscall numbers (196)
-
-Generated from `include/kernel/syscall.h` + `kernel/syscall.c`; names are the
-Linux i386 names from `asm/unistd_32.h`.
+Generated by intersecting `include/kernel/syscall.h` with the Linux 3.2
+`asm/unistd_32.h` names.  Aliases are shown with the Linux 3.2 spelling
+(`140 _llseek`, `180 pread64`, `181 pwrite64`), matching their dispatch
+targets.
 
 ```text
 1 exit, 2 fork, 3 read, 4 write, 5 open, 6 close
@@ -219,28 +222,38 @@ Linux i386 names from `asm/unistd_32.h`.
 66 setsid, 74 sethostname, 75 setrlimit, 76 getrlimit, 77 getrusage, 78 gettimeofday
 79 settimeofday, 82 select, 83 symlink, 85 readlink, 87 swapon, 88 reboot
 91 munmap, 92 truncate, 93 ftruncate, 94 fchmod, 96 getpriority, 97 setpriority
-102 socketcall, 104 setitimer, 105 getitimer, 114 wait4, 115 swapoff, 116 sysinfo, 118 fsync
-119 sigreturn, 120 clone, 121 setdomainname, 122 uname, 125 mprotect, 128 init_module
-129 delete_module, 132 getpgid, 133 fchdir, 136 personality, 140 _llseek, 143 flock
-145 readv, 146 writev, 147 getsid, 148 fdatasync, 150 mlock, 151 munlock
-152 mlockall, 153 munlockall, 154 sched_setparam, 155 sched_getparam, 157 sched_getscheduler, 158 sched_yield
-159 sched_get_priority_max, 160 sched_get_priority_min, 161 sched_rr_get_interval, 162 nanosleep, 168 poll, 172 prctl
-173 rt_sigreturn, 174 rt_sigaction, 175 rt_sigprocmask, 176 rt_sigpending, 177 rt_sigtimedwait, 179 rt_sigsuspend
-180 pread64, 181 pwrite64, 183 getcwd, 186 sigaltstack, 187 sendfile, 190 vfork
-191 ugetrlimit, 192 mmap2, 193 truncate64, 194 ftruncate64, 195 stat64, 196 lstat64
-197 fstat64, 198 lchown32, 199 getuid32, 200 getgid32, 201 geteuid32, 202 getegid32
-203 setreuid32, 204 setregid32, 205 getgroups32, 206 setgroups32, 207 fchown32, 208 setresuid32
-209 getresuid32, 210 setresgid32, 211 getresgid32, 212 chown32, 213 setuid32, 214 setgid32
-215 setfsuid32, 216 setfsgid32, 220 getdents64, 221 fcntl64, 238 tkill, 243 set_thread_area
-244 get_thread_area, 250 fadvise64, 252 exit_group, 258 set_tid_address, 265 clock_gettime, 266 clock_getres
-267 clock_nanosleep, 268 statfs64, 269 fstatfs64, 270 tgkill, 271 utimes, 295 openat
-296 mkdirat, 297 mknodat, 298 fchownat, 299 futimesat, 300 fstatat64, 301 unlinkat
-302 renameat, 303 linkat, 304 symlinkat, 305 readlinkat, 306 fchmodat, 307 faccessat
-318 getcpu, 320 utimensat, 330 dup3, 331 pipe2, 337 recvmmsg, 340 prlimit64, 344 syncfs, 345 sendmmsg
-353 renameat2, 355 getrandom, 359 socket, 360 socketpair, 361 bind, 362 connect, 363 listen
-364 accept4, 365 getsockopt, 366 setsockopt, 367 getsockname, 368 getpeername, 369 sendto
-370 sendmsg, 371 recvfrom, 372 recvmsg, 373 shutdown, 375 membarrier, 383 statx
-403 clock_gettime64, 406 clock_getres_time64
-407 clock_nanosleep_time64, 412 utimensat_time64, 421 rt_sigtimedwait_time64, 436 close_range
+102 socketcall, 104 setitimer, 105 getitimer, 114 wait4, 115 swapoff, 116 sysinfo
+118 fsync, 119 sigreturn, 120 clone, 121 setdomainname, 122 uname, 125 mprotect
+128 init_module, 129 delete_module, 132 getpgid, 133 fchdir, 136 personality, 140 _llseek
+143 flock, 145 readv, 146 writev, 147 getsid, 148 fdatasync, 150 mlock
+151 munlock, 152 mlockall, 153 munlockall, 154 sched_setparam, 155 sched_getparam, 157 sched_getscheduler
+158 sched_yield, 159 sched_get_priority_max, 160 sched_get_priority_min, 161 sched_rr_get_interval, 162 nanosleep, 168 poll
+172 prctl, 173 rt_sigreturn, 174 rt_sigaction, 175 rt_sigprocmask, 176 rt_sigpending, 177 rt_sigtimedwait
+179 rt_sigsuspend, 180 pread64, 181 pwrite64, 183 getcwd, 186 sigaltstack, 187 sendfile
+190 vfork, 191 ugetrlimit, 192 mmap2, 193 truncate64, 194 ftruncate64, 195 stat64
+196 lstat64, 197 fstat64, 198 lchown32, 199 getuid32, 200 getgid32, 201 geteuid32
+202 getegid32, 203 setreuid32, 204 setregid32, 205 getgroups32, 206 setgroups32, 207 fchown32
+208 setresuid32, 209 getresuid32, 210 setresgid32, 211 getresgid32, 212 chown32, 213 setuid32
+214 setgid32, 215 setfsuid32, 216 setfsgid32, 220 getdents64, 221 fcntl64, 238 tkill
+243 set_thread_area, 244 get_thread_area, 250 fadvise64, 252 exit_group, 258 set_tid_address, 265 clock_gettime
+266 clock_getres, 267 clock_nanosleep, 268 statfs64, 269 fstatfs64, 270 tgkill, 271 utimes
+295 openat, 296 mkdirat, 297 mknodat, 298 fchownat, 299 futimesat, 300 fstatat64
+301 unlinkat, 302 renameat, 303 linkat, 304 symlinkat, 305 readlinkat, 306 fchmodat
+307 faccessat, 318 getcpu, 320 utimensat, 330 dup3, 331 pipe2, 337 recvmmsg
+340 prlimit64, 344 syncfs, 345 sendmmsg
 ```
 
+## Appendix C — post-3.2 extensions implemented by Scepter (25)
+
+These numbers do not exist in the Linux 3.2 `asm/unistd_32.h` baseline.  They
+are dispatch entries in Scepter's kernel header and are kept for compatibility
+with newer musl/userland expectations.  `clock_nanosleep_time64`407 is the one
+intentional `-ENOSYS` stub; the other 24 numbers have effective handlers.
+
+```text
+353 renameat2, 355 getrandom, 359 socket, 360 socketpair, 361 bind, 362 connect
+363 listen, 364 accept4, 365 getsockopt, 366 setsockopt, 367 getsockname, 368 getpeername
+369 sendto, 370 sendmsg, 371 recvfrom, 372 recvmsg, 373 shutdown, 375 membarrier
+383 statx, 403 clock_gettime64, 406 clock_getres_time64, 407 clock_nanosleep_time64, 412 utimensat_time64, 421 rt_sigtimedwait_time64
+436 close_range
+```

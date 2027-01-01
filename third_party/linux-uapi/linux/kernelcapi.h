@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 /*
  * $Id: kernelcapi.h,v 1.8.6.2 2001/02/07 11:31:31 kai Exp $
  * 
@@ -45,4 +44,4 @@ typedef struct kcapi_carddef {
 
 
 
-#endif /* __KERNELCAPI_H__ */
+#endif				/* __KERNELCAPI_H__ */

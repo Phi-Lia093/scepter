@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 /*
  * linux/mii.h: definitions for MII-compatible transceivers
  * Originally drivers/net/sunhme.h.
@@ -10,7 +9,6 @@
 #define __LINUX_MII_H__
 
 #include <linux/types.h>
-#include <linux/ethtool.h>
 
 /* Generic MII registers. */
 #define MII_BMCR		0x00	/* Basic mode control register */
@@ -22,8 +20,6 @@
 #define MII_EXPANSION		0x06	/* Expansion register          */
 #define MII_CTRL1000		0x09	/* 1000BASE-T control          */
 #define MII_STAT1000		0x0a	/* 1000BASE-T status           */
-#define	MII_MMD_CTRL		0x0d	/* MMD Access Control Register */
-#define	MII_MMD_DATA		0x0e	/* MMD Access Data Register */
 #define MII_ESTATUS		0x0f	/* Extended Status             */
 #define MII_DCOUNTER		0x12	/* Disconnect counter          */
 #define MII_FCSCOUNTER		0x13	/* False carrier counter       */
@@ -49,7 +45,6 @@
 #define BMCR_SPEED100		0x2000	/* Select 100Mbps              */
 #define BMCR_LOOPBACK		0x4000	/* TXD loopback bits           */
 #define BMCR_RESET		0x8000	/* Reset to default state      */
-#define BMCR_SPEED10		0x0000	/* Select 10Mbps               */
 
 /* Basic mode status register. */
 #define BMSR_ERCAP		0x0001	/* Ext-reg capability          */
@@ -121,8 +116,6 @@
 #define EXPANSION_MFAULTS	0x0010	/* Multiple faults detected    */
 #define EXPANSION_RESV		0xffe0	/* Unused...                   */
 
-#define ESTATUS_1000_XFULL	0x8000	/* Can do 1000BaseX Full       */
-#define ESTATUS_1000_XHALF	0x4000	/* Can do 1000BaseX Half       */
 #define ESTATUS_1000_TFULL	0x2000	/* Can do 1000BT Full          */
 #define ESTATUS_1000_THALF	0x1000	/* Can do 1000BT Half          */
 
@@ -131,33 +124,13 @@
 #define NWAYTEST_LOOPBACK	0x0100	/* Enable loopback for N-way   */
 #define NWAYTEST_RESV2		0xfe00	/* Unused...                   */
 
-/* MAC and PHY tx_config_Reg[15:0] for SGMII in-band auto-negotiation.*/
-#define ADVERTISE_SGMII		0x0001	/* MAC can do SGMII            */
-#define LPA_SGMII		0x0001	/* PHY can do SGMII            */
-#define LPA_SGMII_SPD_MASK	0x0c00	/* SGMII speed mask            */
-#define LPA_SGMII_FULL_DUPLEX	0x1000	/* SGMII full duplex           */
-#define LPA_SGMII_DPX_SPD_MASK	0x1C00	/* SGMII duplex and speed bits */
-#define LPA_SGMII_10		0x0000	/* 10Mbps                      */
-#define LPA_SGMII_10HALF	0x0000	/* Can do 10mbps half-duplex   */
-#define LPA_SGMII_10FULL	0x1000	/* Can do 10mbps full-duplex   */
-#define LPA_SGMII_100		0x0400	/* 100Mbps                     */
-#define LPA_SGMII_100HALF	0x0400	/* Can do 100mbps half-duplex  */
-#define LPA_SGMII_100FULL	0x1400	/* Can do 100mbps full-duplex  */
-#define LPA_SGMII_1000		0x0800	/* 1000Mbps                    */
-#define LPA_SGMII_1000HALF	0x0800	/* Can do 1000mbps half-duplex */
-#define LPA_SGMII_1000FULL	0x1800	/* Can do 1000mbps full-duplex */
-#define LPA_SGMII_LINK		0x8000	/* PHY link with copper-side partner */
-
 /* 1000BASE-T Control register */
 #define ADVERTISE_1000FULL	0x0200  /* Advertise 1000BASE-T full duplex */
 #define ADVERTISE_1000HALF	0x0100  /* Advertise 1000BASE-T half duplex */
-#define CTL1000_PREFER_MASTER	0x0400  /* prefer to operate as master */
 #define CTL1000_AS_MASTER	0x0800
 #define CTL1000_ENABLE_MASTER	0x1000
 
 /* 1000BASE-T Status register */
-#define LPA_1000MSFAIL		0x8000	/* Master/Slave resolution failure */
-#define LPA_1000MSRES		0x4000	/* Master/Slave resolution status */
 #define LPA_1000LOCALRXOK	0x2000	/* Link partner local receiver status */
 #define LPA_1000REMRXOK		0x1000	/* Link partner remote receiver status */
 #define LPA_1000FULL		0x0800	/* Link partner 1000BASE-T full duplex */
@@ -166,13 +139,6 @@
 /* Flow control flags */
 #define FLOW_CTRL_TX		0x01
 #define FLOW_CTRL_RX		0x02
-
-/* MMD Access Control register fields */
-#define MII_MMD_CTRL_DEVAD_MASK	0x1f	/* Mask MMD DEVAD*/
-#define MII_MMD_CTRL_ADDR	0x0000	/* Address */
-#define MII_MMD_CTRL_NOINCR	0x4000	/* no post increment */
-#define MII_MMD_CTRL_INCR_RDWT	0x8000	/* post increment on reads & writes */
-#define MII_MMD_CTRL_INCR_ON_WT	0xC000	/* post increment on writes only */
 
 /* This structure is used in all SIOCxMIIxxx ioctl calls */
 struct mii_ioctl_data {

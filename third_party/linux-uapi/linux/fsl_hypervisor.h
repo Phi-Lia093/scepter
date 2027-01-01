@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: ((GPL-2.0+ WITH Linux-syscall-note) OR BSD-3-Clause) */
 /*
  * Freescale hypervisor ioctl and kernel interface
  *
@@ -218,4 +217,4 @@ struct fsl_hv_ioctl_prop {
 	_IOWR(FSL_HV_IOCTL_TYPE, 8, struct fsl_hv_ioctl_prop)
 
 
-#endif /* FSL_HYPERVISOR_H */
+#endif

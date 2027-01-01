@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 /*
  * 25-Jul-1998 Major changes to allow for ip chain table
  *
@@ -18,7 +17,6 @@
 
 #include <linux/types.h>
 
-#include <linux/if.h>
 #include <linux/netfilter_ipv6.h>
 
 #include <linux/netfilter/x_tables.h>
@@ -178,9 +176,6 @@ struct ip6t_error {
 #define IP6T_SO_GET_REVISION_TARGET	(IP6T_BASE_CTL + 5)
 #define IP6T_SO_GET_MAX			IP6T_SO_GET_REVISION_TARGET
 
-/* obtain original address if REDIRECT'd connection */
-#define IP6T_SO_ORIGINAL_DST            80
-
 /* ICMP matching stuff */
 struct ip6t_icmp {
 	__u8 type;				/* type to match */
@@ -241,7 +236,7 @@ struct ip6t_replace {
 	struct xt_counters *counters;
 
 	/* The entries (hang off end: not really an array). */
-	struct ip6t_entry entries[];
+	struct ip6t_entry entries[0];
 };
 
 /* The argument to IP6T_SO_GET_ENTRIES. */
@@ -253,14 +248,14 @@ struct ip6t_get_entries {
 	unsigned int size;
 
 	/* The entries. */
-	struct ip6t_entry entrytable[];
+	struct ip6t_entry entrytable[0];
 };
 
 /* Helper functions */
 static __inline__ struct xt_entry_target *
 ip6t_get_target(struct ip6t_entry *e)
 {
-	return (struct xt_entry_target *)((char *)e + e->target_offset);
+	return (void *)e + e->target_offset;
 }
 
 /*

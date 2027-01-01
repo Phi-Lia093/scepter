@@ -2,14 +2,26 @@ Linux UAPI headers for the BusyBox build
 ========================================
 
 These headers are vendored only so that BusyBox (third_party/busybox) can be
-compiled on hosts that do not ship Linux kernel headers (notably Windows,
-where the musl sysroot has no linux/ or asm/ headers).  They are not part of
-Scepter's own userland ABI and are not installed into the image.
+compiled on hosts that do not ship matching Linux kernel headers (notably
+Windows, where the musl sysroot has no linux/ or asm/ headers).  They are not
+part of Scepter's own userland ABI and are not installed into the image.
 
-Source:
-  Alpine Linux v3.20, main/x86 package "linux-headers-6.6-r0"
-  https://dl-cdn.alpinelinux.org/alpine/v3.20/main/x86/linux-headers-6.6-r0.apk
-  extracted from the package's /usr/include (linux, asm, asm-generic, etc.)
+Version:
+  Linux 3.2 UAPI headers, from Debian 7 (wheezy) security package
+  linux-libc-dev 3.2.41-2+deb7u2, i386
+  Downloaded from:
+  https://snapshot.debian.org/archive/debian-security/20130516T023118Z/pool/updates/main/l/linux/linux-libc-dev_3.2.41-2%2Bdeb7u2_i386.deb
+
+Layout:
+  The package's /usr/include/{linux,asm-generic,mtd,rdma,sound,video,xen} and
+  /usr/include/i386-linux-gnu/asm are placed at the top of this directory so
+  that the build wrapper's -isystem path resolves linux/ and asm/ headers.
+  Scepter moved away from the Linux 6.6 UAPI tree on 2027-01-01 so that the
+  compiled userland is audited against the older 3.2 interface baseline.
+
+  Where current BusyBox sources reference constants added after 3.2, the
+  build wrapper supplies a small compatibility header in the copied build
+  tree; the vendored headers themselves remain the unmodified 3.2 package.
 
 License:
   Linux kernel UAPI headers, GPL-2.0 WITH Linux-syscall-note (some files

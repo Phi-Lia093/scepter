@@ -25,7 +25,7 @@
  */
 
 #ifndef _AGP_H
-#define _AGP_H
+#define _AGP_H 1
 
 #define AGPIOC_BASE       'A'
 #define AGPIOC_INFO       _IOR (AGPIOC_BASE, 0, struct agp_info*)
@@ -62,10 +62,10 @@ typedef struct _agp_info {
 	__u32 bridge_id;	/* bridge vendor/device         */
 	__u32 agp_mode;		/* mode info of bridge          */
 	unsigned long aper_base;/* base of aperture             */
-	__kernel_size_t aper_size;	/* size of aperture             */
-	__kernel_size_t pg_total;	/* max pages (swap + system)    */
-	__kernel_size_t pg_system;	/* max pages (system)           */
-	__kernel_size_t pg_used;	/* current pages used           */
+	size_t aper_size;	/* size of aperture             */
+	size_t pg_total;	/* max pages (swap + system)    */
+	size_t pg_system;	/* max pages (system)           */
+	size_t pg_used;		/* current pages used           */
 } agp_info;
 
 typedef struct _agp_setup {
@@ -108,4 +108,4 @@ typedef struct _agp_unbind {
 } agp_unbind;
 
 
-#endif /* _AGP_H */
+#endif				/* _AGP_H */

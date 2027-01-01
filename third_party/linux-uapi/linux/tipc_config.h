@@ -1,6 +1,5 @@
-/* SPDX-License-Identifier: ((GPL-2.0 WITH Linux-syscall-note) OR BSD-3-Clause) */
 /*
- * include/uapi/linux/tipc_config.h: Header for TIPC configuration interface
+ * include/linux/tipc_config.h: Include file for TIPC configuration interface
  *
  * Copyright (c) 2003-2006, Ericsson AB
  * Copyright (c) 2005-2007, 2010-2011, Wind River Systems
@@ -40,8 +39,9 @@
 
 #include <linux/types.h>
 #include <linux/string.h>
-#include <linux/tipc.h>
 #include <asm/byteorder.h>
+
+#include <arpa/inet.h> /* for ntohs etc. */
 
 /*
  * Configuration
@@ -87,8 +87,8 @@
 
 #define  TIPC_CMD_GET_REMOTE_MNG    0x4003    /* tx none, rx unsigned */
 #define  TIPC_CMD_GET_MAX_PORTS     0x4004    /* tx none, rx unsigned */
-#define  TIPC_CMD_GET_MAX_PUBL      0x4005    /* obsoleted */
-#define  TIPC_CMD_GET_MAX_SUBSCR    0x4006    /* obsoleted */
+#define  TIPC_CMD_GET_MAX_PUBL      0x4005    /* tx none, rx unsigned */
+#define  TIPC_CMD_GET_MAX_SUBSCR    0x4006    /* tx none, rx unsigned */
 #define  TIPC_CMD_GET_MAX_ZONES     0x4007    /* obsoleted */
 #define  TIPC_CMD_GET_MAX_CLUSTERS  0x4008    /* obsoleted */
 #define  TIPC_CMD_GET_MAX_NODES     0x4009    /* obsoleted */
@@ -100,8 +100,8 @@
 #define  TIPC_CMD_SET_LINK_TOL      0x4107    /* tx link_config, rx none */
 #define  TIPC_CMD_SET_LINK_PRI      0x4108    /* tx link_config, rx none */
 #define  TIPC_CMD_SET_LINK_WINDOW   0x4109    /* tx link_config, rx none */
-#define  TIPC_CMD_SET_LOG_SIZE      0x410A    /* obsoleted */
-#define  TIPC_CMD_DUMP_LOG          0x410B    /* obsoleted */
+#define  TIPC_CMD_SET_LOG_SIZE      0x410A    /* tx unsigned, rx none */
+#define  TIPC_CMD_DUMP_LOG          0x410B    /* tx none, rx ultra_string */
 #define  TIPC_CMD_RESET_LINK_STATS  0x410C    /* tx link_name, rx none */
 
 /*
@@ -113,8 +113,8 @@
 #define  TIPC_CMD_SET_NODE_ADDR     0x8001    /* tx net_addr, rx none */
 #define  TIPC_CMD_SET_REMOTE_MNG    0x8003    /* tx unsigned, rx none */
 #define  TIPC_CMD_SET_MAX_PORTS     0x8004    /* tx unsigned, rx none */
-#define  TIPC_CMD_SET_MAX_PUBL      0x8005    /* obsoleted */
-#define  TIPC_CMD_SET_MAX_SUBSCR    0x8006    /* obsoleted */
+#define  TIPC_CMD_SET_MAX_PUBL      0x8005    /* tx unsigned, rx none */
+#define  TIPC_CMD_SET_MAX_SUBSCR    0x8006    /* tx unsigned, rx none */
 #define  TIPC_CMD_SET_MAX_ZONES     0x8007    /* obsoleted */
 #define  TIPC_CMD_SET_MAX_CLUSTERS  0x8008    /* obsoleted */
 #define  TIPC_CMD_SET_MAX_NODES     0x8009    /* obsoleted */
@@ -153,6 +153,15 @@
 #define TIPC_TLV_PORT_REF	26	/* 32-bit port reference */
 
 /*
+ * Maximum sizes of TIPC bearer-related names (including terminating NUL)
+ */
+
+#define TIPC_MAX_MEDIA_NAME	16	/* format = media */
+#define TIPC_MAX_IF_NAME	16	/* format = interface */
+#define TIPC_MAX_BEARER_NAME	32	/* format = media:interface */
+#define TIPC_MAX_LINK_NAME	60	/* format = Z.C.N:interface-Z.C.N:interface */
+
+/*
  * Link priority limits (min, default, max, media default)
  */
 
@@ -179,13 +188,8 @@
 
 #define TIPC_MIN_LINK_WIN 16
 #define TIPC_DEF_LINK_WIN 50
-#define TIPC_MAX_LINK_WIN 8191
+#define TIPC_MAX_LINK_WIN 150
 
-/*
- * Default MTU for UDP media
- */
-
-#define TIPC_DEF_LINK_UDP_MTU 14000
 
 struct tipc_node_info {
 	__be32 addr;			/* network address of node */
@@ -265,33 +269,13 @@ static __inline__ int TLV_OK(const void *tlv, __u16 space)
 	 */
 
 	return (space >= TLV_SPACE(0)) &&
-		(__be16_to_cpu(((struct tlv_desc *)tlv)->tlv_len) <= space);
+		(ntohs(((struct tlv_desc *)tlv)->tlv_len) <= space);
 }
 
 static __inline__ int TLV_CHECK(const void *tlv, __u16 space, __u16 exp_type)
 {
 	return TLV_OK(tlv, space) &&
-		(__be16_to_cpu(((struct tlv_desc *)tlv)->tlv_type) == exp_type);
-}
-
-static __inline__ int TLV_GET_LEN(struct tlv_desc *tlv)
-{
-	return __be16_to_cpu(tlv->tlv_len);
-}
-
-static __inline__ void TLV_SET_LEN(struct tlv_desc *tlv, __u16 len)
-{
-	tlv->tlv_len = __cpu_to_be16(len);
-}
-
-static __inline__ int TLV_CHECK_TYPE(struct tlv_desc *tlv,  __u16 type)
-{
-	return (__be16_to_cpu(tlv->tlv_type) == type);
-}
-
-static __inline__ void TLV_SET_TYPE(struct tlv_desc *tlv, __u16 type)
-{
-	tlv->tlv_type = __cpu_to_be16(type);
+		(ntohs(((struct tlv_desc *)tlv)->tlv_type) == exp_type);
 }
 
 static __inline__ int TLV_SET(void *tlv, __u16 type, void *data, __u16 len)
@@ -301,12 +285,10 @@ static __inline__ int TLV_SET(void *tlv, __u16 type, void *data, __u16 len)
 
 	tlv_len = TLV_LENGTH(len);
 	tlv_ptr = (struct tlv_desc *)tlv;
-	tlv_ptr->tlv_type = __cpu_to_be16(type);
-	tlv_ptr->tlv_len  = __cpu_to_be16(tlv_len);
-	if (len && data) {
-		memcpy(TLV_DATA(tlv_ptr), data, len);
-		memset((char *)TLV_DATA(tlv_ptr) + len, 0, TLV_SPACE(len) - tlv_len);
-	}
+	tlv_ptr->tlv_type = htons(type);
+	tlv_ptr->tlv_len  = htons(tlv_len);
+	if (len && data)
+		memcpy(TLV_DATA(tlv_ptr), data, tlv_len);
 	return TLV_SPACE(len);
 }
 
@@ -344,7 +326,7 @@ static __inline__ void *TLV_LIST_DATA(struct tlv_list_desc *list)
 
 static __inline__ void TLV_LIST_STEP(struct tlv_list_desc *list)
 {
-	__u16 tlv_space = TLV_ALIGN(__be16_to_cpu(list->tlv_ptr->tlv_len));
+	__u16 tlv_space = TLV_ALIGN(ntohs(list->tlv_ptr->tlv_len));
 
 	list->tlv_ptr = (struct tlv_desc *)((char *)list->tlv_ptr + tlv_space);
 	list->tlv_space -= tlv_space;
@@ -400,13 +382,11 @@ static __inline__ int TCM_SET(void *msg, __u16 cmd, __u16 flags,
 
 	msg_len = TCM_LENGTH(data_len);
 	tcm_hdr = (struct tipc_cfg_msg_hdr *)msg;
-	tcm_hdr->tcm_len   = __cpu_to_be32(msg_len);
-	tcm_hdr->tcm_type  = __cpu_to_be16(cmd);
-	tcm_hdr->tcm_flags = __cpu_to_be16(flags);
-	if (data_len && data) {
+	tcm_hdr->tcm_len   = htonl(msg_len);
+	tcm_hdr->tcm_type  = htons(cmd);
+	tcm_hdr->tcm_flags = htons(flags);
+	if (data_len && data)
 		memcpy(TCM_DATA(msg), data, data_len);
-		memset((char *)TCM_DATA(msg) + data_len, 0, TCM_SPACE(data_len) - msg_len);
-	}
 	return TCM_SPACE(data_len);
 }
 

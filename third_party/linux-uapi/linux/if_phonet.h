@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 /*
  * File: if_phonet.h
  *
@@ -14,4 +13,4 @@
 #define PHONET_DEV_MTU		PHONET_MAX_MTU
 
 
-#endif /* LINUX_IF_PHONET_H */
+#endif
