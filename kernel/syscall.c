@@ -13,6 +13,7 @@
 #include "linux/statfs.h"
 #include "linux/dirent.h"
 #include "kernel/signal.h"
+#include "kernel/kmsg.h"
 #include "kernel/event.h"
 #include "kernel/posix_timer.h"
 #include "kernel/posix_mq.h"
@@ -2855,6 +2856,49 @@ static int sys_acct_legacy(const char *upath)
     return 0;
 }
 
+/* syslog(2): kernel log read/clear/size actions backed by the kmsg ring. */
+static int sys_syslog_legacy(int type, void *ubuf, int len)
+{
+    if (type == 0 || type == 1) return 0;       /* CLOSE / OPEN */
+    if (type == 10) return 8192;                 /* SIZE_BUFFER */
+    if (type == 6 || type == 7 || type == 8) return 0; /* console controls */
+    if (type == 5) { kmsg_clear(); return 0; }   /* CLEAR */
+    if (type == 9) {                             /* SIZE_UNREAD */
+        char tmp[1]; (void)tmp;
+        int n = kmsg_peek_all((char *)ubuf, 0); (void)n;
+        char *kb = (char *)kalloc(8192);
+        if (!kb) return -ENOMEM;
+        int z = kmsg_peek_all(kb, 8192); kfree(kb); return z;
+    }
+    if (len < 0) return -EINVAL;
+    if (len > 0 && (!ubuf || !valid_user_pointer(ubuf, (size_t)len))) return -EFAULT;
+    if (type == 3 || type == 4) {                /* READ_ALL / READ_CLEAR */
+        char *kb = (char *)kalloc(8192);
+        if (!kb) return -ENOMEM;
+        int n = kmsg_peek_all(kb, 8192);
+        if (n > len) n = len;
+        int r = n;
+        if (n && copy_to_user(ubuf, kb, (size_t)n) < 0) r = -EFAULT;
+        kfree(kb);
+        if (r >= 0 && type == 4) kmsg_clear();
+        return r;
+    }
+    if (type == 2) {                             /* READ (consuming lines) */
+        int done = 0;
+        char line[512];
+        while (done < len) {
+            int want = len - done; if (want > (int)sizeof(line)) want = sizeof(line);
+            int n = kmsg_read(line, want);
+            if (n <= 0) break;
+            if (copy_to_user((char *)ubuf + done, line, (size_t)n) < 0)
+                return done ? done : -EFAULT;
+            done += n;
+        }
+        return done;
+    }
+    return -EINVAL;
+}
+
 /* prctl - only PR_SET_NAME / PR_GET_NAME are supported. */
 int sys_prctl(int option, uint32_t arg2, uint32_t arg3,
               uint32_t arg4, uint32_t arg5)
@@ -5497,14 +5541,14 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_IOPRIO_GET: return sys_ioprio_get_legacy((int)arg1, (int)arg2);
         case SYS_CLOCK_SETTIME: return sys_clock_settime_legacy((int)arg1, (void *)arg2);
         case SYS_ACCT: return sys_acct_legacy((const char *)arg1);
+        case SYS_SYSLOG: return sys_syslog_legacy((int)arg1, (void *)arg2, (int)arg3);
         case SYS_ADJTIMEX: return sys_adjtimex_legacy((void *)arg1);
         case SYS_PSELECT6: return sys_pselect6_legacy((int)arg1, (void *)arg2, (void *)arg3, (void *)arg4, (void *)arg5, (void *)arg6);
         case SYS_PPOLL: return sys_ppoll_legacy((struct pollfd *)arg1, (int)arg2, (void *)arg3, (void *)arg4, (size_t)arg5);
         case SYS_PROCESS_VM_READV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 0);
         case SYS_PROCESS_VM_WRITEV: return -EPERM;
         case SYS_SETNS: return -ENOSYS;
-        case SYS_SYSLOG:
-        case SYS_CREATE_MODULE: case SYS_GET_KERNEL_SYMS: case SYS_QUOTACTL:
+                case SYS_CREATE_MODULE: case SYS_GET_KERNEL_SYMS: case SYS_QUOTACTL:
         case SYS_BDFLUSH: case SYS_SYSFS: case SYS_AFS_SYSCALL: case SYS_VM86:
         case SYS_QUERY_MODULE: case SYS_NFSSERVCTL: case SYS_GETPMSG:
         case SYS_PUTPMSG: case SYS_PIVOT_ROOT:

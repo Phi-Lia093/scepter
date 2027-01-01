@@ -20,6 +20,8 @@ void kmsg_putchar(char c);
  * available yet.
  */
 int kmsg_read(char *buf, int max);
+int kmsg_peek_all(char *buf, int max);
+void kmsg_clear(void);
 
 /** Return 1 when at least one complete line is buffered. */
 int kmsg_poll(void);

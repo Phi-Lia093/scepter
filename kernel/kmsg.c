@@ -94,6 +94,29 @@ int kmsg_read(char *buf, int max)
     return copied;
 }
 
+int kmsg_peek_all(char *buf, int max)
+{
+    if (!buf || max <= 0) return 0;
+    unsigned long flags = irq_save();
+    uint32_t pos = kmsg_read_pos;
+    uint32_t avail = (kmsg_write_pos >= pos) ? (kmsg_write_pos - pos)
+                                              : (KMSG_BUFSIZE - pos + kmsg_write_pos);
+    int n = (avail < (uint32_t)max) ? (int)avail : max;
+    for (int i = 0; i < n; i++) {
+        buf[i] = kmsg_buf[pos];
+        pos = (pos + 1) % KMSG_BUFSIZE;
+    }
+    irq_restore(flags);
+    return n;
+}
+
+void kmsg_clear(void)
+{
+    unsigned long flags = irq_save();
+    kmsg_read_pos = kmsg_write_pos;
+    irq_restore(flags);
+}
+
 /* -------------------------------------------------------------------------
  * Character device (/dev/kmsg)
  * ------------------------------------------------------------------------- */
