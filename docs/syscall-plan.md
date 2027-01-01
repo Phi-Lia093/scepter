@@ -113,3 +113,5 @@ script; commit and push.
 - **Time and timers (in progress):** adjtimex query and basic ADJ_OFFSET support added; TIMER_ABSTIME/TFD_TIMER_ABSTIME support added; CLOCK_PROCESS/THREAD_CPUTIME_ID POSIX timers added; remaining NTP discipline/PLL/frequency/status controls and POSIX timer edge semantics are pending.
 
 - **Memory (in progress):** MREMAP_FIXED move/shrink support added; MREMAP_FIXED, MADV_DONTNEED and in-place tail growth added; file-backed MADV_DONTNEED reload added; remaining file-backed mremap and shared-mapping page-cache semantics are pending.
+
+- **Files, directories and metadata (in progress):** tee/vmsplice basic pipe semantics added; remaining splice zero-copy/offset, xattr inode backing, full inotify/fanotify, file-handle/quotactl/etc. are pending.

@@ -4225,6 +4225,80 @@ static int sys_splice_legacy(int in_fd, void *uoff_in, int out_fd,
     return (int)total;
 }
 
+static int sys_tee_legacy(int in_fd, int out_fd, size_t len, unsigned flags)
+{
+    if (flags & ~0x0Fu) return -EINVAL;
+    if (!fs_fd_valid(in_fd) || !fs_fd_valid(out_fd)) return -EBADF;
+    if (len == 0) return 0;
+    open_file_t *fi = fs_get_file(in_fd), *fo = fs_get_file(out_fd);
+    if (!fi || !fo || !fi->pipe || !fo->pipe) return -EINVAL;
+    pipe_t *pin = fi->pipe, *pout = fo->pipe;
+    if (pin == pout) return -EINVAL;
+    int nonblock = (flags & 2) || (fi->flags & O_NONBLOCK) || (fo->flags & O_NONBLOCK);
+    size_t total = 0;
+    while (total < len) {
+        while (pin->count == 0) {
+            if (pin->writers == 0) return (int)total;
+            if (nonblock) return total ? (int)total : -EAGAIN;
+            sleep_on(&pin->read_wq);
+            if (current->pending) return total ? (int)total : -EINTR;
+        }
+        while (pout->count >= PIPE_SIZE) {
+            if (pout->readers == 0) return total ? (int)total : -EPIPE;
+            if (nonblock) return total ? (int)total : -EAGAIN;
+            sleep_on(&pout->write_wq);
+            if (current->pending) return total ? (int)total : -EINTR;
+        }
+        size_t n = len - total;
+        if (n > pin->count) n = pin->count;
+        if (n > PIPE_SIZE - pout->count) n = PIPE_SIZE - pout->count;
+        for (size_t i = 0; i < n; i++)
+            pout->buf[(pout->head + i) % PIPE_SIZE] =
+                pin->buf[(pin->tail + i) % PIPE_SIZE];
+        pout->head = (pout->head + n) % PIPE_SIZE;
+        pout->count += n;
+        total += n;
+        wake_up(&pout->read_wq);
+        vfs_poll_wakeup();
+    }
+    return (int)total;
+}
+
+static int sys_vmsplice_legacy(int fd, struct iovec *uiov, unsigned long nr_segs,
+                               unsigned flags)
+{
+    if (flags & ~0x0Fu) return -EINVAL;
+    if (!fs_fd_valid(fd)) return -EBADF;
+    open_file_t *f = fs_get_file(fd);
+    if (!f || !f->pipe) return -EBADF;
+    if (nr_segs > 1024) return -EINVAL;
+    if (nr_segs && !valid_user_pointer(uiov, nr_segs * sizeof(struct iovec)))
+        return -EFAULT;
+    int nonblock = (flags & 2) || (f->flags & O_NONBLOCK);
+    size_t total = 0;
+    char buf[1024];
+    for (unsigned long i = 0; i < nr_segs; i++) {
+        struct iovec iv;
+        if (copy_from_user(&iv, uiov + i, sizeof(iv)) < 0) return -EFAULT;
+        if (iv.iov_len == 0) continue;
+        if (!valid_user_pointer(iv.iov_base, iv.iov_len)) return -EFAULT;
+        size_t off = 0;
+        while (off < iv.iov_len) {
+            size_t chunk = iv.iov_len - off;
+            if (chunk > sizeof(buf)) chunk = sizeof(buf);
+            if (copy_from_user(buf, (char *)iv.iov_base + off, chunk) < 0)
+                return -EFAULT;
+            int w = nonblock ? pipe_write_nonblock(f->pipe, buf, chunk)
+                             : pipe_write(f->pipe, buf, chunk);
+            if (w < 0) return total ? (int)total : w;
+            total += (size_t)w;
+            off += (size_t)w;
+            if ((size_t)w < chunk) break;
+        }
+    }
+    return (int)total;
+}
+
 struct legacy_xattr { int used; char path[128], name[64]; unsigned char val[256]; size_t len; };
 static struct legacy_xattr xattr_table[32];
 static int copy_kstr(const char *u, char *out, size_t n) {
@@ -5292,7 +5366,8 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_REMAP_FILE_PAGES: return sys_remap_file_pages_legacy(arg1, arg2, arg3, arg4, (int)arg5);
         case SYS_SPLICE: return sys_splice_legacy((int)arg1, (void *)arg2, (int)arg3, (void *)arg4, (size_t)arg5, arg6);
         case SYS_SYNC_FILE_RANGE: return sys_sync_file_range_legacy((int)arg1, arg2, arg3, arg4, arg5, arg6);
-        case SYS_TEE: case SYS_VMSPLICE: return -EINVAL;
+        case SYS_TEE: return sys_tee_legacy((int)arg1, (int)arg2, (size_t)arg3, (unsigned)arg4);
+        case SYS_VMSPLICE: return sys_vmsplice_legacy((int)arg1, (struct iovec *)arg2, (unsigned long)arg3, (unsigned)arg4);
         case SYS_FALLOCATE: return sys_fallocate_legacy((int)arg1, (int)arg2, arg3, arg4, arg5, arg6);
         case SYS_PREADV: return sys_preadv_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, arg4, arg5, 0);
         case SYS_PWRITEV: return sys_preadv_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, arg4, arg5, 1);
