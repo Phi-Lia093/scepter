@@ -15,6 +15,7 @@
 #include "kernel/signal.h"
 #include "kernel/event.h"
 #include "kernel/posix_timer.h"
+#include "kernel/posix_mq.h"
 #include "linux/fcntl.h"
 #include "linux/stat.h"
 #include "linux/mman.h"
@@ -5184,8 +5185,6 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_PUTPMSG: case SYS_PIVOT_ROOT: case SYS_IO_SETUP: case SYS_IO_DESTROY:
         case SYS_IO_GETEVENTS: case SYS_IO_SUBMIT: case SYS_IO_CANCEL:
         case SYS_VSERVER:
-        case SYS_MQ_OPEN: case SYS_MQ_UNLINK: case SYS_MQ_TIMEDSEND:
-        case SYS_MQ_TIMEDRECEIVE: case SYS_MQ_NOTIFY: case SYS_MQ_GETSETATTR:
         case SYS_KEXEC_LOAD: case SYS_WAITID: case SYS_ADD_KEY: case SYS_REQUEST_KEY:
         case SYS_KEYCTL: case SYS_INOTIFY_INIT: case SYS_INOTIFY_ADD_WATCH:
         case SYS_INOTIFY_RM_WATCH: case SYS_INOTIFY_INIT1:
@@ -5203,6 +5202,12 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_TIMERFD_CREATE: return sys_timerfd_create((int)arg1, (int)arg2);
         case SYS_TIMERFD_SETTIME: return sys_timerfd_settime((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
         case SYS_TIMERFD_GETTIME: return sys_timerfd_gettime((int)arg1, (void *)arg2);
+        case SYS_MQ_OPEN: return sys_mq_open((const char *)arg1, (int)arg2, (int)arg3, (void *)arg4);
+        case SYS_MQ_UNLINK: return sys_mq_unlink((const char *)arg1);
+        case SYS_MQ_TIMEDSEND: return sys_mq_timedsend((int)arg1, (const char *)arg2, (size_t)arg3, (unsigned)arg4, (void *)arg5);
+        case SYS_MQ_TIMEDRECEIVE: return sys_mq_timedreceive((int)arg1, (char *)arg2, (size_t)arg3, (unsigned *)arg4, (void *)arg5);
+        case SYS_MQ_NOTIFY: return sys_mq_notify((int)arg1, (void *)arg2);
+        case SYS_MQ_GETSETATTR: return sys_mq_getsetattr((int)arg1, (void *)arg2, (void *)arg3);
         case SYS_TIMER_CREATE: return sys_timer_create((int)arg1, (void *)arg2, (void *)arg3);
         case SYS_TIMER_SETTIME: return sys_timer_settime((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
         case SYS_TIMER_GETTIME: return sys_timer_gettime((int)arg1, (void *)arg2);

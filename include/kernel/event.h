@@ -8,6 +8,7 @@
 #define EVENT_TYPE_EPOLL   2
 #define EVENT_TYPE_TIMERFD 3
 #define EVENT_TYPE_SIGNALFD 4
+#define EVENT_TYPE_MQ 5
 
 int event_read(void *obj, int type, void *buf, size_t count, int nonblock);
 int event_write(void *obj, int type, const void *buf, size_t count, int nonblock);

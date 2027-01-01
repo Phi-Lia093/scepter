@@ -1,5 +1,6 @@
 /* Event objects: eventfd, epoll and timerfd (Phase 3B). */
 #include "kernel/event.h"
+#include "kernel/posix_mq.h"
 #include "kernel/sched.h"
 #include "fs/fs.h"
 #include "uaccess.h"
@@ -194,7 +195,9 @@ int event_poll_obj(void *obj, int type, int flags)
 void event_close_obj(void *obj, int type)
 {
     if (!obj) return;
-    if (type == EVENT_TYPE_EVENTFD || type == EVENT_TYPE_TIMERFD ||
+    if (type == EVENT_TYPE_MQ) {
+        posix_mq_close_handle(obj);
+    } else if (type == EVENT_TYPE_EVENTFD || type == EVENT_TYPE_TIMERFD ||
         type == EVENT_TYPE_SIGNALFD || type == EVENT_TYPE_EPOLL) {
         if (type == EVENT_TYPE_EPOLL) {
             epoll_obj_t *e = (epoll_obj_t *)obj;

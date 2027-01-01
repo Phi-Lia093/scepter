@@ -1,0 +1,186 @@
+/* POSIX message queues (mq_open/unlink/send/receive/getsetattr). */
+#include "kernel/posix_mq.h"
+#include "kernel/event.h"
+#include "kernel/sched.h"
+#include "fs/fs.h"
+#include "uaccess.h"
+#include "errno.h"
+#include "lib/string.h"
+#include "lib/printk.h"
+#include "mm/slab.h"
+#include "timer.h"
+extern wait_queue_head_t select_wq;
+
+#define MAX_MQS 32
+#define MAX_MSGS 16
+#define MAX_MSG_DATA 512
+
+typedef struct mq_msg {
+    struct mq_msg *next;
+    unsigned prio;
+    size_t len;
+    unsigned char data[MAX_MSG_DATA];
+} mq_msg_t;
+typedef struct mq_queue {
+    int used, unlinked, refs;
+    char name[64];
+    int maxmsg;
+    int msgsize;
+    mq_msg_t *head;
+    int curmsgs;
+} mq_queue_t;
+typedef struct mq_handle {
+    mq_queue_t *q;
+    int flags;
+} mq_handle_t;
+static mq_queue_t queues[MAX_MQS];
+
+static int copy_mq_name(const char *uname, char *out, size_t n)
+{
+    if (!uname) return -EFAULT;
+    for (size_t i = 0; i < n; i++) {
+        char c;
+        if (copy_from_user(&c, uname + i, 1) < 0) return -EFAULT;
+        out[i] = c;
+        if (!c) return 0;
+    }
+    out[n - 1] = 0;
+    return -ENAMETOOLONG;
+}
+static mq_queue_t *find_queue(const char *name)
+{
+    for (int i = 0; i < MAX_MQS; i++)
+        if (queues[i].used && !queues[i].unlinked && !strcmp(queues[i].name, name))
+            return &queues[i];
+    return NULL;
+}
+static mq_handle_t *get_handle(int fd)
+{
+    int type = 0;
+    mq_handle_t *h = (mq_handle_t *)fs_get_event_object(fd, &type);
+    return (h && type == EVENT_TYPE_MQ) ? h : NULL;
+}
+
+int sys_mq_open(const char *uname, int oflag, int mode, void *uattr)
+{
+    (void)mode;
+    char name[64];
+    int r = copy_mq_name(uname, name, sizeof(name));
+    if (r < 0) return r;
+    if (name[0] != '/' || name[1] == 0) return -EINVAL;
+    mq_queue_t *q = find_queue(name);
+    if (!(oflag & O_CREAT)) {
+        if (!q) return -ENOENT;
+    } else if (q && (oflag & O_EXCL)) return -EEXIST;
+    if (!q) {
+        for (int i = 0; i < MAX_MQS; i++) if (!queues[i].used) { q = &queues[i]; break; }
+        if (!q) return -ENFILE;
+        memset(q, 0, sizeof(*q));
+        q->used = 1; strncpy(q->name, name, sizeof(q->name) - 1);
+        q->maxmsg = 10; q->msgsize = 256;
+        if (uattr) {
+            int32_t a[8];
+            if (copy_from_user(a, uattr, sizeof(a)) < 0) return -EFAULT;
+            if (a[1] > 0 && a[1] <= MAX_MSGS) q->maxmsg = a[1];
+            if (a[2] > 0 && a[2] <= MAX_MSG_DATA) q->msgsize = a[2];
+        }
+    }
+    mq_handle_t *h = (mq_handle_t *)kalloc(sizeof(*h));
+    if (!h) return -ENOMEM;
+    h->q = q; h->flags = oflag; q->refs++;
+    int flags = O_RDWR | ((oflag & O_NONBLOCK) ? O_NONBLOCK : 0);
+    int fd = fs_alloc_event_fd(h, EVENT_TYPE_MQ, flags, (oflag & O_CLOEXEC) != 0);
+    if (fd < 0) { q->refs--; kfree(h); return fd; }
+    return fd;
+}
+int sys_mq_unlink(const char *uname)
+{
+    char name[64];
+    int r = copy_mq_name(uname, name, sizeof(name));
+    if (r < 0) return r;
+    mq_queue_t *q = find_queue(name);
+    if (!q) return -ENOENT;
+    q->unlinked = 1;
+    return 0;
+}
+void posix_mq_close_handle(void *handle)
+{
+    mq_handle_t *h = (mq_handle_t *)handle;
+    if (!h) return;
+    mq_queue_t *q = h->q;
+    if (q && --q->refs <= 0 && q->unlinked) {
+        mq_msg_t *m = q->head;
+        while (m) { mq_msg_t *n = m->next; kfree(m); m = n; }
+        memset(q, 0, sizeof(*q));
+    }
+    kfree(h);
+}
+int sys_mq_timedsend(int mqd, const char *umsg, size_t len, unsigned prio, void *timeout)
+{
+    (void)timeout;
+    mq_handle_t *h = get_handle(mqd);
+    if (!h) return -EBADF;
+    if ((h->flags & O_ACCMODE) == O_RDONLY) return -EBADF;
+    if (len > (size_t)h->q->msgsize || len > MAX_MSG_DATA) return -EMSGSIZE;
+    if (!umsg || !valid_user_pointer(umsg, len)) return -EFAULT;
+    if (h->q->curmsgs >= h->q->maxmsg) {
+        if (h->flags & O_NONBLOCK) return -EAGAIN;
+        return -EAGAIN;
+    }
+    mq_msg_t *m = (mq_msg_t *)kalloc(sizeof(*m));
+    if (!m) return -ENOMEM;
+    memset(m, 0, sizeof(*m));
+    m->prio = prio; m->len = len;
+    if (copy_from_user(m->data, umsg, len) < 0) { kfree(m); return -EFAULT; }
+    mq_msg_t **pp = &h->q->head;
+    while (*pp && (*pp)->prio >= prio) pp = &(*pp)->next;
+    m->next = *pp; *pp = m; h->q->curmsgs++;
+    wake_up(&select_wq);
+    return 0;
+}
+int sys_mq_timedreceive(int mqd, char *umsg, size_t len, unsigned *uprio, void *timeout)
+{
+    (void)timeout;
+    mq_handle_t *h = get_handle(mqd);
+    if (!h) return -EBADF;
+    if ((h->flags & O_ACCMODE) == O_WRONLY) return -EBADF;
+    while (!h->q->head) {
+        if (h->flags & O_NONBLOCK) return -EAGAIN;
+        if (current->pending) return -EINTR;
+        sleep_on(&select_wq);
+    }
+    mq_msg_t *m = h->q->head;
+    h->q->head = m->next; h->q->curmsgs--;
+    if (!umsg || !valid_user_pointer(umsg, len)) { kfree(m); return -EFAULT; }
+    size_t n = m->len < len ? m->len : len;
+    if (n && copy_to_user(umsg, m->data, n) < 0) { kfree(m); return -EFAULT; }
+    if (uprio && copy_to_user(uprio, &m->prio, sizeof(m->prio)) < 0) { kfree(m); return -EFAULT; }
+    unsigned prio = m->prio; size_t mlen = m->len; (void)prio;
+    kfree(m);
+    return (int)mlen;
+}
+int sys_mq_notify(int mqd, void *sigevent)
+{
+    mq_handle_t *h = get_handle(mqd);
+    if (!h) return -EBADF;
+    if (!sigevent) return 0;
+    return -ENOSYS;
+}
+int sys_mq_getsetattr(int mqd, void *unew, void *uold)
+{
+    mq_handle_t *h = get_handle(mqd);
+    if (!h) return -EBADF;
+    if (uold) {
+        int32_t a[8];
+        memset(a, 0, sizeof(a));
+        a[1] = h->q->maxmsg; a[2] = h->q->msgsize; a[3] = h->q->curmsgs;
+        if (copy_to_user(uold, a, sizeof(a)) < 0) return -EFAULT;
+    }
+    if (unew) {
+        int32_t a[8];
+        if (copy_from_user(a, unew, sizeof(a)) < 0) return -EFAULT;
+        if (a[1] > 0 && a[1] <= MAX_MSGS) h->q->maxmsg = a[1];
+        if (a[2] > 0 && a[2] <= MAX_MSG_DATA) h->q->msgsize = a[2];
+    }
+    return 0;
+}
