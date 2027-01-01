@@ -1007,6 +1007,8 @@ static int fs_open_impl(const char *path, int flags, uint32_t mode,
         return -1;
     }
     fde->cloexec = (flags & O_CLOEXEC) ? 1 : 0;
+    if (!existed && (flags & O_CREAT))
+        inotify_notify(abs, IN_CREATE, NULL);
     inotify_notify(abs, IN_OPEN, NULL);
 
     return fde->fd;
