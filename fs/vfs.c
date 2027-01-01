@@ -1164,7 +1164,10 @@ int fs_read(int fd, void *buf, size_t count)
     int n = -1;
     if (fs_drivers[file->fs_id].ops.read) {
         n = fs_drivers[file->fs_id].ops.read(file->file_private, buf, count);
-        if (n > 0) file->offset += n;  /* Shared offset updated! */
+        if (n > 0) {
+            file->offset += n;  /* Shared offset updated! */
+            inotify_notify(file->path, IN_ACCESS, NULL);
+        }
     }
     return n;
 }
