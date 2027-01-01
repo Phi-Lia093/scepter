@@ -14,6 +14,7 @@
 #include "linux/dirent.h"
 #include "kernel/signal.h"
 #include "kernel/ptrace.h"
+#include "kernel/nsfs.h"
 #include "kernel/pidns.h"
 #include "kernel/kmsg.h"
 #include "kernel/event.h"
@@ -5730,7 +5731,7 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_PPOLL: return sys_ppoll_legacy((struct pollfd *)arg1, (int)arg2, (void *)arg3, (void *)arg4, (size_t)arg5);
         case SYS_PROCESS_VM_READV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 0);
         case SYS_PROCESS_VM_WRITEV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 1);
-        case SYS_SETNS: return -ENOSYS;
+        case SYS_SETNS: return sys_setns((int)arg1, (int)arg2);
                 case SYS_CREATE_MODULE: case SYS_GET_KERNEL_SYMS: case SYS_QUOTACTL:
         case SYS_BDFLUSH: case SYS_SYSFS: case SYS_AFS_SYSCALL: case SYS_VM86:
         case SYS_QUERY_MODULE: case SYS_NFSSERVCTL: case SYS_GETPMSG:

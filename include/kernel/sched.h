@@ -361,6 +361,8 @@ nsproxy_t *nsproxy_alloc(void);
 void nsproxy_get(nsproxy_t *ns);
 void ns_put_task(task_struct_t *task);
 void ns_unshare_task(task_struct_t *task, uint32_t flags);
+void nsproxy_unshare_current(void);
+void nsproxy_set_uts(task_struct_t *task, uts_namespace_t *u);
 void sighand_unshare_task(task_struct_t *task);
 void fs_unshare_task(task_struct_t *task);
 void mm_put_task(task_struct_t *task);

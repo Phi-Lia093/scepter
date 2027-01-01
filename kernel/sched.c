@@ -159,6 +159,31 @@ void ns_unshare_task(task_struct_t *task, uint32_t flags)
     task->ns = ns;
 }
 
+
+void nsproxy_unshare_current(void)
+{
+    if (!current || !current->ns)
+        return;
+    nsproxy_t *old = current->ns;
+    nsproxy_t *ns = (nsproxy_t *)kalloc(sizeof(nsproxy_t));
+    if (!ns) return;
+    memcpy(ns, old, sizeof(nsproxy_t));
+    ns->refcount = 1;
+    ns->id = next_ns_id++;
+    if (ns->uts) ns->uts->refcount++;
+    old->refcount--;
+    if (old->refcount == 0) nsproxy_free(old);
+    current->ns = ns;
+}
+
+void nsproxy_set_uts(task_struct_t *task, uts_namespace_t *u)
+{
+    if (!task || !task->ns || !u) return;
+    if (task->ns->uts) uts_put(task->ns->uts);
+    task->ns->uts = u;
+    u->refcount++;
+}
+
 sighand_struct_t *sighand_alloc(void)
 {
     sighand_struct_t *sh = (sighand_struct_t *)kalloc(sizeof(sighand_struct_t));

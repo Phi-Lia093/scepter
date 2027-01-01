@@ -20,9 +20,11 @@
 #include "fs/fs.h"
 #include "errno.h"
 #include "kernel/sched.h"
+#include "kernel/process.h"
 #include "kernel/syscall.h"
 #include "kernel/kallsyms.h"
 #include "kernel/kmod.h"
+#include "kernel/nsfs.h"
 #include "mm/buddy.h"
 #include "mm/slab.h"
 #include "lib/string.h"
@@ -326,6 +328,10 @@ typedef struct {
     uint32_t offset;
     int      dir_pos;  /* readdir position for the directory fd */
     int      idx;      /* entry index (-1 for the directory fd) */
+    int      special;  /* 0 normal, 1 self dir, 2 ns dir, 3 ns file */
+    int      ns_type;
+    uint32_t ns_id;
+    void    *uts;
 } procfs_file_t;
 
 static void free_procfs_file(procfs_file_t *f)
@@ -353,6 +359,35 @@ static int procfs_unmount(void *fs_private)
     return 0;
 }
 
+static const char *const ns_names[] = {
+    "uts", "ipc", "mnt", "pid", "net", "user", "cgroup"
+};
+static const int ns_types[] = {
+    CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWNS, CLONE_NEWPID,
+    CLONE_NEWNET, CLONE_NEWUSER, CLONE_NEWCGROUP
+};
+static int ns_type_index(int type)
+{
+    for (int i = 0; i < 7; i++) if (ns_types[i] == type) return i;
+    return -1;
+}
+static int procfs_ns_snapshot(procfs_file_t *f, int type)
+{
+    f->special = 3; f->ns_type = type;
+    if (!current || !current->ns) return -1;
+    if (type == CLONE_NEWUTS) {
+        f->uts = current->ns->uts;
+        if (f->uts) { ((uts_namespace_t *)f->uts)->refcount++; f->ns_id = ((uts_namespace_t *)f->uts)->id; }
+    } else if (type == CLONE_NEWIPC) f->ns_id = current->ns->ipc_ns;
+    else if (type == CLONE_NEWNS) f->ns_id = current->ns->mnt_ns;
+    else if (type == CLONE_NEWPID) f->ns_id = current->ns->pid_ns;
+    else if (type == CLONE_NEWNET) f->ns_id = current->ns->net_ns;
+    else if (type == CLONE_NEWUSER) f->ns_id = current->ns->user_ns;
+    else if (type == CLONE_NEWCGROUP) f->ns_id = current->ns->cgroup_ns;
+    else return -1;
+    return 0;
+}
+
 static const char *strip_slash(const char *path)
 {
     while (*path == '/') path++;
@@ -373,6 +408,24 @@ static int procfs_open(void *fs_private, const char *path, int flags,
     f->offset  = 0;
     f->dir_pos = 0;
     f->idx     = -1;
+
+    /* /proc/self and /proc/thread-self namespace handles. */
+    if (!strcmp(name, "self") || !strcmp(name, "thread-self")) {
+        f->special = 1; *file_private = f; return 0;
+    }
+    if (!strncmp(name, "self/ns", 7) || !strncmp(name, "thread-self/ns", 14)) {
+        const char *rest = !strncmp(name, "self/ns", 7) ? name + 7 : name + 14;
+        if (*rest == 0) { f->special = 2; *file_private = f; return 0; }
+        if (*rest != '/') { kfree(f); return -1; }
+        rest++;
+        for (int i = 0; i < 7; i++) {
+            if (!strcmp(rest, ns_names[i])) {
+                if (procfs_ns_snapshot(f, ns_types[i]) < 0) { kfree(f); return -1; }
+                *file_private = f; return 0;
+            }
+        }
+        kfree(f); return -1;
+    }
 
     /* Opening the directory itself. */
     if (*name == '\0') {
@@ -415,13 +468,19 @@ static int procfs_open(void *fs_private, const char *path, int flags,
 
 static int procfs_close(void *file_private)
 {
-    free_procfs_file((procfs_file_t *)file_private);
+    procfs_file_t *f = (procfs_file_t *)file_private;
+    if (f && f->special == 3 && f->uts) {
+        uts_namespace_t *u = (uts_namespace_t *)f->uts;
+        if (u->refcount > 1) u->refcount--; else kfree(u);
+    }
+    free_procfs_file(f);
     return 0;
 }
 
 static int procfs_read(void *file_private, void *buf, size_t count)
 {
     procfs_file_t *f = (procfs_file_t *)file_private;
+    if (f && f->special == 3) return 0;
     if (!f || !f->data) return -1;
 
     if (f->offset >= f->len)
@@ -463,16 +522,40 @@ static int procfs_readdir(void *file_private, dirent_t *dirent)
 {
     procfs_file_t *f = (procfs_file_t *)file_private;
     if (!f || f->data) return -1;   /* only the directory fd supports readdir */
-
-    if (f->dir_pos >= PROC_NFILES)
+    if (f->special == 1) {
+        if (f->dir_pos++ == 0) {
+            strcpy(dirent->name, "ns"); dirent->inode = 9001; dirent->type = DT_DIR;
+            return 1;
+        }
         return 0;
-
-    strncpy(dirent->name, proc_names[f->dir_pos], 255);
-    dirent->name[255] = '\0';
-    dirent->inode     = (uint32_t)f->dir_pos + 1;
-    dirent->type      = DT_REG;
-    f->dir_pos++;
-    return 1;
+    }
+    if (f->special == 2) {
+        if (f->dir_pos >= 7) return 0;
+        strncpy(dirent->name, ns_names[f->dir_pos], 255);
+        dirent->name[255] = '\0';
+        dirent->inode = 9100 + (uint32_t)f->dir_pos;
+        dirent->type = DT_REG;
+        f->dir_pos++;
+        return 1;
+    }
+    if (f->special == 3) return 0;
+    if (f->dir_pos < PROC_NFILES) {
+        strncpy(dirent->name, proc_names[f->dir_pos], 255);
+        dirent->name[255] = '\0';
+        dirent->inode     = (uint32_t)f->dir_pos + 1;
+        dirent->type      = DT_REG;
+        f->dir_pos++;
+        return 1;
+    }
+    int extra = f->dir_pos - PROC_NFILES;
+    if (extra < 2) {
+        strcpy(dirent->name, extra == 0 ? "self" : "thread-self");
+        dirent->inode = 9000 + (uint32_t)extra;
+        dirent->type = DT_DIR;
+        f->dir_pos++;
+        return 1;
+    }
+    return 0;
 }
 
 static int procfs_stat(void *fs_private, const char *path, stat_t *st)
@@ -488,6 +571,21 @@ static int procfs_stat(void *fs_private, const char *path, stat_t *st)
     st->uid = 0;
     st->gid = 0;
         return 0;
+    }
+    if (!strcmp(name, "self") || !strcmp(name, "thread-self") ||
+        !strcmp(name, "self/ns") || !strcmp(name, "thread-self/ns")) {
+        st->type = DT_DIR; st->inode = 9001; st->mode = 0555;
+        st->uid = 0; st->gid = 0; return 0;
+    }
+    if (!strncmp(name, "self/ns/", 8) || !strncmp(name, "thread-self/ns/", 15)) {
+        const char *leaf = !strncmp(name, "self/ns/", 8) ? name + 8 : name + 15;
+        for (int i = 0; i < 7; i++) {
+            if (!strcmp(leaf, ns_names[i])) {
+                st->type = DT_REG; st->inode = 9100 + (uint32_t)i;
+                st->mode = 0444; st->uid = 0; st->gid = 0; return 0;
+            }
+        }
+        return -1;
     }
 
     for (int i = 0; i < PROC_NFILES; i++) {
@@ -510,6 +608,14 @@ static int procfs_fstat(void *file_private, stat_t *st)
 {
     procfs_file_t *f = (procfs_file_t *)file_private;
     if (!f) return -1;
+    if (f->special == 1 || f->special == 2) {
+        st->type = DT_DIR; st->size = 0; st->mode = 0555; st->inode = 9001;
+        st->uid = 0; st->gid = 0; return 0;
+    }
+    if (f->special == 3) {
+        st->type = DT_REG; st->size = 0; st->mode = 0444; st->inode = 9100;
+        st->uid = 0; st->gid = 0; return 0;
+    }
     if (f->data) {
         st->type = DT_REG;
         st->size = f->len;
@@ -599,4 +705,15 @@ void procfs_init(void)
         return;
     }
     printk("[procfs] filesystem type registered (%d files)\n", PROC_NFILES);
+}
+
+
+int procfs_ns_file_info(void *file_private, int *type, uint32_t *id, void **uts)
+{
+    procfs_file_t *f = (procfs_file_t *)file_private;
+    if (!f || f->special != 3) return 0;
+    if (type) *type = f->ns_type;
+    if (id) *id = f->ns_id;
+    if (uts) *uts = f->uts;
+    return 1;
 }
