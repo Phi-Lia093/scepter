@@ -26,13 +26,13 @@ extern wait_queue_head_t select_wq;
 
 #define MAXVQ 32
 typedef struct vmsg { struct vmsg *next; long type; size_t len; unsigned char *data; } vmsg_t;
-typedef struct vmsgq { int used, key, id; vmsg_t *head; } vmsgq_t;
+typedef struct vmsgq { int used, key, id; vmsg_t *head; int cbytes, qbytes; } vmsgq_t;
 static vmsgq_t vqs[MAXVQ];
 static int next_id = 1;
 static vmsgq_t *find_vq(int id) { for (int i=0;i<MAXVQ;i++) if (vqs[i].used && vqs[i].id==id) return &vqs[i]; return NULL; }
 static vmsgq_t *find_vq_key(int key) { for (int i=0;i<MAXVQ;i++) if (vqs[i].used && vqs[i].key==key) return &vqs[i]; return NULL; }
 static vmsgq_t *new_vq(int key) {
-    for (int i=0;i<MAXVQ;i++) if (!vqs[i].used) { memset(&vqs[i],0,sizeof(vqs[i])); vqs[i].used=1; vqs[i].key=key; vqs[i].id=next_id++; return &vqs[i]; }
+    for (int i=0;i<MAXVQ;i++) if (!vqs[i].used) { memset(&vqs[i],0,sizeof(vqs[i])); vqs[i].used=1; vqs[i].key=key; vqs[i].id=next_id++; vqs[i].qbytes=16384; return &vqs[i]; }
     return NULL;
 }
 int sys_msgget(int key, int flag) {
@@ -47,10 +47,16 @@ int sys_msgsnd(int id, const void *msgp, size_t msgsz, int flag) {
     if (!msgp || !valid_user_pointer(msgp, 4 + msgsz)) return -EFAULT;
     long type=0; if (copy_from_user(&type,msgp,4)<0) return -EFAULT;
     if (type <= 0) return -EINVAL;
+    if (msgsz > (size_t)q->qbytes) return -EINVAL;
+    while (q->cbytes + (int)msgsz > q->qbytes) {
+        if (flag & IPC_NOWAIT) return -EAGAIN;
+        if (current->pending) return -EINTR;
+        sleep_on(&select_wq);
+    }
     vmsg_t *m=(vmsg_t*)kalloc(sizeof(*m)); if (!m) return -ENOMEM;
     memset(m,0,sizeof(*m)); m->type=type; m->len=msgsz;
     if (msgsz) { m->data=(unsigned char*)kalloc(msgsz); if(!m->data){kfree(m);return -ENOMEM;} if(copy_from_user(m->data,(const char*)msgp+4,msgsz)<0){kfree(m->data);kfree(m);return -EFAULT;} }
-    m->next=q->head; q->head=m; wake_up(&select_wq); return 0;
+    m->next=q->head; q->head=m; q->cbytes+=(int)msgsz; wake_up(&select_wq); return 0;
 }
 int sys_msgrcv(int id, void *msgp, size_t msgsz, long msgtyp, int flag) {
     vmsgq_t *q=find_vq(id); if(!q) return -EINVAL;
@@ -63,7 +69,7 @@ int sys_msgrcv(int id, void *msgp, size_t msgsz, long msgtyp, int flag) {
             size_t n=m->len<msgsz?m->len:msgsz;
             if(copy_to_user(msgp,&m->type,4)<0) return -EFAULT;
             if(n && copy_to_user((char*)msgp+4,m->data,n)<0) return -EFAULT;
-            *pp=m->next; if(m->data)kfree(m->data); kfree(m); wake_up(&select_wq); return (int)n;
+            *pp=m->next; q->cbytes-= (int)m->len; if(q->cbytes<0)q->cbytes=0; if(m->data)kfree(m->data); kfree(m); wake_up(&select_wq); return (int)n;
         }
         if(flag & IPC_NOWAIT) return -ENOMSG;
         if(current->pending) return -EINTR;
