@@ -32,6 +32,7 @@ typedef struct mq_queue {
     int notify_active;
     int notify_pid;
     int notify_signo;
+    int notify_value;
 } mq_queue_t;
 typedef struct mq_handle {
     mq_queue_t *q;
@@ -157,8 +158,14 @@ int sys_mq_timedsend(int mqd, const char *umsg, size_t len, unsigned prio, void 
     m->next = *pp; *pp = m; h->q->curmsgs++;
     if (h->q->curmsgs == 1 && h->q->notify_active) {
         int np = h->q->notify_pid, ns = h->q->notify_signo;
+        int nv = h->q->notify_value;
         h->q->notify_active = 0;
-        (void)send_signal((uint32_t)np, ns);
+        struct linux_siginfo si;
+        memset(&si, 0, sizeof(si));
+        si.si_signo = ns; si.si_errno = 0; si.si_code = -3; /* SI_MESGQ */
+        uint32_t *fx = (uint32_t *)si._sifields;
+        fx[0] = current->pid; fx[1] = current->uid; fx[2] = (uint32_t)nv;
+        (void)send_signal_info((uint32_t)np, ns, &si);
     }
     wake_up(&select_wq);
     return 0;
@@ -205,6 +212,7 @@ int sys_mq_notify(int mqd, void *sigevent)
     h->q->notify_active = 1;
     h->q->notify_pid = current->pid;
     h->q->notify_signo = signo;
+    h->q->notify_value = ev[0];
     return 0;
 }
 int sys_mq_getsetattr(int mqd, void *unew, void *uold)
