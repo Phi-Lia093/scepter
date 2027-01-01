@@ -674,3 +674,221 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 #ifndef SYS_OPEN_BY_HANDLE_AT
 #define SYS_OPEN_BY_HANDLE_AT 342
 #endif
+
+/* ---- Phase 3 event/timer/IPC/process extension surface ---- */
+#ifndef SYS_RESTART_SYSCALL
+#define SYS_RESTART_SYSCALL 0
+#endif
+#ifndef SYS_PTRACE
+#define SYS_PTRACE 26
+#endif
+#ifndef SYS_ACCT
+#define SYS_ACCT 51
+#endif
+#ifndef SYS_SYSLOG
+#define SYS_SYSLOG 103
+#endif
+#ifndef SYS_IPC
+#define SYS_IPC 117
+#endif
+#ifndef SYS_ADJTIMEX
+#define SYS_ADJTIMEX 124
+#endif
+#ifndef SYS_CREATE_MODULE
+#define SYS_CREATE_MODULE 127
+#endif
+#ifndef SYS_GET_KERNEL_SYMS
+#define SYS_GET_KERNEL_SYMS 130
+#endif
+#ifndef SYS_QUOTACTL
+#define SYS_QUOTACTL 131
+#endif
+#ifndef SYS_BDFLUSH
+#define SYS_BDFLUSH 134
+#endif
+#ifndef SYS_SYSFS
+#define SYS_SYSFS 135
+#endif
+#ifndef SYS_AFS_SYSCALL
+#define SYS_AFS_SYSCALL 137
+#endif
+#ifndef SYS_SCHED_SETSCHEDULER
+#define SYS_SCHED_SETSCHEDULER 156
+#endif
+#ifndef SYS_VM86
+#define SYS_VM86 166
+#endif
+#ifndef SYS_QUERY_MODULE
+#define SYS_QUERY_MODULE 167
+#endif
+#ifndef SYS_NFSSERVCTL
+#define SYS_NFSSERVCTL 169
+#endif
+#ifndef SYS_RT_SIGQUEUEINFO
+#define SYS_RT_SIGQUEUEINFO 178
+#endif
+#ifndef SYS_CAPGET
+#define SYS_CAPGET 184
+#endif
+#ifndef SYS_CAPSET
+#define SYS_CAPSET 185
+#endif
+#ifndef SYS_GETPMSG
+#define SYS_GETPMSG 188
+#endif
+#ifndef SYS_PUTPMSG
+#define SYS_PUTPMSG 189
+#endif
+#ifndef SYS_PIVOT_ROOT
+#define SYS_PIVOT_ROOT 217
+#endif
+#ifndef SYS_IO_SETUP
+#define SYS_IO_SETUP 245
+#endif
+#ifndef SYS_IO_DESTROY
+#define SYS_IO_DESTROY 246
+#endif
+#ifndef SYS_IO_GETEVENTS
+#define SYS_IO_GETEVENTS 247
+#endif
+#ifndef SYS_IO_SUBMIT
+#define SYS_IO_SUBMIT 248
+#endif
+#ifndef SYS_IO_CANCEL
+#define SYS_IO_CANCEL 249
+#endif
+#ifndef SYS_EPOLL_CREATE
+#define SYS_EPOLL_CREATE 254
+#endif
+#ifndef SYS_EPOLL_CTL
+#define SYS_EPOLL_CTL 255
+#endif
+#ifndef SYS_EPOLL_WAIT
+#define SYS_EPOLL_WAIT 256
+#endif
+#ifndef SYS_TIMER_CREATE
+#define SYS_TIMER_CREATE 259
+#endif
+#ifndef SYS_TIMER_SETTIME
+#define SYS_TIMER_SETTIME 260
+#endif
+#ifndef SYS_TIMER_GETTIME
+#define SYS_TIMER_GETTIME 261
+#endif
+#ifndef SYS_TIMER_GETOVERRUN
+#define SYS_TIMER_GETOVERRUN 262
+#endif
+#ifndef SYS_TIMER_DELETE
+#define SYS_TIMER_DELETE 263
+#endif
+#ifndef SYS_CLOCK_SETTIME
+#define SYS_CLOCK_SETTIME 264
+#endif
+#ifndef SYS_VSERVER
+#define SYS_VSERVER 273
+#endif
+#ifndef SYS_MQ_OPEN
+#define SYS_MQ_OPEN 277
+#endif
+#ifndef SYS_MQ_UNLINK
+#define SYS_MQ_UNLINK 278
+#endif
+#ifndef SYS_MQ_TIMEDSEND
+#define SYS_MQ_TIMEDSEND 279
+#endif
+#ifndef SYS_MQ_TIMEDRECEIVE
+#define SYS_MQ_TIMEDRECEIVE 280
+#endif
+#ifndef SYS_MQ_NOTIFY
+#define SYS_MQ_NOTIFY 281
+#endif
+#ifndef SYS_MQ_GETSETATTR
+#define SYS_MQ_GETSETATTR 282
+#endif
+#ifndef SYS_KEXEC_LOAD
+#define SYS_KEXEC_LOAD 283
+#endif
+#ifndef SYS_WAITID
+#define SYS_WAITID 284
+#endif
+#ifndef SYS_ADD_KEY
+#define SYS_ADD_KEY 286
+#endif
+#ifndef SYS_REQUEST_KEY
+#define SYS_REQUEST_KEY 287
+#endif
+#ifndef SYS_KEYCTL
+#define SYS_KEYCTL 288
+#endif
+#ifndef SYS_IOPRIO_SET
+#define SYS_IOPRIO_SET 289
+#endif
+#ifndef SYS_IOPRIO_GET
+#define SYS_IOPRIO_GET 290
+#endif
+#ifndef SYS_INOTIFY_INIT
+#define SYS_INOTIFY_INIT 291
+#endif
+#ifndef SYS_INOTIFY_ADD_WATCH
+#define SYS_INOTIFY_ADD_WATCH 292
+#endif
+#ifndef SYS_INOTIFY_RM_WATCH
+#define SYS_INOTIFY_RM_WATCH 293
+#endif
+#ifndef SYS_PSELECT6
+#define SYS_PSELECT6 308
+#endif
+#ifndef SYS_PPOLL
+#define SYS_PPOLL 309
+#endif
+#ifndef SYS_EPOLL_PWAIT
+#define SYS_EPOLL_PWAIT 319
+#endif
+#ifndef SYS_SIGNALFD
+#define SYS_SIGNALFD 321
+#endif
+#ifndef SYS_TIMERFD_CREATE
+#define SYS_TIMERFD_CREATE 322
+#endif
+#ifndef SYS_EVENTFD
+#define SYS_EVENTFD 323
+#endif
+#ifndef SYS_TIMERFD_SETTIME
+#define SYS_TIMERFD_SETTIME 325
+#endif
+#ifndef SYS_TIMERFD_GETTIME
+#define SYS_TIMERFD_GETTIME 326
+#endif
+#ifndef SYS_SIGNALFD4
+#define SYS_SIGNALFD4 327
+#endif
+#ifndef SYS_EVENTFD2
+#define SYS_EVENTFD2 328
+#endif
+#ifndef SYS_EPOLL_CREATE1
+#define SYS_EPOLL_CREATE1 329
+#endif
+#ifndef SYS_INOTIFY_INIT1
+#define SYS_INOTIFY_INIT1 332
+#endif
+#ifndef SYS_PERF_EVENT_OPEN
+#define SYS_PERF_EVENT_OPEN 336
+#endif
+#ifndef SYS_FANOTIFY_INIT
+#define SYS_FANOTIFY_INIT 338
+#endif
+#ifndef SYS_FANOTIFY_MARK
+#define SYS_FANOTIFY_MARK 339
+#endif
+#ifndef SYS_CLOCK_ADJTIME
+#define SYS_CLOCK_ADJTIME 343
+#endif
+#ifndef SYS_SETNS
+#define SYS_SETNS 346
+#endif
+#ifndef SYS_PROCESS_VM_READV
+#define SYS_PROCESS_VM_READV 347
+#endif
+#ifndef SYS_PROCESS_VM_WRITEV
+#define SYS_PROCESS_VM_WRITEV 348
+#endif

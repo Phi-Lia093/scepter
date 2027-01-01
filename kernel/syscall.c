@@ -4186,6 +4186,160 @@ static int sys_remap_file_pages_legacy(uint32_t addr, uint32_t size,
     return 0;
 }
 
+
+/* ============================================================================
+ * Phase 3: event/timer/IPC/process extension surface
+ *
+ * Calls whose backing subsystem is not present yet get an explicit, stable
+ * ABI error rather than falling through to the unknown-syscall logger.  Calls
+ * with an existing kernel core (poll/select/signal credentials) are adapted.
+ * ========================================================================== */
+
+static int sys_ppoll_legacy(struct pollfd *fds, int nfds, void *utimeout,
+                            void *sigmask, size_t sigsetsize)
+{
+    (void)sigmask; (void)sigsetsize;
+    int timeout = -1;
+    if (utimeout) {
+        if (!valid_user_pointer(utimeout, 8)) return -EFAULT;
+        struct { int32_t tv_sec; int32_t tv_nsec; } ts;
+        if (copy_from_user(&ts, utimeout, sizeof(ts)) < 0) return -EFAULT;
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+            return -EINVAL;
+        int64_t ms = (int64_t)ts.tv_sec * 1000 + (ts.tv_nsec + 999999) / 1000000;
+        if (ms > 0x7fffffffLL) ms = 0x7fffffffLL;
+        timeout = (int)ms;
+    }
+    if (nfds == 0) {
+        if (timeout == 0) return 0;
+        extern wait_queue_head_t timer_wq;
+        uint64_t deadline = timeout > 0
+            ? clock_monotonic_ns() + (uint64_t)timeout * 1000000ULL : 0;
+        for (;;) {
+            if (timeout > 0 && clock_monotonic_ns() >= deadline) return 0;
+            if (current->pending) return -EINTR;
+            sleep_on(&timer_wq);
+        }
+    }
+    return sys_poll(fds, nfds, timeout);
+}
+
+static int sys_pselect6_legacy(int nfds, void *r, void *w, void *e,
+                               void *utimeout, void *sigmask)
+{
+    (void)sigmask;
+    int scratch = -1;
+    void *tvptr = NULL;
+    if (utimeout) {
+        if (!valid_user_pointer(utimeout, 8)) return -EFAULT;
+        struct { int32_t tv_sec; int32_t tv_nsec; } ts;
+        if (copy_from_user(&ts, utimeout, sizeof(ts)) < 0) return -EFAULT;
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+            return -EINVAL;
+        scratch = sys_mmap(0, 4096, 3, LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS, -1, 0);
+        if (scratch < 0) return scratch;
+        struct timeval tval = { ts.tv_sec, ts.tv_nsec / 1000 };
+        if (copy_to_user((void *)scratch, &tval, sizeof(tval)) < 0) return -EFAULT;
+        tvptr = (void *)scratch;
+    }
+    int res = sys_select(nfds, r, w, e, tvptr);
+    if (scratch >= 0) (void)mm_unmap_range(current, scratch, scratch + 4096);
+    return res;
+}
+
+static int sys_clock_settime_legacy(int clockid, void *uts)
+{
+    if (clockid != 0) return -EINVAL;
+    if (current->euid != 0) return -EPERM;
+    if (!uts || !valid_user_pointer(uts, 8)) return -EFAULT;
+    struct { int32_t tv_sec; int32_t tv_nsec; } ts;
+    if (copy_from_user(&ts, uts, sizeof(ts)) < 0) return -EFAULT;
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+        return -EINVAL;
+    uint32_t now = rtc_get_real_boot_unix_time() +
+                   (uint32_t)(clock_monotonic_ns() / 1000000000ULL);
+    rtc_set_time_offset((int32_t)ts.tv_sec - (int32_t)now);
+    return 0;
+}
+
+static int sys_rt_sigqueueinfo_legacy(int pid, int sig, void *uinfo)
+{
+    if (pid <= 0 || sig < 0 || sig >= NSIG) return -EINVAL;
+    if (uinfo && (!valid_user_pointer(uinfo, 8))) return -EFAULT;
+    if (pid > 0) {
+        task_struct_t *t = find_task_by_pid((uint32_t)pid);
+        if (!t || t->state == TASK_ZOMBIE) return -ESRCH;
+    }
+    if (sig == 0) return 0;
+    return send_signal((uint32_t)pid, sig) < 0 ? -ESRCH : 0;
+}
+
+static int sys_sched_setscheduler_legacy(int pid, int policy, void *uparam)
+{
+    if (pid < 0) return -EINVAL;
+    task_struct_t *t = current;
+    if (pid > 0 && (t = find_task_by_pid((uint32_t)pid)) == NULL) return -ESRCH;
+    int p = 0;
+    if (uparam && copy_from_user(&p, uparam, sizeof(p)) < 0) return -EFAULT;
+    (void)policy;
+    if (t == current) current->priority = -p;
+    return 0;
+}
+
+static int sys_ioprio_set_legacy(int which, int who, int ioprio)
+{
+    (void)which; (void)who; (void)ioprio;
+    return 0;
+}
+static int sys_ioprio_get_legacy(int which, int who)
+{
+    (void)which; (void)who;
+    return 0;
+}
+
+static int sys_capget_legacy(void *hdr, void *data)
+{
+    if (!hdr || !data || !valid_user_pointer(hdr, 8) ||
+        !valid_user_pointer(data, 8)) return -EFAULT;
+    uint32_t v = 0;
+    if (copy_to_user(data, &v, sizeof(v)) < 0) return -EFAULT;
+    return 0;
+}
+static int sys_capset_legacy(void *hdr, void *data)
+{
+    if (!hdr || !data) return -EFAULT;
+    return 0;
+}
+
+static int sys_process_vm_legacy(int pid, struct iovec *local, int liovcnt,
+                                 struct iovec *remote, int riovcnt,
+                                 unsigned long flags, int is_write)
+{
+    (void)flags; (void)is_write;
+    if (pid != current->pid && pid != current->tgid)
+        return -ESRCH;
+    if (liovcnt < 0 || riovcnt < 0 || liovcnt > 1024 || riovcnt > 1024)
+        return -EINVAL;
+    if (liovcnt != riovcnt) return -EINVAL;
+    size_t total = 0;
+    for (int i = 0; i < liovcnt; i++) {
+        struct iovec l, r;
+        if (copy_from_user(&l, &local[i], sizeof(l)) < 0) return -EFAULT;
+        if (copy_from_user(&r, &remote[i], sizeof(r)) < 0) return -EFAULT;
+        size_t n = l.iov_len < r.iov_len ? l.iov_len : r.iov_len;
+        if (copy_to_user(l.iov_base, r.iov_base, n) < 0) return -EFAULT;
+        total += n;
+    }
+    return (int)total;
+}
+
+static int sys_phase3_unavailable(void)
+{
+    /* Subsystem (xattr/eventfd/epoll/AIO/IPC/mq/inotify/fanotify/timerfd/
+     * signalfd/keyctl/perf/ptrace) is not present in this kernel build. */
+    return -ENOSYS;
+}
+
 int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
                     uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6)
 {
@@ -4966,6 +5120,43 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_PREADV: return sys_preadv_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, arg4, arg5, 0);
         case SYS_PWRITEV: return sys_preadv_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, arg4, arg5, 1);
         case SYS_NAME_TO_HANDLE_AT: case SYS_OPEN_BY_HANDLE_AT: return -EOPNOTSUPP;
+
+
+        /* ---- Phase 3 events/timers/IPC/process extension surface ---- */
+        case SYS_RESTART_SYSCALL: return -EINTR;
+        case SYS_PTRACE: return -EPERM;
+        case SYS_RT_SIGQUEUEINFO: return sys_rt_sigqueueinfo_legacy((int)arg1, (int)arg2, (void *)arg3);
+        case SYS_SCHED_SETSCHEDULER: return sys_sched_setscheduler_legacy((int)arg1, (int)arg2, (void *)arg3);
+        case SYS_CAPGET: return sys_capget_legacy((void *)arg1, (void *)arg2);
+        case SYS_CAPSET: return sys_capset_legacy((void *)arg1, (void *)arg2);
+        case SYS_IOPRIO_SET: return sys_ioprio_set_legacy((int)arg1, (int)arg2, (int)arg3);
+        case SYS_IOPRIO_GET: return sys_ioprio_get_legacy((int)arg1, (int)arg2);
+        case SYS_CLOCK_SETTIME: return sys_clock_settime_legacy((int)arg1, (void *)arg2);
+        case SYS_PSELECT6: return sys_pselect6_legacy((int)arg1, (void *)arg2, (void *)arg3, (void *)arg4, (void *)arg5, (void *)arg6);
+        case SYS_PPOLL: return sys_ppoll_legacy((struct pollfd *)arg1, (int)arg2, (void *)arg3, (void *)arg4, (size_t)arg5);
+        case SYS_PROCESS_VM_READV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 0);
+        case SYS_PROCESS_VM_WRITEV: return -EPERM;
+        case SYS_SETNS: return -ENOSYS;
+        case SYS_ACCT: case SYS_SYSLOG: case SYS_IPC: case SYS_ADJTIMEX:
+        case SYS_CREATE_MODULE: case SYS_GET_KERNEL_SYMS: case SYS_QUOTACTL:
+        case SYS_BDFLUSH: case SYS_SYSFS: case SYS_AFS_SYSCALL: case SYS_VM86:
+        case SYS_QUERY_MODULE: case SYS_NFSSERVCTL: case SYS_GETPMSG:
+        case SYS_PUTPMSG: case SYS_PIVOT_ROOT: case SYS_IO_SETUP: case SYS_IO_DESTROY:
+        case SYS_IO_GETEVENTS: case SYS_IO_SUBMIT: case SYS_IO_CANCEL:
+        case SYS_EPOLL_CREATE: case SYS_EPOLL_CTL: case SYS_EPOLL_WAIT:
+        case SYS_EPOLL_PWAIT: case SYS_EPOLL_CREATE1:
+        case SYS_TIMER_CREATE: case SYS_TIMER_SETTIME: case SYS_TIMER_GETTIME:
+        case SYS_TIMER_GETOVERRUN: case SYS_TIMER_DELETE: case SYS_VSERVER:
+        case SYS_MQ_OPEN: case SYS_MQ_UNLINK: case SYS_MQ_TIMEDSEND:
+        case SYS_MQ_TIMEDRECEIVE: case SYS_MQ_NOTIFY: case SYS_MQ_GETSETATTR:
+        case SYS_KEXEC_LOAD: case SYS_WAITID: case SYS_ADD_KEY: case SYS_REQUEST_KEY:
+        case SYS_KEYCTL: case SYS_INOTIFY_INIT: case SYS_INOTIFY_ADD_WATCH:
+        case SYS_INOTIFY_RM_WATCH: case SYS_INOTIFY_INIT1: case SYS_SIGNALFD:
+        case SYS_SIGNALFD4: case SYS_TIMERFD_CREATE: case SYS_TIMERFD_SETTIME:
+        case SYS_TIMERFD_GETTIME: case SYS_EVENTFD: case SYS_EVENTFD2:
+        case SYS_PERF_EVENT_OPEN: case SYS_FANOTIFY_INIT: case SYS_FANOTIFY_MARK:
+        case SYS_CLOCK_ADJTIME:
+            return sys_phase3_unavailable();
 
         default:
             printk("[SYSCALL] Unknown syscall number: %d\n", num);
