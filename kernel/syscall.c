@@ -1822,6 +1822,15 @@ static uint32_t *timer_interval_ptr(int which)
     }
 }
 
+static int itimer_to_ticks(int32_t sec, int32_t usec, uint32_t *out)
+{
+    if (sec < 0 || usec < 0 || usec >= 1000000) return -EINVAL;
+    uint64_t t = (uint64_t)sec * 100ULL + ((uint64_t)usec + 9999ULL) / 10000ULL;
+    if (t > 0xFFFFFFFFULL) t = 0xFFFFFFFFULL;
+    *out = (uint32_t)t;
+    return 0;
+}
+
 static int sys_setitimer(int which, struct itimerval *user_new,
                          struct itimerval *user_old)
 {
@@ -1849,16 +1858,12 @@ static int sys_setitimer(int which, struct itimerval *user_new,
         if (copy_from_user(&nv, user_new, sizeof(struct itimerval)) < 0)
             return -EFAULT;
 
-        if (nv.it_value.tv_sec == 0 && nv.it_value.tv_usec == 0) {
-            /* Disarm the timer. */
-            *rem = 0;
-        } else {
-            *rem = timespec_to_ticks(nv.it_value.tv_sec, nv.it_value.tv_usec);
-        }
-        if (nv.it_interval.tv_sec == 0 && nv.it_interval.tv_usec == 0)
-            *ivl = 0;
-        else
-            *ivl = timespec_to_ticks(nv.it_interval.tv_sec, nv.it_interval.tv_usec);
+        uint32_t nt = 0, ni = 0;
+        if (itimer_to_ticks(nv.it_value.tv_sec, nv.it_value.tv_usec, &nt) < 0 ||
+            itimer_to_ticks(nv.it_interval.tv_sec, nv.it_interval.tv_usec, &ni) < 0)
+            return -EINVAL;
+        *rem = nt;
+        *ivl = ni;
     }
 
     return 0;
