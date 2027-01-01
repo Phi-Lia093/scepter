@@ -44,7 +44,8 @@ static int copy_in_path(const char *u, char *out, size_t n) {
     for(size_t i=0;i<n;i++){ if(copy_from_user(out+i,u+i,1)<0)return -EFAULT; if(!out[i])return 0; }
     out[n-1]=0; return -ENAMETOOLONG;
 }
-static int enqueue_event(inotify_obj_t *o, int wd, uint32_t mask, const char *name) {
+static uint32_t next_move_cookie = 1;
+static int enqueue_event(inotify_obj_t *o, int wd, uint32_t mask, const char *name, uint32_t cookie) {
     ievent_queue_t *q=(ievent_queue_t*)o;
     if(q->count>=IN_MAX_EVENT){
         int last=(q->head+q->count-1)%IN_MAX_EVENT;
@@ -61,18 +62,52 @@ static int enqueue_event(inotify_obj_t *o, int wd, uint32_t mask, const char *na
     }
     int pos=(q->head+q->count)%IN_MAX_EVENT;
     memset(&q->ev[pos],0,sizeof(q->ev[pos]));
-    q->ev[pos].wd=wd; q->ev[pos].mask=mask;
+    q->ev[pos].wd=wd; q->ev[pos].mask=mask; q->ev[pos].cookie=cookie;
     if(name&&name[0]){ strncpy(q->ev[pos].name,name,IN_NAME_MAX-1); q->ev[pos].len=(uint32_t)((strlen(name)+4)&~3u); }
     q->count++; wake_up(&select_wq); return 0;
 }
-void inotify_notify(const char *path, uint32_t mask, const char *name) {
+static void inotify_notify_cookie(const char *path, uint32_t mask,
+                                 const char *name, uint32_t cookie) {
     if(!path)return;
     for(int i=0;i<IN_MAX_WATCH;i++) if(watches[i].used && (watches[i].mask & mask)) {
         size_t wl = strlen(watches[i].path), pl = strlen(path);
-        if (strcmp(watches[i].path, path) == 0 ||
-            (wl < pl && strcmp(path + (pl - wl), watches[i].path) == 0))
-            (void)enqueue_event(watches[i].owner, watches[i].wd, mask, name);
+        const char *evname = NULL;
+        int match = 0;
+        if (strcmp(watches[i].path, path) == 0) {
+            match = 1;
+        } else if (wl > 0 && pl > wl + 1) {
+            /* Directory watch: allow a mount prefix before watch.path. */
+            for (const char *q = path; *q; q++) {
+                if (strncmp(q, watches[i].path, wl) == 0 && q[wl] == '/') {
+                    const char *child = q + wl + 1;
+                    if (name) evname = name;
+                    else if (!strchr(child + 1, '/')) evname = child;
+                    if (evname) { match = 1; break; }
+                }
+            }
+        }
+        if (!match && wl < pl && strcmp(path + (pl - wl), watches[i].path) == 0) {
+            match = 1;
+            /* suffix match (mount-prefix tolerant): derive basename */
+            if (name) evname = name;
+            else {
+                const char *sl = path;
+                for (const char *q = path; *q; q++) if (*q == '/') sl = q + 1;
+                if (sl != path) evname = sl;
+            }
+        }
+        if (match)
+            (void)enqueue_event(watches[i].owner, watches[i].wd, mask, evname, cookie);
     }
+}
+void inotify_notify(const char *path, uint32_t mask, const char *name) {
+    inotify_notify_cookie(path, mask, name, 0);
+}
+void inotify_notify_move(const char *old_path, const char *new_path) {
+    uint32_t c = next_move_cookie++;
+    if (next_move_cookie == 0) next_move_cookie = 1;
+    inotify_notify_cookie(old_path, IN_MOVED_FROM, NULL, c);
+    inotify_notify_cookie(new_path, IN_MOVED_TO, NULL, c);
 }
 int inotify_poll_obj(void *obj){ ievent_queue_t *q=(ievent_queue_t*)obj; return q->count ? POLLIN : 0; }
 int inotify_read_obj(void *obj, void *buf, size_t count) {

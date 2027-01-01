@@ -20,6 +20,7 @@ int sys_inotify_rm_watch(int fd, int wd);
 int sys_fanotify_init(unsigned flags, unsigned event_f_flags);
 int sys_fanotify_mark(int fd, unsigned flags, uint64_t mask, int dirfd, const char *path);
 void inotify_notify(const char *path, uint32_t mask, const char *name);
+void inotify_notify_move(const char *old_path, const char *new_path);
 int inotify_read_obj(void *obj, void *buf, size_t count);
 int inotify_poll_obj(void *obj);
 void inotify_close_obj(void *obj);
