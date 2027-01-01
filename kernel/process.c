@@ -157,7 +157,17 @@ static void do_exit_common(int status, int group)
     if (is_leader) {
         task_struct_t *parent = find_task_by_pid(task->ppid);
         if (parent && parent != task) {
-            send_signal(parent->pid, SIGCHLD);
+            struct linux_siginfo si;
+            memset(&si, 0, sizeof(si));
+            int cst = task->exit_code, csig = cst & 0x7f;
+            int ccode, cstat;
+            if (csig) { cstat = csig; ccode = (cst & 0x80) ? 3 : 2; }
+            else { cstat = (cst >> 8) & 0xff; ccode = 1; }
+            si.si_signo = SIGCHLD; si.si_errno = 0; si.si_code = ccode;
+            uint32_t *fx = (uint32_t *)si._sifields;
+            fx[0] = task->pid; fx[1] = task->uid; fx[2] = (uint32_t)cstat;
+            fx[3] = task->uticks; fx[4] = task->sticks;
+            (void)send_signal_info(parent->pid, SIGCHLD, &si);
             wake_up(&parent->wait);
         }
     }
