@@ -172,6 +172,7 @@ typedef struct task_struct {
     int           priority;        /* nice value; lower = higher priority */
     int           policy;          /* SCHED_* policy */
     int           rt_priority;     /* real-time priority 1..99 */
+    int           ioprio;          /* I/O priority class/level */
     uint32_t      wait_ticks;      /* ticks spent READY but not running (aging) */
     uint64_t      child_uticks;    /* reaped children user CPU ticks */
     uint64_t      child_sticks;    /* reaped children system CPU ticks */

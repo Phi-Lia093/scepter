@@ -4640,13 +4640,36 @@ static int sys_sched_setscheduler_legacy(int pid, int policy, void *uparam)
 
 static int sys_ioprio_set_legacy(int which, int who, int ioprio)
 {
-    (void)which; (void)who; (void)ioprio;
+    if (which < 1 || which > 3) return -EINVAL;
+    if ((ioprio >> 13) > 3 || (ioprio & 0x1fff) > 7) return -EINVAL;
+    if (which == 1) {
+        task_struct_t *t = who ? find_task_by_pid((uint32_t)who) : current;
+        if (!t) return -ESRCH;
+        if (t != current && current->euid != 0) return -EPERM;
+        t->ioprio = ioprio;
+        return 0;
+    }
+    if (current->euid != 0) return -EPERM;
+    extern list_head_t *task_list_head(void);
+    list_head_t *pos;
+    list_for_each(pos, task_list_head()) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if (t->pid == 0) continue;
+        if (which == 2 && t->pgid != (uint32_t)(who ? who : (int)current->pgid)) continue;
+        if (which == 3 && t->uid != (uint32_t)(who ? who : (int)current->uid)) continue;
+        t->ioprio = ioprio;
+    }
     return 0;
 }
 static int sys_ioprio_get_legacy(int which, int who)
 {
-    (void)which; (void)who;
-    return 0;
+    if (which < 1 || which > 3) return -EINVAL;
+    if (which == 1) {
+        task_struct_t *t = who ? find_task_by_pid((uint32_t)who) : current;
+        if (!t) return -ESRCH;
+        return t->ioprio;
+    }
+    return current->ioprio;
 }
 
 static int sys_capget_legacy(void *hdr, void *data)
