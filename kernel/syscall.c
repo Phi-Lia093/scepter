@@ -4060,26 +4060,37 @@ static int sys_mremap_legacy(uint32_t old_addr, uint32_t old_size,
                              uint32_t new_size, int flags,
                              uint32_t new_addr)
 {
-    (void)new_addr;
     if ((old_addr & 0xFFF) || old_size == 0 || new_size == 0)
         return -EINVAL;
     if (flags & ~0x03) return -EINVAL;
+    int use_fixed = (flags & 0x02) != 0;
+    if (use_fixed) {
+        if (!(flags & 1) || (new_addr & 0xFFF) || new_addr == 0)
+            return -EINVAL;
+        uint32_t old_end = old_addr + old_size;
+        uint32_t new_end = new_addr + new_size;
+        if (new_end < new_addr || (new_addr < old_end && old_addr < new_end))
+            return -EINVAL;
+    }
     uint32_t old_end = old_addr + old_size;
     if (old_end < old_addr) return -EINVAL;
-    if (new_size <= old_size) {
+    if (!use_fixed && new_size <= old_size) {
         uint32_t new_end = old_addr + new_size;
         if (new_size < old_size && mm_unmap_range(current, new_end, old_end) < 0)
             return -ENOMEM;
         return (int)old_addr;
     }
     if (!(flags & 1)) return -ENOMEM;
-    int dst = sys_mmap(0, new_size, 3,
-                       LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS, -1, 0);
+    int map_flags = LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS;
+    if (use_fixed) map_flags |= LINUX_MAP_FIXED;
+    int dst = sys_mmap(use_fixed ? new_addr : 0, new_size, 3,
+                       map_flags, -1, 0);
     if (dst < 0) return dst;
     char buf[2048];
+    uint32_t copy_size = old_size < new_size ? old_size : new_size;
     uint32_t copied = 0;
-    while (copied < old_size) {
-        uint32_t chunk = old_size - copied;
+    while (copied < copy_size) {
+        uint32_t chunk = copy_size - copied;
         if (chunk > sizeof(buf)) chunk = sizeof(buf);
         if (copy_from_user(buf, (void *)(old_addr + copied), chunk) < 0)
             return -EFAULT;
