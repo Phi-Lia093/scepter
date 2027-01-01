@@ -2591,17 +2591,28 @@ int sys_sched_rr_get_interval(int pid, void *user_ts)
 /* getpriority / setpriority: which = PRIO_PROCESS(0)/PGRP(1)/USER(2) */
 int sys_getpriority(int which, int who)
 {
-    int pid = who;
-    switch (which) {
-        case 0: break;                       /* PRIO_PROCESS */
-        case 1: return 0;                    /* PRIO_PGRP: return our nice */
-        case 2: return 0;                    /* PRIO_USER */
-        default: return -EINVAL;
+    if (which < 0 || which > 2) return -EINVAL;
+    task_struct_t *task = NULL;
+    if (which == 0) {
+        int pid = who ? who : (int)current->pid;
+        task = find_task_by_pid((uint32_t)pid);
+        if (!task) return -ESRCH;
+        int v = 20 - task->priority;
+        return v < 1 ? 1 : (v > 40 ? 40 : v);
     }
-    task_struct_t *task;
-    int r = task_of_pid(pid, &task);
-    if (r) return r;
-    return task->priority;
+    extern list_head_t *task_list_head(void);
+    list_head_t *pos; int found = 0; int best = 20;
+    uint32_t target = (uint32_t)(who ? who : (which == 1 ? (int)current->pgid : (int)current->uid));
+    list_for_each(pos, task_list_head()) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if (t->pid == 0) continue;
+        if (which == 1 && t->pgid != target) continue;
+        if (which == 2 && t->uid != target) continue;
+        found = 1; if (t->priority < best) best = t->priority;
+    }
+    if (!found) return -ESRCH;
+    int v = 20 - best;
+    return v < 1 ? 1 : (v > 40 ? 40 : v);
 }
 
 int sys_setpriority(int which, int who, int niceval)

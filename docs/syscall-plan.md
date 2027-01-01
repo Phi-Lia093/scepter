@@ -122,4 +122,4 @@ script; commit and push.
 
 - **Modules/admin/security/namespaces (in progress):** basic process accounting (acct v2 records), syslog kmsg ring actions, v3/v1 capability state get/set and basic perf_event_open software-clock fds added; ptrace, syslog, quota, full capabilities/namespaces, seccomp/BPF and other admin/security surfaces remain pending.
 
-- **Scheduling/limits (in progress):** sched_setscheduler/getscheduler policy and RT priority parameter semantics, parameter validation, priority min/max, non-root nice-lowering and ioprio storage/validation added; real-time scheduler queues, ioprio, ulimit and remaining accounting details are pending.
+- **Scheduling/limits (in progress):** sched_setscheduler/getscheduler policy and RT priority parameter semantics, parameter validation, priority min/max, non-root nice-lowering, Linux getpriority 20-nice encoding with PGRP/USER aggregation and ioprio storage/validation added; real-time scheduler queues, ioprio, ulimit and remaining accounting details are pending.
