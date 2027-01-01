@@ -14,5 +14,7 @@ uint32_t cgroup_ns_root(uint32_t cgns_id);
 int cgroup_mem_charge(struct task_struct *t);
 void cgroup_mem_uncharge(struct task_struct *t);
 int cgroup_task_frozen(struct task_struct *t);
+int cgroup_task_cpus_allowed(struct task_struct *t);
+int cgroup_task_mems_allowed(struct task_struct *t);
 
 #endif

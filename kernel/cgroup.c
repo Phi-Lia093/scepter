@@ -28,6 +28,8 @@ typedef struct {
     uint64_t memory_limit;
     uint64_t mem_charged_pages;
     int frozen;
+    uint32_t cpuset_cpus;
+    uint32_t cpuset_mems;
 } cg_node_t;
 
 typedef struct {
@@ -54,6 +56,8 @@ uint32_t cgroup_root_id(void)
         strcpy(cg_nodes[0].name, "/");
         cg_nodes[0].cpu_shares = 1024;
         cg_nodes[0].memory_limit = 0x7FFFFFFFFFFFFFFFULL;
+        cg_nodes[0].cpuset_cpus = 1;
+        cg_nodes[0].cpuset_mems = 1;
         cg_ready = 1;
     }
     return 1;
@@ -212,6 +216,10 @@ enum {
     CG_FILE_MEM_LIMIT,
     CG_FILE_MEM_USAGE,
     CG_FILE_FREEZER,
+    CG_FILE_CPUSET_CPUS,
+    CG_FILE_CPUSET_MEMS,
+    CG_FILE_CPUSET_EFF_CPUS,
+    CG_FILE_CPUSET_EFF_MEMS,
 };
 
 typedef struct {
@@ -234,6 +242,10 @@ static int cg_file_type(const char *name)
     if (!strcmp(name, "memory.limit_in_bytes")) return CG_FILE_MEM_LIMIT;
     if (!strcmp(name, "memory.usage_in_bytes")) return CG_FILE_MEM_USAGE;
     if (!strcmp(name, "freezer.state")) return CG_FILE_FREEZER;
+    if (!strcmp(name, "cpuset.cpus")) return CG_FILE_CPUSET_CPUS;
+    if (!strcmp(name, "cpuset.mems")) return CG_FILE_CPUSET_MEMS;
+    if (!strcmp(name, "cpuset.effective_cpus")) return CG_FILE_CPUSET_EFF_CPUS;
+    if (!strcmp(name, "cpuset.effective_mems")) return CG_FILE_CPUSET_EFF_MEMS;
     return 0;
 }
 
@@ -249,6 +261,10 @@ static const char *cg_file_name(int t)
     case CG_FILE_MEM_LIMIT: return "memory.limit_in_bytes";
     case CG_FILE_MEM_USAGE: return "memory.usage_in_bytes";
     case CG_FILE_FREEZER: return "freezer.state";
+    case CG_FILE_CPUSET_CPUS: return "cpuset.cpus";
+    case CG_FILE_CPUSET_MEMS: return "cpuset.mems";
+    case CG_FILE_CPUSET_EFF_CPUS: return "cpuset.effective_cpus";
+    case CG_FILE_CPUSET_EFF_MEMS: return "cpuset.effective_mems";
     }
     return "";
 }
@@ -287,6 +303,12 @@ static int cg_generate(cg_node_t *n, int ftype, cgbuf_t *b)
         cg_putu(b, n->mem_charged_pages * 4096ULL); cg_puts(b, "\n"); return 0;
     case CG_FILE_FREEZER:
         cg_puts(b, n->frozen ? "FROZEN\n" : "THAWED\n"); return 0;
+    case CG_FILE_CPUSET_CPUS:
+    case CG_FILE_CPUSET_EFF_CPUS:
+        cg_puts(b, (n->cpuset_cpus & 1) ? "0\n" : "\n"); return 0;
+    case CG_FILE_CPUSET_MEMS:
+    case CG_FILE_CPUSET_EFF_MEMS:
+        cg_puts(b, (n->cpuset_mems & 1) ? "0\n" : "\n"); return 0;
     }
     return -1;
 }
@@ -296,6 +318,7 @@ int cgroup_mem_charge(task_struct_t *t)
     if (!t) return 0;
     cg_node_t *n = cg_find_base(t->cgroup_id ? t->cgroup_id : 1);
     if (!n) return 0;
+    if (!(n->cpuset_mems & 1)) return -ENOMEM;
     if (n->memory_limit != 0x7FFFFFFFFFFFFFFFULL &&
         (n->mem_charged_pages + 1) * 4096ULL > n->memory_limit)
         return -ENOMEM;
@@ -322,6 +345,20 @@ int cgroup_task_frozen(task_struct_t *t)
     if (!t || !cg_ready) return 0;
     cg_node_t *n = cg_find_base(t->cgroup_id ? t->cgroup_id : 1);
     return n ? n->frozen : 0;
+}
+
+int cgroup_task_cpus_allowed(task_struct_t *t)
+{
+    if (!t || !cg_ready) return 1;
+    cg_node_t *n = cg_find_base(t->cgroup_id ? t->cgroup_id : 1);
+    return n ? (n->cpuset_cpus & 1) != 0 : 1;
+}
+
+int cgroup_task_mems_allowed(task_struct_t *t)
+{
+    if (!t || !cg_ready) return 1;
+    cg_node_t *n = cg_find_base(t->cgroup_id ? t->cgroup_id : 1);
+    return n ? (n->cpuset_mems & 1) != 0 : 1;
 }
 
 static int cgfs_mount(int dev_id, int part_id, void **fs_private)
@@ -472,6 +509,15 @@ static int cgfs_write(void *fp, const void *buf, size_t count)
         n->cpu_shares = (uint32_t)v; return (int)count;
     }
     if (f->ftype == CG_FILE_MEM_LIMIT) { n->memory_limit = cg_parse_u64(tmp); return (int)count; }
+    if (f->ftype == CG_FILE_CPUSET_CPUS || f->ftype == CG_FILE_CPUSET_MEMS) {
+        uint32_t mask;
+        if (tmp[0] == 0) mask = 0;
+        else if (!strcmp(tmp, "0") || !strcmp(tmp, "0-0")) mask = 1;
+        else return -EINVAL;
+        if (f->ftype == CG_FILE_CPUSET_CPUS) n->cpuset_cpus = mask;
+        else n->cpuset_mems = mask;
+        return (int)count;
+    }
     if (f->ftype == CG_FILE_FREEZER) {
         if (!strncmp(tmp, "FROZEN", 6)) {
             n->frozen = 1;
@@ -562,7 +608,8 @@ static int cgfs_stat(void *fs_private, const char *path, stat_t *st)
     st->mode = (ft == CG_FILE_TASKS || ft == CG_FILE_PROCS ||
                 ft == CG_FILE_CPU_SHARES || ft == CG_FILE_MEM_LIMIT ||
                 ft == CG_FILE_CLONE_CHILDREN || ft == CG_FILE_NOTIFY ||
-                ft == CG_FILE_RELEASE_AGENT || ft == CG_FILE_FREEZER) ? 0644 : 0444;
+                ft == CG_FILE_RELEASE_AGENT || ft == CG_FILE_FREEZER ||
+                ft == CG_FILE_CPUSET_CPUS || ft == CG_FILE_CPUSET_MEMS) ? 0644 : 0444;
     return 0;
 }
 
@@ -596,6 +643,8 @@ static int cgfs_mkdir(void *fs_private, const char *path, uint32_t mode)
             strncpy(cg_nodes[i].name, leaf, sizeof(cg_nodes[i].name) - 1);
             cg_nodes[i].cpu_shares = 1024;
             cg_nodes[i].memory_limit = pn->memory_limit;
+            cg_nodes[i].cpuset_cpus = pn->cpuset_cpus;
+            cg_nodes[i].cpuset_mems = pn->cpuset_mems;
             return 0;
         }
     }

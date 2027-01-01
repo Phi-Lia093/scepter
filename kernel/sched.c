@@ -593,7 +593,7 @@ void timer_tick(int in_user)
          * pick_next_task() turns this into a temporary priority boost so a
          * low-priority task can never starve completely. */
         if (t != current && t->state == TASK_READY && t->wait_ticks < 100000u &&
-            !cgroup_task_frozen(t))
+            !cgroup_task_frozen(t) && cgroup_task_cpus_allowed(t))
             t->wait_ticks++;
 
         if (t->itimer_remaining > 0) {
@@ -717,7 +717,8 @@ task_struct_t *pick_next_task(void)
 
     /* A frozen cgroup's current task must yield the CPU rather than being
      * kept as the preferred running task. */
-    if (current && current->pid != 0 && cgroup_task_frozen(current))
+    if (current && current->pid != 0 &&
+        (cgroup_task_frozen(current) || !cgroup_task_cpus_allowed(current)))
         current->state = TASK_READY;
 
     /* Effective priority = nice value minus one step per 0.5 s spent waiting
@@ -734,7 +735,7 @@ task_struct_t *pick_next_task(void)
     list_for_each(pos, &task_list) {
         task_struct_t *task = list_entry(pos, task_struct_t, task_list);
         if (task->state != TASK_READY || task == current ||
-            cgroup_task_frozen(task))
+            cgroup_task_frozen(task) || !cgroup_task_cpus_allowed(task))
             continue;
         if (EFF_PRIO(task) < best_other)
             best_other = EFF_PRIO(task);
@@ -759,7 +760,7 @@ task_struct_t *pick_next_task(void)
         list_for_each(pos, &task_list) {
             task_struct_t *task = list_entry(pos, task_struct_t, task_list);
             if (task->state != TASK_READY ||
-                cgroup_task_frozen(task) ||
+                cgroup_task_frozen(task) || !cgroup_task_cpus_allowed(task) ||
                 EFF_PRIO(task) != best_other)
                 continue;
             if (found_current) {
@@ -773,7 +774,7 @@ task_struct_t *pick_next_task(void)
             list_for_each(pos, &task_list) {
                 task_struct_t *task = list_entry(pos, task_struct_t, task_list);
                 if (task->state == TASK_READY &&
-                    !cgroup_task_frozen(task) &&
+                    !cgroup_task_frozen(task) && cgroup_task_cpus_allowed(task) &&
                     EFF_PRIO(task) == best_other && task != current) {
                     next = task;
                     break;
