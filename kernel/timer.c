@@ -87,6 +87,10 @@ void timer_isr(uint32_t cs)
     extern void timer_tick(int in_user);
     timer_tick(in_user);
 
+    /* POSIX interval timers. */
+    extern void posix_timer_tick(void);
+    posix_timer_tick();
+
     /* DHCP retry, TCP retransmission/time-wait and orphan cleanup. */
     extern void net_timer_tick(void);
     net_timer_tick();
