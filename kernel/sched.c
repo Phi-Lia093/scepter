@@ -3,6 +3,7 @@
  * ============================================================================ */
 
 #include "kernel/sched.h"
+#include "kernel/process.h"
 #include "kernel/tls.h"
 #include "kernel/fpu.h"
 #include "cpu.h"
@@ -45,8 +46,21 @@ nsproxy_t *nsproxy_alloc(void)
     memset(ns, 0, sizeof(nsproxy_t));
     ns->refcount = 1;
     ns->id = next_ns_id++;
-    strncpy(ns->nodename, "scepter", sizeof(ns->nodename) - 1);
-    strncpy(ns->domainname, "(none)", sizeof(ns->domainname) - 1);
+    ns->ipc_ns = next_ns_id++;
+    ns->mnt_ns = next_ns_id++;
+    ns->pid_ns = next_ns_id++;
+    ns->net_ns = next_ns_id++;
+    ns->user_ns = next_ns_id++;
+    ns->cgroup_ns = next_ns_id++;
+    uts_namespace_t *u = (uts_namespace_t *)kalloc(sizeof(uts_namespace_t));
+    if (u) {
+        memset(u, 0, sizeof(*u));
+        u->refcount = 1;
+        u->id = next_ns_id++;
+        strncpy(u->nodename, "scepter", sizeof(u->nodename) - 1);
+        strncpy(u->domainname, "(none)", sizeof(u->domainname) - 1);
+    }
+    ns->uts = u;
     return ns;
 }
 
@@ -54,6 +68,20 @@ void nsproxy_get(nsproxy_t *ns)
 {
     if (ns)
         ns->refcount++;
+}
+
+static void uts_put(uts_namespace_t *u)
+{
+    if (!u) return;
+    if (u->refcount > 1) u->refcount--;
+    else kfree(u);
+}
+
+static void nsproxy_free(nsproxy_t *ns)
+{
+    if (!ns) return;
+    uts_put(ns->uts);
+    kfree(ns);
 }
 
 void ns_put_task(task_struct_t *task)
@@ -65,12 +93,15 @@ void ns_put_task(task_struct_t *task)
     if (ns->refcount > 1)
         ns->refcount--;
     else
-        kfree(ns);
+        nsproxy_free(ns);
 }
 
-void ns_unshare_task(task_struct_t *task, int new_namespace)
+void ns_unshare_task(task_struct_t *task, uint32_t flags)
 {
-    if (!task || !task->ns || !new_namespace)
+    uint32_t mask = flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
+                             CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET |
+                             CLONE_NEWCGROUP);
+    if (!task || !task->ns || !mask)
         return;
     nsproxy_t *old = task->ns;
     nsproxy_t *ns = (nsproxy_t *)kalloc(sizeof(nsproxy_t));
@@ -79,7 +110,30 @@ void ns_unshare_task(task_struct_t *task, int new_namespace)
     memcpy(ns, old, sizeof(nsproxy_t));
     ns->refcount = 1;
     ns->id = next_ns_id++;
+    if (ns->uts) ns->uts->refcount++;
+    if (mask & CLONE_NEWUTS) {
+        uts_namespace_t *u = (uts_namespace_t *)kalloc(sizeof(uts_namespace_t));
+        if (u) {
+            memset(u, 0, sizeof(*u));
+            u->refcount = 1;
+            u->id = next_ns_id++;
+            if (old->uts) {
+                strncpy(u->nodename, old->uts->nodename, sizeof(u->nodename) - 1);
+                strncpy(u->domainname, old->uts->domainname, sizeof(u->domainname) - 1);
+            }
+            if (ns->uts) ns->uts->refcount--;
+            ns->uts = u;
+        }
+    }
+    if (mask & CLONE_NEWIPC) ns->ipc_ns = next_ns_id++;
+    if (mask & CLONE_NEWNS) ns->mnt_ns = next_ns_id++;
+    if (mask & CLONE_NEWPID) ns->pid_ns = next_ns_id++;
+    if (mask & CLONE_NEWNET) ns->net_ns = next_ns_id++;
+    if (mask & CLONE_NEWUSER) ns->user_ns = next_ns_id++;
+    if (mask & CLONE_NEWCGROUP) ns->cgroup_ns = next_ns_id++;
     old->refcount--;
+    if (old->refcount == 0)
+        nsproxy_free(old);
     task->ns = ns;
 }
 

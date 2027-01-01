@@ -274,7 +274,7 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
     if (flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
                  CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET |
                  CLONE_NEWCGROUP))
-        ns_unshare_task(child, 1);
+        ns_unshare_task(child, flags);
     
     /* Process identity: children inherit the parent's process group,
      * session, and credentials (POSIX fork semantics). */
@@ -496,7 +496,7 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     if (flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
                  CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET |
                  CLONE_NEWCGROUP))
-        ns_unshare_task(child, 1);
+        ns_unshare_task(child, flags);
     child->files->next_fd = parent->files->next_fd;
     child->pgid = parent->pgid;
     child->sid  = parent->sid;

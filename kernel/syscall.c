@@ -1070,7 +1070,7 @@ static int sys_uname(struct utsname *user_buf)
     struct utsname u = sys_utsname;
     if (current->ns) {
         memset(u.nodename, 0, sizeof(u.nodename));
-        strncpy(u.nodename, current->ns->nodename, sizeof(u.nodename) - 1);
+        strncpy(u.nodename, current->ns->uts->nodename, sizeof(u.nodename) - 1);
     }
     if (copy_to_user(user_buf, &u, sizeof(u)) < 0)
         return -EFAULT;
@@ -3332,7 +3332,7 @@ int sys_unshare(uint32_t flags)
     if (flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
                  CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET |
                  CLONE_NEWCGROUP))
-        ns_unshare_task(current, 1);
+        ns_unshare_task(current, flags);
     if (flags & CLONE_NEWNS)
         fs_unshare_task(current);
     return 0;
@@ -3346,8 +3346,8 @@ int sys_sethostname(const char *user_name, int len)
     int r = copy_name_from_user(user_name, len, buf, sizeof(buf));
     if (r) return r;
     if (current->ns) {
-        memset(current->ns->nodename, 0, sizeof(current->ns->nodename));
-        strncpy(current->ns->nodename, buf, sizeof(current->ns->nodename) - 1);
+        memset(current->ns->uts->nodename, 0, sizeof(current->ns->uts->nodename));
+        strncpy(current->ns->uts->nodename, buf, sizeof(current->ns->uts->nodename) - 1);
     }
     return 0;
 }
@@ -3360,8 +3360,8 @@ int sys_setdomainname(const char *user_name, int len)
     int r = copy_name_from_user(user_name, len, buf, sizeof(buf));
     if (r) return r;
     if (current->ns) {
-        memset(current->ns->domainname, 0, sizeof(current->ns->domainname));
-        strncpy(current->ns->domainname, buf, sizeof(current->ns->domainname) - 1);
+        memset(current->ns->uts->domainname, 0, sizeof(current->ns->uts->domainname));
+        strncpy(current->ns->uts->domainname, buf, sizeof(current->ns->uts->domainname) - 1);
     }
     return 0;
 }
@@ -3863,7 +3863,7 @@ static void fill_old_uts(struct legacy_old_utsname *o)
     struct utsname u = sys_utsname;
     if (current->ns) {
         memset(u.nodename, 0, sizeof(u.nodename));
-        strncpy(u.nodename, current->ns->nodename, sizeof(u.nodename) - 1);
+        strncpy(u.nodename, current->ns->uts->nodename, sizeof(u.nodename) - 1);
     }
 #define CP_OLD(dst, src) do { strncpy((dst), (src), sizeof(dst) - 1); } while (0)
     CP_OLD(o->sysname, u.sysname); CP_OLD(o->nodename, u.nodename);
@@ -3878,7 +3878,7 @@ static void fill_oldold_uts(struct legacy_oldold_utsname *o)
     struct utsname u = sys_utsname;
     if (current->ns) {
         memset(u.nodename, 0, sizeof(u.nodename));
-        strncpy(u.nodename, current->ns->nodename, sizeof(u.nodename) - 1);
+        strncpy(u.nodename, current->ns->uts->nodename, sizeof(u.nodename) - 1);
     }
 #define CP_OLD9(dst, src) do { strncpy((dst), (src), 8); } while (0)
     CP_OLD9(o->sysname, u.sysname); CP_OLD9(o->nodename, u.nodename);

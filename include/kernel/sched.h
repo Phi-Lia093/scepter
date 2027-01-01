@@ -104,11 +104,23 @@ typedef struct mm_struct {
 #define RLIM_DEFAULT_NOFILE  1024
 #define RLIM_DEFAULT_NPROC   64
 
-typedef struct nsproxy {
+typedef struct uts_namespace {
     uint32_t refcount;
     uint32_t id;
     char     nodename[65];
     char     domainname[65];
+} uts_namespace_t;
+
+typedef struct nsproxy {
+    uint32_t refcount;
+    uint32_t id;
+    uts_namespace_t *uts;
+    uint32_t ipc_ns;
+    uint32_t mnt_ns;
+    uint32_t pid_ns;
+    uint32_t net_ns;
+    uint32_t user_ns;
+    uint32_t cgroup_ns;
 } nsproxy_t;
 
 typedef struct sighand_struct {
@@ -342,7 +354,7 @@ void sighand_put_task(task_struct_t *task);
 nsproxy_t *nsproxy_alloc(void);
 void nsproxy_get(nsproxy_t *ns);
 void ns_put_task(task_struct_t *task);
-void ns_unshare_task(task_struct_t *task, int new_namespace);
+void ns_unshare_task(task_struct_t *task, uint32_t flags);
 void sighand_unshare_task(task_struct_t *task);
 void fs_unshare_task(task_struct_t *task);
 void mm_put_task(task_struct_t *task);
