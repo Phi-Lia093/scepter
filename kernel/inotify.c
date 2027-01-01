@@ -143,6 +143,9 @@ int sys_inotify_add_watch(int fd,const char *path,uint32_t mask) {
     char kp[IN_PATH_MAX]; int r=copy_in_path(path,kp,sizeof(kp)); if(r<0)return r;
     uint32_t addflags=mask & (IN_ONLYDIR|IN_DONT_FOLLOW|IN_EXCL_UNLINK|IN_MASK_ADD);
     uint32_t evmask=mask & ~addflags;
+    stat_t st;
+    if(fs_stat(kp,&st)<0)return -ENOENT;
+    if((addflags & IN_ONLYDIR) && st.type != DT_DIR)return -ENOTDIR;
     for(int i=0;i<IN_MAX_WATCH;i++) if(watches[i].used&&watches[i].owner==o&&!strcmp(watches[i].path,kp)){
         if(addflags & IN_MASK_ADD) watches[i].mask |= evmask; else watches[i].mask = evmask;
         return watches[i].wd;
