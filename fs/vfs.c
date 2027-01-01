@@ -1007,6 +1007,7 @@ static int fs_open_impl(const char *path, int flags, uint32_t mode,
         return -1;
     }
     fde->cloexec = (flags & O_CLOEXEC) ? 1 : 0;
+    inotify_notify(abs, IN_OPEN, NULL);
 
     return fde->fd;
 }
@@ -1026,6 +1027,13 @@ int fs_close(int fd)
 {
     fd_entry_t *fde = find_fd_entry(fd);
     if (!fde) return -1;
+
+    open_file_t *closing_file = fde->file;
+    if (closing_file && closing_file->path[0]) {
+        uint32_t ev = ((closing_file->flags & O_ACCMODE) != O_RDONLY)
+                    ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE;
+        inotify_notify(closing_file->path, ev, NULL);
+    }
 
     /* Decrement reference count on open_file (closes if last ref) */
     open_file_put(fde->file);
