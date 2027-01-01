@@ -26,9 +26,10 @@ extern wait_queue_head_t select_wq;
 
 #define MAXVQ 32
 typedef struct vmsg { struct vmsg *next; long type; size_t len; unsigned char *data; } vmsg_t;
-typedef struct vmsgq { int used, key, id; vmsg_t *head; int cbytes, qbytes; } vmsgq_t;
+typedef struct vmsgq { int used, key, id; vmsg_t *head; int cbytes, qbytes; uint32_t uid,gid,cuid,cgid,mode,cpid,lspid,lrpid,stime,rtime,ctime; } vmsgq_t;
 static vmsgq_t vqs[MAXVQ];
 static int next_id = 1;
+static uint32_t sysv_now(void){ return rtc_get_real_boot_unix_time() + (uint32_t)(clock_monotonic_ns()/1000000000ULL); }
 static vmsgq_t *find_vq(int id) { for (int i=0;i<MAXVQ;i++) if (vqs[i].used && vqs[i].id==id) return &vqs[i]; return NULL; }
 static vmsgq_t *find_vq_key(int key) { for (int i=0;i<MAXVQ;i++) if (vqs[i].used && vqs[i].key==key) return &vqs[i]; return NULL; }
 static vmsgq_t *new_vq(int key) {
@@ -38,7 +39,10 @@ static vmsgq_t *new_vq(int key) {
 int sys_msgget(int key, int flag) {
     vmsgq_t *q = key == IPC_PRIVATE ? NULL : find_vq_key(key);
     if (q && (flag & IPC_CREAT) && (flag & IPC_EXCL)) return -EEXIST;
-    if (!q) { if (key != IPC_PRIVATE && !(flag & IPC_CREAT)) return -ENOENT; q = new_vq(key); }
+    if (!q) { if (key != IPC_PRIVATE && !(flag & IPC_CREAT)) return -ENOENT; q = new_vq(key);
+        if (q) { q->uid=current->uid; q->gid=current->gid; q->cuid=current->uid; q->cgid=current->gid;
+                 q->mode=(uint32_t)(flag & 0777); q->cpid=current->pid; q->ctime=sysv_now(); }
+    }
     if (!q) return -ENOSPC;
     return q->id;
 }
@@ -56,7 +60,7 @@ int sys_msgsnd(int id, const void *msgp, size_t msgsz, int flag) {
     vmsg_t *m=(vmsg_t*)kalloc(sizeof(*m)); if (!m) return -ENOMEM;
     memset(m,0,sizeof(*m)); m->type=type; m->len=msgsz;
     if (msgsz) { m->data=(unsigned char*)kalloc(msgsz); if(!m->data){kfree(m);return -ENOMEM;} if(copy_from_user(m->data,(const char*)msgp+4,msgsz)<0){kfree(m->data);kfree(m);return -EFAULT;} }
-    m->next=q->head; q->head=m; q->cbytes+=(int)msgsz; wake_up(&select_wq); return 0;
+    m->next=q->head; q->head=m; q->cbytes+=(int)msgsz; q->lspid=current->pid; q->stime=sysv_now(); wake_up(&select_wq); return 0;
 }
 int sys_msgrcv(int id, void *msgp, size_t msgsz, long msgtyp, int flag) {
     vmsgq_t *q=find_vq(id); if(!q) return -EINVAL;
@@ -69,7 +73,7 @@ int sys_msgrcv(int id, void *msgp, size_t msgsz, long msgtyp, int flag) {
             size_t n=m->len<msgsz?m->len:msgsz;
             if(copy_to_user(msgp,&m->type,4)<0) return -EFAULT;
             if(n && copy_to_user((char*)msgp+4,m->data,n)<0) return -EFAULT;
-            *pp=m->next; q->cbytes-= (int)m->len; if(q->cbytes<0)q->cbytes=0; if(m->data)kfree(m->data); kfree(m); wake_up(&select_wq); return (int)n;
+            *pp=m->next; q->cbytes-= (int)m->len; if(q->cbytes<0)q->cbytes=0; q->lrpid=current->pid; q->rtime=sysv_now(); if(m->data)kfree(m->data); kfree(m); wake_up(&select_wq); return (int)n;
         }
         if(flag & IPC_NOWAIT) return -ENOMSG;
         if(current->pending) return -EINTR;
@@ -77,9 +81,40 @@ int sys_msgrcv(int id, void *msgp, size_t msgsz, long msgtyp, int flag) {
     }
 }
 int sys_msgctl(int id, int cmd, void *buf) {
+    int ipc64 = (cmd & 0x100) != 0; int c = cmd & ~0x100;
     vmsgq_t *q=find_vq(id); if(!q) return -EINVAL;
-    if(cmd==IPC_RMID){ while(q->head){vmsg_t*m=q->head;q->head=m->next;if(m->data)kfree(m->data);kfree(m);} memset(q,0,sizeof(*q)); return 0; }
-    if(cmd==IPC_STAT) { if(!buf||!valid_user_pointer(buf,4))return -EFAULT; int zero[16]; memset(zero,0,sizeof(zero)); if(copy_to_user(buf,zero,sizeof(zero))<0)return -EFAULT; return 0; }
+    if(c==IPC_RMID){ while(q->head){vmsg_t*m=q->head;q->head=m->next;if(m->data)kfree(m->data);kfree(m);} memset(q,0,sizeof(*q)); wake_up(&select_wq); return 0; }
+    if(c==IPC_STAT){
+        unsigned char raw[88]; memset(raw,0,sizeof(raw));
+        size_t sz=ipc64?88:52;
+        if(!buf||!valid_user_pointer(buf,sz))return -EFAULT;
+        if(ipc64){
+            uint32_t v; uint16_t m;
+            memcpy(raw,&q->key,4); memcpy(raw+4,&q->uid,4); memcpy(raw+8,&q->gid,4);
+            memcpy(raw+12,&q->cuid,4); memcpy(raw+16,&q->cgid,4); m=(uint16_t)q->mode; memcpy(raw+20,&m,2);
+            v=q->stime; memcpy(raw+36,&v,4); v=q->rtime; memcpy(raw+44,&v,4); v=q->ctime; memcpy(raw+52,&v,4);
+            v=(uint32_t)q->cbytes; memcpy(raw+60,&v,4); v=(uint32_t)(q->cbytes?1:0); memcpy(raw+64,&v,4);
+            v=(uint32_t)q->qbytes; memcpy(raw+68,&v,4); v=q->lspid; memcpy(raw+72,&v,4); v=q->lrpid; memcpy(raw+76,&v,4);
+        } else {
+            uint16_t u; memcpy(raw,&q->key,4); u=(uint16_t)q->uid; memcpy(raw+4,&u,2); u=(uint16_t)q->gid; memcpy(raw+6,&u,2);
+            u=(uint16_t)q->cuid; memcpy(raw+8,&u,2); u=(uint16_t)q->cgid; memcpy(raw+10,&u,2); u=(uint16_t)q->mode; memcpy(raw+12,&u,2);
+            uint32_t v=q->stime; memcpy(raw+16,&v,4); v=q->rtime; memcpy(raw+20,&v,4); v=q->ctime; memcpy(raw+24,&v,4);
+            v=(uint32_t)q->cbytes; memcpy(raw+28,&v,4); v=(uint32_t)(q->cbytes?1:0); memcpy(raw+32,&v,4); v=(uint32_t)q->qbytes; memcpy(raw+36,&v,4);
+            v=q->lspid; memcpy(raw+40,&v,4); v=q->lrpid; memcpy(raw+44,&v,4);
+            if(sz<52) sz=52;
+        }
+        if(copy_to_user(buf,raw,sz)<0)return -EFAULT; return 0;
+    }
+    if(c==IPC_SET){
+        if(current->euid!=0 && current->uid!=(uint32_t)q->uid)return -EPERM;
+        unsigned char raw[88]; memset(raw,0,sizeof(raw)); size_t sz=ipc64?88:52;
+        if(!buf||!valid_user_pointer(buf,sz))return -EFAULT;
+        if(copy_from_user(raw,buf,sz)<0)return -EFAULT;
+        uint32_t v; uint16_t m;
+        if(ipc64){ memcpy(&v,raw+4,4); q->uid=v; memcpy(&v,raw+8,4); q->gid=v; memcpy(&m,raw+20,2); q->mode=m&0777; memcpy(&v,raw+68,4); if(v>0) q->qbytes=v; }
+        else { uint16_t u; memcpy(&u,raw+4,2); q->uid=u; memcpy(&u,raw+6,2); q->gid=u; memcpy(&u,raw+12,2); q->mode=u&0777; memcpy(&v,raw+36,4); if(v>0) q->qbytes=v; }
+        q->ctime=sysv_now(); wake_up(&select_wq); return 0;
+    }
     return 0;
 }
 
