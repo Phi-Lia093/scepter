@@ -197,12 +197,15 @@ int sys_mq_getsetattr(int mqd, void *unew, void *uold)
     if (uold) {
         int32_t a[8];
         memset(a, 0, sizeof(a));
+        a[0] = (h->flags & O_NONBLOCK) ? O_NONBLOCK : 0;
         a[1] = h->q->maxmsg; a[2] = h->q->msgsize; a[3] = h->q->curmsgs;
         if (copy_to_user(uold, a, sizeof(a)) < 0) return -EFAULT;
     }
     if (unew) {
         int32_t a[8];
         if (copy_from_user(a, unew, sizeof(a)) < 0) return -EFAULT;
+        if (a[0] & ~O_NONBLOCK) return -EINVAL;
+        h->flags = (h->flags & ~O_NONBLOCK) | (a[0] & O_NONBLOCK);
         if (a[1] > 0 && a[1] <= MAX_MSGS) h->q->maxmsg = a[1];
         if (a[2] > 0 && a[2] <= MAX_MSG_DATA) h->q->msgsize = a[2];
     }
