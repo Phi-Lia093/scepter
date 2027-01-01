@@ -3876,16 +3876,16 @@ static int sys_sigaction_old(int sig, void *uact, void *uold)
 
 static int sys_sigprocmask_old(int how, void *uset, void *uold)
 {
-    uint32_t set = 0, old = (current->blocked >> 1) & 0x7FFFFFFFu;
+    uint32_t set = 0, old = (uint32_t)current->blocked;
     if (uset && copy_from_user(&set, uset, sizeof(set)) < 0) return -EFAULT;
     if (uold && copy_to_user(uold, &old, sizeof(old)) < 0) return -EFAULT;
     if (!uset) return 0;
-    uint32_t k = (set << 1) & 0xFFFFFFFEu;
+    uint64_t k = set;
     if (how == 0) current->blocked |= k;
     else if (how == 1) current->blocked &= ~k;
     else if (how == 2) current->blocked = k;
     else return -EINVAL;
-    current->blocked &= ~((1u << SIGKILL) | (1u << SIGSTOP));
+    current->blocked &= ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
     return 0;
 }
 
@@ -3894,8 +3894,8 @@ static int sys_sigsuspend_old(uint32_t mask)
     task_struct_t *t = current;
     t->sigsuspend_saved_mask = t->blocked;
     t->sigsuspend_active = 1;
-    t->blocked = (mask << 1) & 0xFFFFFFFEu;
-    t->blocked &= ~((1u << SIGKILL) | (1u << SIGSTOP));
+    t->blocked = mask;
+    t->blocked &= ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
     while (!(t->pending & ~t->blocked))
         sleep_on(&t->wait);
     return -EINTR;
@@ -3903,7 +3903,7 @@ static int sys_sigsuspend_old(uint32_t mask)
 
 static int sys_sigpending_old(void *uset)
 {
-    uint32_t v = (current->pending & current->blocked) >> 1;
+    uint32_t v = (uint32_t)(current->pending & current->blocked);
     if (!uset || copy_to_user(uset, &v, sizeof(v)) < 0) return -EFAULT;
     return 0;
 }
@@ -5143,10 +5143,10 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_GETEUID: return sys_geteuid();
         case SYS_GETEGID: return sys_getegid();
         case SYS_SIGACTION: return sys_sigaction_old((int)arg1, (void *)arg2, (void *)arg3);
-        case SYS_SGETMASK: return (current->blocked >> 1) & 0x7FFFFFFFu;
-        case SYS_SSETMASK: { uint32_t old = (current->blocked >> 1) & 0x7FFFFFFFu;
-            current->blocked = (arg1 << 1) & 0xFFFFFFFEu;
-            current->blocked &= ~((1u << SIGKILL) | (1u << SIGSTOP)); return old; }
+        case SYS_SGETMASK: return (int)(current->blocked & 0xFFFFFFFFULL);
+        case SYS_SSETMASK: { uint32_t old = (uint32_t)(current->blocked & 0xFFFFFFFFULL);
+            current->blocked = arg1;
+            current->blocked &= ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP)); return (int)old; }
         case SYS_SETREUID: return sys_setreuid(arg1, arg2);
         case SYS_SETREGID: return sys_setregid(arg1, arg2);
         case SYS_SIGSUSPEND: return sys_sigsuspend_old(arg1);

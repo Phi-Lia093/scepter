@@ -41,7 +41,10 @@
 #define SIGPWR    30
 #define SIGSYS    31
 
-#define NSIG 32
+#define NSIG 65
+#define SIGRTMIN 32
+#define SIGRTMAX 64
+#define SIG_BIT(sig) (1ULL << ((sig) - 1))
 
 /* Disposition values (user handler slot in task_struct) */
 #define SIG_DFL 0

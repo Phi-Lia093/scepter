@@ -706,7 +706,7 @@ int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
             /* A reaped child's SIGCHLD is now satisfied; clear it so a
              * later blocking syscall doesn't see a stale pending SIGCHLD
              * and spuriously return -EINTR. */
-            parent->pending &= ~(1u << SIGCHLD);
+            parent->pending &= ~SIG_BIT(SIGCHLD);
 
             return cpid;
         }

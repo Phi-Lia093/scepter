@@ -40,18 +40,21 @@
 /* Signals whose default action is to terminate the task. */
 /* The kernel's masks use bit N for signal N, while Linux sigset_t uses
  * bit N-1.  Convert at the Linux syscall boundary. */
-static uint32_t linux_mask_to_kernel(uint32_t mask)
+static uint64_t linux_mask_to_kernel(uint64_t mask)
 {
-    return (mask << 1) & 0xFFFFFFFEu;
+    /* Kernel and Linux masks both use bit (signal - 1). */
+    return mask & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 }
 
-static uint32_t kernel_mask_to_linux(uint32_t mask)
+static uint64_t kernel_mask_to_linux(uint64_t mask)
 {
-    return (mask >> 1) & 0x7FFFFFFFu;
+    return mask;
 }
 
 static int sig_default_terminates(int sig)
 {
+    if (sig >= SIGRTMIN)
+        return 1;
     switch (sig) {
         case SIGHUP:
         case SIGINT:
@@ -124,8 +127,9 @@ int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
         old.sa_handler  = task->sighand->handlers[signum];
         old.sa_flags    = task->sighand->hflags[signum];
         old.sa_restorer = task->sighand->restorer[signum];
-        old.sa_mask[0]  = kernel_mask_to_linux(task->sighand->hmask[signum]);
-        old.sa_mask[1]  = 0;
+        uint64_t km = kernel_mask_to_linux(task->sighand->hmask[signum]);
+        old.sa_mask[0]  = (uint32_t)km;
+        old.sa_mask[1]  = (uint32_t)(km >> 32);
         if (copy_to_user(user_old, &old, sizeof(old)) < 0)
             return -EFAULT;
     }
@@ -140,7 +144,9 @@ int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
         task->sighand->handlers[signum] = n.sa_handler;
         task->sighand->hflags[signum]   = n.sa_flags;
         task->sighand->restorer[signum] = n.sa_restorer;
-        task->sighand->hmask[signum]    = linux_mask_to_kernel(n.sa_mask[0]);
+        task->sighand->hmask[signum]    =
+            linux_mask_to_kernel((uint64_t)n.sa_mask[0] |
+                                 ((uint64_t)n.sa_mask[1] << 32));
     }
     return 0;
 }
@@ -154,7 +160,7 @@ int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
         return -EINVAL;
 
     if (user_old) {
-        uint64_t old = (uint64_t)kernel_mask_to_linux(task->blocked);
+        uint64_t old = kernel_mask_to_linux(task->blocked);
         if (copy_to_user(user_old, &old, sizeof(old)) < 0)
             return -EFAULT;
     }
@@ -166,8 +172,7 @@ int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
     if (copy_from_user(&new64, user_new, sizeof(new64)) < 0)
         return -EFAULT;
 
-    sigset_t new = linux_mask_to_kernel((uint32_t)new64);
-    new &= ~((1u << SIGKILL) | (1u << SIGSTOP));
+    uint64_t new = linux_mask_to_kernel(new64);
 
     switch (how) {
         case SIG_BLOCK:
@@ -192,8 +197,7 @@ int sys_rt_sigpending(void *user_set, uint32_t sigsetsize)
     if (!user_set || !valid_user_pointer(user_set, 8))
         return -EFAULT;
 
-    uint64_t set = (uint64_t)kernel_mask_to_linux(current->pending &
-                                                  current->blocked);
+    uint64_t set = kernel_mask_to_linux(current->pending & current->blocked);
     if (copy_to_user(user_set, &set, sizeof(set)) < 0)
         return -EFAULT;
     return 0;
@@ -219,12 +223,12 @@ static void sigsuspend_finish(task_struct_t *task)
     }
 }
 
-static int sigsuspend_mask(uint32_t mask)
+static int sigsuspend_mask(uint64_t mask)
 {
     task_struct_t *task = current;
     task->sigsuspend_saved_mask = task->blocked;
     task->sigsuspend_active = 1;
-    task->blocked = mask & ~((1u << SIGKILL) | (1u << SIGSTOP));
+    task->blocked = mask & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 
     /* Wait until a signal is actually deliverable under the temporary mask.
      * A wake-up for a blocked signal must not end sigsuspend.  Interrupts
@@ -245,7 +249,7 @@ int sys_rt_sigsuspend(void *user_mask, uint32_t sigsetsize)
     uint64_t mask64;
     if (copy_from_user(&mask64, user_mask, sizeof(mask64)) < 0)
         return -EFAULT;
-    return sigsuspend_mask(linux_mask_to_kernel((uint32_t)mask64));
+    return sigsuspend_mask(linux_mask_to_kernel(mask64));
 }
 
 /* Queued siginfo support.  Standard signals (1..31) do not queue multiple
@@ -267,7 +271,7 @@ int signal_dequeue_siginfo(task_struct_t *task, int sig, struct linux_siginfo *o
 static void signal_queue_info(task_struct_t *task, int sig,
                               const struct linux_siginfo *info)
 {
-    if (!info || (task->pending & (1u << sig)))
+    if (!info || (task->pending & SIG_BIT(sig)))
         return;
     sigqueue_node_t *n = (sigqueue_node_t *)kalloc(sizeof(*n));
     if (!n) return;
@@ -303,7 +307,7 @@ int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
     }
 
     signal_queue_info(task, signum, info);
-    task->pending |= (1u << signum);
+    task->pending |= SIG_BIT(signum);
     wake_up(&timer_wq);
 
     /* SIGCONT: resume a stopped task and wake a blocked one. */
@@ -566,7 +570,7 @@ static void fill_sigcontext(struct linux_sigcontext *sc, registers_t *regs,
     sc->eflags = REGS_FLAGS(regs);
     sc->esp_at_signal = REGS_USER_SP(regs);
     sc->ss = (uint16_t)REGS_SS(regs);
-    sc->oldmask = kernel_mask_to_linux(oldmask);
+    sc->oldmask = (uint32_t)kernel_mask_to_linux(oldmask);
 }
 
 /* Only user data selectors may be loaded from a sigcontext: the plain user
@@ -691,7 +695,7 @@ static void fill_siginfo(struct linux_siginfo *si, int sig)
 
 /* Linux rt_sigtimedwait(2) and rt_sigtimedwait_time64(2).  consume one
  * pending signal from the requested set; a timeout of NULL waits forever. */
-static int sigtimedwait_common(uint32_t waitmask, struct linux_siginfo *info,
+static int sigtimedwait_common(uint64_t waitmask, struct linux_siginfo *info,
                                int have_timeout, uint64_t sec, uint64_t nsec)
 {
     task_struct_t *task = current;
@@ -699,7 +703,7 @@ static int sigtimedwait_common(uint32_t waitmask, struct linux_siginfo *info,
     uint32_t start;
 
     /* SIGKILL and SIGSTOP cannot be waited for. */
-    waitmask &= ~((1u << SIGKILL) | (1u << SIGSTOP));
+    waitmask &= ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 
     if (have_timeout) {
         if (sec > 0x7fffffffffffffffULL || nsec >= 1000000000ULL)
@@ -711,10 +715,10 @@ static int sigtimedwait_common(uint32_t waitmask, struct linux_siginfo *info,
 
     start = timer_get_ticks();
     for (;;) {
-        uint32_t set = task->pending & waitmask;
+        uint64_t set = task->pending & waitmask;
         if (set) {
-            int sig = __builtin_ctz(set);
-            task->pending &= ~(1u << sig);
+            int sig = __builtin_ctzll(set) + 1;
+            task->pending &= ~SIG_BIT(sig);
             if (!signal_dequeue_siginfo(task, sig, info))
                 fill_siginfo(info, sig);
             return sig;
@@ -756,7 +760,7 @@ int sys_rt_sigtimedwait(void *user_these, void *user_info,
             return -EINVAL;
     }
 
-    int r = sigtimedwait_common(linux_mask_to_kernel((uint32_t)these), &info,
+    int r = sigtimedwait_common(linux_mask_to_kernel(these), &info,
                                 have_timeout, (uint64_t)ts.tv_sec,
                                 (uint64_t)ts.tv_nsec);
     if (r >= 0 && user_info &&
@@ -791,7 +795,7 @@ int sys_rt_sigtimedwait_time64(void *user_these, void *user_info,
             return -EINVAL;
     }
 
-    int r = sigtimedwait_common(linux_mask_to_kernel((uint32_t)these), &info,
+    int r = sigtimedwait_common(linux_mask_to_kernel(these), &info,
                                 have_timeout, (uint64_t)ts.tv_sec,
                                 (uint64_t)ts.tv_nsec);
     if (r >= 0 && user_info &&
@@ -804,7 +808,7 @@ static void fill_ucontext(struct linux_ucontext *uc, registers_t *regs,
                           uint32_t oldmask, task_struct_t *task)
 {
     memset(uc, 0, sizeof(*uc));
-    uc->uc_sigmask[0] = kernel_mask_to_linux(oldmask);
+    { uint64_t km = kernel_mask_to_linux(oldmask); uc->uc_sigmask[0] = (uint32_t)km; uc->uc_sigmask[1] = (uint32_t)(km >> 32); }
     fill_altstack(task, &uc->uc_stack, REGS_USER_SP(regs));
     fill_sigcontext(&uc->uc_mcontext, regs, oldmask);
 }
@@ -819,7 +823,7 @@ static void fill_ucontext(struct linux_ucontext *uc, registers_t *regs,
 static int sigreturn_force_segv(registers_t *regs)
 {
     (void)regs;
-    current->pending |= (1u << SIGSEGV);
+    current->pending |= SIG_BIT(SIGSEGV);
     return -EFAULT;
 }
 
@@ -838,8 +842,7 @@ int sys_sigreturn(registers_t *regs)
     if (copy_from_user(&frame, (void *)frame_addr, sizeof(frame)) < 0)
         return sigreturn_force_segv(regs);
 
-    current->blocked = linux_mask_to_kernel(frame.sc.oldmask) &
-                       ~((1u << SIGKILL) | (1u << SIGSTOP));
+    current->blocked = linux_mask_to_kernel((uint64_t)frame.sc.oldmask);
     uint32_t saved_eax = frame.sc.eax;
     int r = restore_sigcontext(regs, &frame.sc);
     restore_signal_fpu(&frame.sc);
@@ -862,8 +865,9 @@ int sys_rt_sigreturn(registers_t *regs)
     if (copy_from_user(&frame, (void *)frame_addr, sizeof(frame)) < 0)
         return sigreturn_force_segv(regs);
 
-    current->blocked = linux_mask_to_kernel(frame.uc.uc_sigmask[0]) &
-                       ~((1u << SIGKILL) | (1u << SIGSTOP));
+    current->blocked = linux_mask_to_kernel(
+        (uint64_t)frame.uc.uc_sigmask[0] |
+        ((uint64_t)frame.uc.uc_sigmask[1] << 32));
     apply_altstack(current, &frame.uc.uc_stack);
     uint32_t saved_eax = frame.uc.uc_mcontext.eax;
     int r = restore_sigcontext(regs, &frame.uc.uc_mcontext);
@@ -936,7 +940,7 @@ void do_signal(registers_t *regs)
         return;
 
     for (int sig = 1; sig < NSIG; sig++) {
-        uint32_t mask = (1u << sig);
+        uint64_t mask = SIG_BIT(sig);
         if (!(task->pending & mask))
             continue;
         if (task->blocked & mask)
@@ -988,12 +992,12 @@ void do_signal(registers_t *regs)
             task->sighand->handlers[sig] = SIG_DFL;
 
         uint32_t flags = task->sighand->hflags[sig];
-        uint32_t old_blocked = task->blocked;
+        uint64_t old_blocked = task->blocked;
         if (task->sigsuspend_active) {
             old_blocked = task->sigsuspend_saved_mask;
             task->sigsuspend_active = 0;
         }
-        uint32_t add = task->sighand->hmask[sig];
+        uint64_t add = task->sighand->hmask[sig];
         if (!(flags & SA_NODEFER))
             add |= mask;
 

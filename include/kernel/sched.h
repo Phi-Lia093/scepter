@@ -108,7 +108,7 @@ typedef struct nsproxy {
 
 typedef struct sighand_struct {
     uint32_t handlers[NSIG];
-    uint32_t hmask[NSIG];
+    uint64_t hmask[NSIG];
     uint32_t hflags[NSIG];
     uint32_t restorer[NSIG];
     uint32_t refcount;
@@ -198,14 +198,14 @@ typedef struct task_struct {
     uintptr_t     futex_wait_addr;  /* current futex address while blocked */
 
     /* ---- Signals ---- */
-    uint32_t      pending;            /* pending signal mask (bit i = signal i) */
-    uint32_t      blocked;            /* blocked signal mask                    */
+    uint64_t      pending;            /* pending signal mask (bit i = signal i) */
+    uint64_t      blocked;            /* blocked signal mask                    */
     list_head_t   sigqueue;           /* queued siginfo for pending signals      */
     sighand_struct_t *sighand;   /* shared signal dispositions (CLONE_SIGHAND) */
     nsproxy_t      *ns;         /* UTS/IPC/net/pid namespace identity */
     uint32_t      altstack_sp;        /* sigaltstack base (0 = disabled)        */
     uint32_t      altstack_size;      /* sigaltstack size                       */
-    uint32_t      sigsuspend_saved_mask; /* mask to restore after sigsuspend    */
+    uint64_t      sigsuspend_saved_mask; /* mask to restore after sigsuspend    */
     int           sigsuspend_active;  /* a sigsuspend is waiting for delivery   */
 
     /* Last syscall, for SA_RESTART.  syscall_eip is the return address after

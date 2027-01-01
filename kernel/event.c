@@ -53,7 +53,7 @@ typedef struct timerfd_obj {
 } timerfd_obj_t;
 
 typedef struct signalfd_obj {
-    uint32_t mask;       /* kernel mask: bit N for signal N */
+    uint64_t mask;       /* kernel mask */
 } signalfd_obj_t;
 
 static uint64_t event_now_ns(int clockid)
@@ -110,11 +110,11 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
         signalfd_obj_t *sf = (signalfd_obj_t *)obj;
         if (count < 128) return -EINVAL;
         for (;;) {
-            uint32_t avail = current->pending & sf->mask;
+            uint64_t avail = current->pending & sf->mask;
             if (avail) {
                 int sig = 1;
-                while (sig < NSIG && !(avail & (1u << sig))) sig++;
-                current->pending &= ~(1u << sig);
+                while (sig < NSIG && !(avail & SIG_BIT(sig))) sig++;
+                current->pending &= ~SIG_BIT(sig);
                 struct linux_siginfo si;
                 memset(&si, 0, sizeof(si));
                 if (!signal_dequeue_siginfo(current, sig, &si)) {
@@ -407,9 +407,9 @@ int sys_timerfd_gettime(int fd, void *uval)
 
 
 /* ---- signalfd ------------------------------------------------------------- */
-static uint32_t signalfd_kernel_mask(uint64_t m)
+static uint64_t signalfd_kernel_mask(uint64_t m)
 {
-    return ((uint32_t)m << 1) & 0xFFFFFFFEu;
+    return m & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 }
 
 int sys_signalfd4(int fd, void *umask, int flags, size_t sigsetsize)
