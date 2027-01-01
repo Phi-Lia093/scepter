@@ -1,0 +1,15 @@
+/* Lightweight cgroup hierarchy + cgroupfs and cgroup namespace identity. */
+#ifndef KERNEL_CGROUP_H
+#define KERNEL_CGROUP_H
+
+#include <stdint.h>
+
+struct task_struct;
+
+void cgroup_init(void);
+uint32_t cgroup_root_id(void);
+uint32_t cgroup_ns_root_id(void);
+uint32_t cgroup_ns_create(uint32_t parent_ns, uint32_t root_cg);
+uint32_t cgroup_ns_root(uint32_t cgns_id);
+
+#endif

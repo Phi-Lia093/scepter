@@ -14,6 +14,7 @@
 #include "driver/char/mouse.h"
 #include "kernel/kmsg.h"
 #include "kernel/resource.h"
+#include "kernel/cgroup.h"
 #include "driver/pci/pci.h"
 #include "driver/block/block.h"
 #include "driver/block/ide.h"
@@ -460,6 +461,7 @@ void kernel_main(boot_info_t *boot)
     bootvol_init(); /* register the boot volume filesystem */
     procfs_init();  /* register procfs type (init mounts it at /proc) */
     tmpfs_init();   /* register tmpfs type (init mounts it at /tmp) */
+    cgroup_init();  /* register cgroup filesystem */
     initramfs_init(); /* register gzip-cpio initramfs type */
 
     printk("[KERNEL] Initialization complete (v2-syscalls)\n\n");

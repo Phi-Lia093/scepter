@@ -6,6 +6,7 @@
 #include "kernel/sysvipc.h"
 #include "kernel/ptrace.h"
 #include "kernel/pidns.h"
+#include "kernel/cgroup.h"
 #include "kernel/syscall.h"
 #include "kernel/sched.h"
 #include "kernel/exec.h"
@@ -294,6 +295,7 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
      * session, and credentials (POSIX fork semantics). */
     child->pgid = parent->pgid;
     child->sid  = parent->sid;
+    child->cgroup_id = parent->cgroup_id ? parent->cgroup_id : cgroup_root_id();
     child->uid  = parent->uid;
     child->euid = parent->euid;
     child->suid = parent->suid;
@@ -517,6 +519,7 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     child->files->next_fd = parent->files->next_fd;
     child->pgid = parent->pgid;
     child->sid  = parent->sid;
+    child->cgroup_id = parent->cgroup_id ? parent->cgroup_id : cgroup_root_id();
     child->uid  = parent->uid;
     child->euid = parent->euid;
     child->suid = parent->suid;
