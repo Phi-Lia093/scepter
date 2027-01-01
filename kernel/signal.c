@@ -469,7 +469,7 @@ int send_signal_all(int signum)
  * within the same session. */
 static int kill_permitted(task_struct_t *t, int signum)
 {
-    if (task_priv(current))
+    if (task_capable(current, CAP_KILL))
         return 1;
     if (current->euid == t->uid || current->uid == t->uid ||
         current->euid == t->euid)
@@ -535,7 +535,7 @@ int sys_kill(int pid, int signum)
 
     if (pid == -1) {
         int ok = 0;
-        if (!task_priv(current)) {
+        if (!task_capable(current, CAP_KILL)) {
             /* Unprivileged kill(-1): only processes we may signal; if none
              * of the others are permitted that is not an error. */
         }
@@ -546,7 +546,7 @@ int sys_kill(int pid, int signum)
                 continue;
             if (pidns_nr_in(t, current->pid_ns) == 0)
                 continue;
-            if (!task_priv(current) && !kill_permitted(t, signum))
+            if (!task_capable(current, CAP_KILL) && !kill_permitted(t, signum))
                 continue;
             send_user_signal(t->pid, signum, 0);
             ok = 1;

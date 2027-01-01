@@ -19,7 +19,7 @@ int sys_setns(int fd, int nstype)
         return -EINVAL;
     /* Namespace entry requires privilege in the target namespace; we have
      * no per-user-namespace capability model yet, so root is required. */
-    if (!task_priv(current))
+    if (!task_capable(current, CAP_SYS_ADMIN))
         return -EPERM;
     if (type == CLONE_NEWPID && pidns_is_dead(id))
         return -EINVAL;

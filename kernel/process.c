@@ -1706,7 +1706,7 @@ int sys_setuid(uint32_t uid)
     if (kuid == 65534u && uid != 65534u)
         return -EINVAL;
     uid = kuid;
-    if (task_priv(task)) {
+    if (task_capable(task, CAP_SETUID)) {
         task->uid = task->euid = task->suid = uid;
         task->fsuid = uid;
         return 0;
@@ -1732,7 +1732,7 @@ int sys_setgid(uint32_t gid)
     if (kgid == 65534u && gid != 65534u)
         return -EINVAL;
     gid = kgid;
-    if (task_priv(task)) {
+    if (task_capable(task, CAP_SETGID)) {
         task->gid = task->egid = task->sgid = gid;
         task->fsgid = gid;
         return 0;

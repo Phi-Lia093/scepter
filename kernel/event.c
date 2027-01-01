@@ -512,7 +512,7 @@ int sys_perf_event_open_legacy(void *attr, int pid, int cpu, int group_fd, unsig
     if (pid > 0) {
         task_struct_t *t = find_task_by_pid((uint32_t)pid);
         if (!t) return -ESRCH;
-        if (t != current && !task_priv(current) && current->euid != t->uid) return -EPERM;
+        if (t != current && !task_capable(current, CAP_SYS_ADMIN) && current->euid != t->uid) return -EPERM;
     }
     if (group_fd != -1) return -EINVAL;
     perf_obj_t *o = (perf_obj_t *)kalloc(sizeof(*o));

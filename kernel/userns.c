@@ -196,7 +196,7 @@ int userns_map_write(uint32_t ns, int is_gid, const char *buf, int len)
     }
     if (n == 0) return -EINVAL;
     /* An unprivileged writer may only map its own uid/gid. */
-    if (current && !task_priv(current)) {
+    if (current && current->euid != 0) {
         uint32_t own = is_gid ? current->gid : current->uid;
         int ok = 0;
         for (int i = 0; i < n; i++)
