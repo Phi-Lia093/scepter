@@ -57,6 +57,8 @@ static void do_exit_common(int status, int group)
     else
         task->exit_code = (status & 0xff) << 8;
 
+    if (is_leader && task->pid != 0) acct_process_exit(task);
+
     /* exit_group (and fatal-signal/exception teardown) terminates every
      * thread in the group.  sys_exit() passes group=0 for thread-only exit. */
     if (group && task->tgid) {

@@ -2807,6 +2807,54 @@ static int sys_sched_getaffinity(int pid, uint32_t len, void *mask)
     return 0;
 }
 
+/* Linux process accounting: basic acct(2) + v2 record on process exit. */
+struct acct_record_x {
+    char flag, version;
+    uint16_t uid16, gid16, tty;
+    uint32_t btime;
+    uint16_t utime, stime, etime, mem, io, rw, minflt, majflt, swaps;
+    uint16_t ahz;
+    uint32_t exitcode;
+    char comm[17];
+    uint8_t etime_hi;
+    uint16_t etime_lo;
+    uint32_t uid, gid;
+} __attribute__((packed));
+static char acct_path[128];
+static int acct_enabled;
+void acct_process_exit(struct task_struct *task)
+{
+    if (!acct_enabled || !acct_path[0] || !task || task->pid == 0) return;
+    struct acct_record_x r;
+    memset(&r, 0, sizeof(r));
+    r.version = 2; r.ahz = 100;
+    r.uid16 = (uint16_t)task->uid; r.gid16 = (uint16_t)task->gid;
+    r.exitcode = (uint32_t)task->exit_code;
+    r.flag = (task->exit_code & 0x7f) ? 0x10 : 0;
+    r.utime = (uint16_t)(task->uticks > 0xFFFF ? 0xFFFF : task->uticks);
+    r.stime = (uint16_t)(task->sticks > 0xFFFF ? 0xFFFF : task->sticks);
+    size_t n = strlen(task->name); if (n > 16) n = 16;
+    memcpy(r.comm, task->name, n);
+    r.uid = task->uid; r.gid = task->gid;
+    int fd = fs_open(acct_path, O_WRONLY | O_APPEND, 0);
+    if (fd >= 0) { (void)fs_write(fd, &r, sizeof(r)); fs_close(fd); }
+}
+static int sys_acct_legacy(const char *upath)
+{
+    if (!upath) { acct_enabled = 0; acct_path[0] = 0; return 0; }
+    if (current->euid != 0) return -EPERM;
+    char path[128];
+    int r = copy_path_from_user_errno(upath, path, sizeof(path));
+    if (r < 0) return r;
+    int fd = fs_open(path, O_WRONLY | O_APPEND, 0);
+    if (fd < 0) return fd;
+    fs_close(fd);
+    strncpy(acct_path, path, sizeof(acct_path) - 1);
+    acct_path[sizeof(acct_path) - 1] = 0;
+    acct_enabled = 1;
+    return 0;
+}
+
 /* prctl - only PR_SET_NAME / PR_GET_NAME are supported. */
 int sys_prctl(int option, uint32_t arg2, uint32_t arg3,
               uint32_t arg4, uint32_t arg5)
@@ -5448,13 +5496,14 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_IOPRIO_SET: return sys_ioprio_set_legacy((int)arg1, (int)arg2, (int)arg3);
         case SYS_IOPRIO_GET: return sys_ioprio_get_legacy((int)arg1, (int)arg2);
         case SYS_CLOCK_SETTIME: return sys_clock_settime_legacy((int)arg1, (void *)arg2);
+        case SYS_ACCT: return sys_acct_legacy((const char *)arg1);
         case SYS_ADJTIMEX: return sys_adjtimex_legacy((void *)arg1);
         case SYS_PSELECT6: return sys_pselect6_legacy((int)arg1, (void *)arg2, (void *)arg3, (void *)arg4, (void *)arg5, (void *)arg6);
         case SYS_PPOLL: return sys_ppoll_legacy((struct pollfd *)arg1, (int)arg2, (void *)arg3, (void *)arg4, (size_t)arg5);
         case SYS_PROCESS_VM_READV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 0);
         case SYS_PROCESS_VM_WRITEV: return -EPERM;
         case SYS_SETNS: return -ENOSYS;
-        case SYS_ACCT: case SYS_SYSLOG:
+        case SYS_SYSLOG:
         case SYS_CREATE_MODULE: case SYS_GET_KERNEL_SYMS: case SYS_QUOTACTL:
         case SYS_BDFLUSH: case SYS_SYSFS: case SYS_AFS_SYSCALL: case SYS_VM86:
         case SYS_QUERY_MODULE: case SYS_NFSSERVCTL: case SYS_GETPMSG:

@@ -124,6 +124,8 @@ int sys_clone(struct registers *regs, uint32_t flags, uint32_t child_stack,
  */
 int sys_wait4(int pid, int *status_ptr, int options, void *rusage);
 int sys_waitid(int which, int pid, void *uinfo, int options, void *rusage);
+struct task_struct;
+void acct_process_exit(struct task_struct *task);
 
 /**
  * sys_wait - Wait for any child process to exit
