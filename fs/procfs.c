@@ -21,6 +21,7 @@
 #include "errno.h"
 #include "kernel/sched.h"
 #include "kernel/process.h"
+#include "kernel/pidns.h"
 #include "kernel/syscall.h"
 #include "kernel/kallsyms.h"
 #include "kernel/kmod.h"
@@ -329,10 +330,11 @@ typedef struct {
     uint32_t offset;
     int      dir_pos;  /* readdir position for the directory fd */
     int      idx;      /* entry index (-1 for the directory fd) */
-    int      special;  /* 0 normal, 1 self dir, 2 ns dir, 3 ns file */
+    int      special;  /* 0 normal, 1 self dir, 2 ns dir, 3 ns file, 7 pid dir, 8 pid ns dir */
     int      ns_type;
     uint32_t ns_id;
     void    *uts;
+    uint32_t pid;
 } procfs_file_t;
 
 static void free_procfs_file(procfs_file_t *f)
@@ -372,21 +374,46 @@ static int ns_type_index(int type)
     for (int i = 0; i < 7; i++) if (ns_types[i] == type) return i;
     return -1;
 }
-static int procfs_ns_snapshot(procfs_file_t *f, int type)
+static int procfs_ns_snapshot_for(procfs_file_t *f, int type,
+                                  struct task_struct *task)
 {
     f->special = 3; f->ns_type = type;
-    if (!current || !current->ns) return -1;
+    if (!task || !task->ns) return -1;
     if (type == CLONE_NEWUTS) {
-        f->uts = current->ns->uts;
+        f->uts = task->ns->uts;
         if (f->uts) { ((uts_namespace_t *)f->uts)->refcount++; f->ns_id = ((uts_namespace_t *)f->uts)->id; }
-    } else if (type == CLONE_NEWIPC) f->ns_id = current->ns->ipc_ns;
-    else if (type == CLONE_NEWNS) f->ns_id = current->ns->mnt_ns;
-    else if (type == CLONE_NEWPID) f->ns_id = current->ns->pid_ns;
-    else if (type == CLONE_NEWNET) f->ns_id = current->ns->net_ns;
-    else if (type == CLONE_NEWUSER) f->ns_id = current->ns->user_ns;
-    else if (type == CLONE_NEWCGROUP) f->ns_id = current->ns->cgroup_ns;
+    } else if (type == CLONE_NEWIPC) f->ns_id = task->ns->ipc_ns;
+    else if (type == CLONE_NEWNS) f->ns_id = task->ns->mnt_ns;
+    else if (type == CLONE_NEWPID) f->ns_id = task->ns->pid_ns;
+    else if (type == CLONE_NEWNET) f->ns_id = task->ns->net_ns;
+    else if (type == CLONE_NEWUSER) f->ns_id = task->ns->user_ns;
+    else if (type == CLONE_NEWCGROUP) f->ns_id = task->ns->cgroup_ns;
     else return -1;
     return 0;
+}
+static int procfs_ns_snapshot(procfs_file_t *f, int type)
+{
+    return procfs_ns_snapshot_for(f, type, current);
+}
+static struct task_struct *procfs_find_pid(int pid)
+{
+    if (!current) return NULL;
+    return pidns_find_tgid(pidns_own_ns(current), pid);
+}
+static int procfs_pid_path(const char *name, int *pid_out, const char **rest)
+{
+    const char *p = name;
+    if (*p < '0' || *p > '9') return 0;
+    uint64_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10 + (uint64_t)(*p - '0');
+        if (v > 999999) return 0;
+        p++;
+    }
+    if (*p == '\0') { *rest = p; *pid_out = (int)v; return 1; }
+    if (*p != '/') return 0;
+    *rest = p + 1; *pid_out = (int)v;
+    return 1;
 }
 
 static const char *strip_slash(const char *path)
@@ -448,6 +475,38 @@ static int procfs_open(void *fs_private, const char *path, int flags,
         }
         *file_private = f;
         return 0;
+    }
+
+    int ppid = 0; const char *prest = NULL;
+    if (procfs_pid_path(name, &ppid, &prest)) {
+        struct task_struct *pt = procfs_find_pid(ppid);
+        if (!pt) { kfree(f); return -1; }
+        f->pid = (uint32_t)ppid;
+        if (*prest == 0) { f->special = 7; *file_private = f; return 0; }
+        if (!strcmp(prest, "ns")) {
+            if (flags & O_DIRECTORY) { f->special = 8; }
+            else { f->special = 8; }
+            *file_private = f; return 0;
+        }
+        if (!strncmp(prest, "ns/", 3)) {
+            const char *leaf = prest + 3;
+            for (int i = 0; i < 7; i++) {
+                if (!strcmp(leaf, ns_names[i])) {
+                    if (procfs_ns_snapshot_for(f, ns_types[i], pt) < 0) { kfree(f); return -1; }
+                    *file_private = f; return 0;
+                }
+            }
+            kfree(f); return -1;
+        }
+        if (!strcmp(prest, "comm")) {
+            size_t n = strlen(pt->name);
+            f->data = (char *)kalloc(n + 2);
+            if (!f->data) { kfree(f); return -1; }
+            memcpy(f->data, pt->name, n);
+            f->data[n] = '\n'; f->data[n + 1] = 0; f->len = (uint32_t)(n + 1);
+            *file_private = f; return 0;
+        }
+        kfree(f); return -1;
     }
 
     /* Opening the directory itself. */
@@ -573,6 +632,24 @@ static int procfs_readdir(void *file_private, dirent_t *dirent)
         return 1;
     }
     if (f->special == 3) return 0;
+    if (f->special == 7) {
+        static const char *pd[] = { "ns", "comm" };
+        if (f->dir_pos < 2) {
+            strcpy(dirent->name, pd[f->dir_pos]);
+            dirent->inode = 9500 + (uint32_t)f->dir_pos;
+            dirent->type = (f->dir_pos == 0) ? DT_DIR : DT_REG;
+            f->dir_pos++; return 1;
+        }
+        return 0;
+    }
+    if (f->special == 8) {
+        if (f->dir_pos >= 7) return 0;
+        strncpy(dirent->name, ns_names[f->dir_pos], 255);
+        dirent->name[255] = '\0';
+        dirent->inode = 9100 + (uint32_t)f->dir_pos;
+        dirent->type = DT_REG;
+        f->dir_pos++; return 1;
+    }
     if (f->dir_pos < PROC_NFILES) {
         strncpy(dirent->name, proc_names[f->dir_pos], 255);
         dirent->name[255] = '\0';
@@ -588,6 +665,27 @@ static int procfs_readdir(void *file_private, dirent_t *dirent)
         dirent->type = DT_DIR;
         f->dir_pos++;
         return 1;
+    }
+    int want = extra - 2;
+    list_head_t *pos, *tl = task_list_head();
+    uint32_t ns = current ? pidns_own_ns(current) : 0;
+    list_for_each(pos, tl) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if (t->pid == 0 || t->pid != t->tgid) continue;
+        uint32_t nr = pidns_nr_in(t, ns);
+        if (!nr) continue;
+        if (want-- == 0) {
+            /* decimal name */
+            char nm[16]; int n = 0; uint32_t v = nr;
+            char tmp[16]; while (v) { tmp[n++] = (char)('0' + v % 10); v /= 10; }
+            for (int i = 0; i < n; i++) nm[i] = tmp[n - 1 - i];
+            nm[n] = 0;
+            strcpy(dirent->name, nm);
+            dirent->inode = 9600 + (uint32_t)t->pid;
+            dirent->type = DT_DIR;
+            f->dir_pos++;
+            return 1;
+        }
     }
     return 0;
 }
@@ -617,6 +715,26 @@ static int procfs_stat(void *fs_private, const char *path, stat_t *st)
         st->type = DT_REG; st->inode = 9200; st->mode = 0644;
         st->uid = current ? current->uid : 0;
         st->gid = current ? current->gid : 0; return 0;
+    }
+    if (name[0] >= '0' && name[0] <= '9') {
+        int ppid = 0; const char *rest = NULL;
+        if (procfs_pid_path(name, &ppid, &rest) && procfs_find_pid(ppid)) {
+            if (*rest == 0 || !strcmp(rest, "ns")) {
+                st->type = DT_DIR; st->mode = 0555; st->inode = 9500;
+                st->uid = 0; st->gid = 0; return 0;
+            }
+            if (!strncmp(rest, "ns/", 3)) {
+                for (int i = 0; i < 7; i++)
+                    if (!strcmp(rest + 3, ns_names[i])) {
+                        st->type = DT_REG; st->mode = 0444; st->inode = 9100 + (uint32_t)i;
+                        st->uid = 0; st->gid = 0; return 0;
+                    }
+            }
+            if (!strcmp(rest, "comm")) {
+                st->type = DT_REG; st->mode = 0444; st->inode = 9501;
+                st->uid = 0; st->gid = 0; return 0;
+            }
+        }
     }
     if (!strncmp(name, "self/ns/", 8) || !strncmp(name, "thread-self/ns/", 15)) {
         const char *leaf = !strncmp(name, "self/ns/", 8) ? name + 8 : name + 15;
@@ -655,6 +773,10 @@ static int procfs_fstat(void *file_private, stat_t *st)
     }
     if (f->special == 3) {
         st->type = DT_REG; st->size = 0; st->mode = 0444; st->inode = 9100;
+        st->uid = 0; st->gid = 0; return 0;
+    }
+    if (f->special == 7 || f->special == 8) {
+        st->type = DT_DIR; st->size = 0; st->mode = 0555; st->inode = 9500;
         st->uid = 0; st->gid = 0; return 0;
     }
     if (f->special == 4 || f->special == 5 || f->special == 6) {
