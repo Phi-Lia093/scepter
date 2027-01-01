@@ -76,7 +76,7 @@ static mq_handle_t *get_handle(int fd)
 
 static int mq_perm(mq_queue_t *q, int want)
 {
-    if (current->euid == 0) return 1;
+    if (task_priv(current)) return 1;
     uint32_t bits;
     if (current->euid == q->uid) bits = (q->mode >> 6) & 7;
     else if (current->egid == q->gid) bits = (q->mode >> 3) & 7;
@@ -129,7 +129,7 @@ int sys_mq_unlink(const char *uname)
     if (r < 0) return r;
     mq_queue_t *q = find_queue(name);
     if (!q) return -ENOENT;
-    if (current->euid != 0 && current->uid != q->uid && current->euid != q->uid) return -EPERM;
+    if (!task_priv(current) && current->uid != q->uid && current->euid != q->uid) return -EPERM;
     q->unlinked = 1;
     return 0;
 }

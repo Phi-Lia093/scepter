@@ -469,7 +469,7 @@ int send_signal_all(int signum)
  * within the same session. */
 static int kill_permitted(task_struct_t *t, int signum)
 {
-    if (current->euid == 0)
+    if (task_priv(current))
         return 1;
     if (current->euid == t->uid || current->uid == t->uid ||
         current->euid == t->euid)
@@ -535,7 +535,7 @@ int sys_kill(int pid, int signum)
 
     if (pid == -1) {
         int ok = 0;
-        if (current->euid != 0) {
+        if (!task_priv(current)) {
             /* Unprivileged kill(-1): only processes we may signal; if none
              * of the others are permitted that is not an error. */
         }
@@ -546,7 +546,7 @@ int sys_kill(int pid, int signum)
                 continue;
             if (pidns_nr_in(t, current->pid_ns) == 0)
                 continue;
-            if (current->euid != 0 && !kill_permitted(t, signum))
+            if (!task_priv(current) && !kill_permitted(t, signum))
                 continue;
             send_user_signal(t->pid, signum, 0);
             ok = 1;
@@ -979,7 +979,7 @@ int sys_nice(int inc)
         prio = 19;
     /* Unprivileged processes may only lower their priority (raise nice),
      * never gain a higher scheduling priority (no CAP_SYS_NICE). */
-    if (task->euid != 0 && prio < task->priority)
+    if (!task_priv(task) && prio < task->priority)
         return -EPERM;
     task->priority = prio;
     return prio;

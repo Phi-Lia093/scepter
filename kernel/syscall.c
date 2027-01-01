@@ -1722,7 +1722,7 @@ static int sys_mount(const char *user_source, const char *user_target,
     (void)data;
 
     /* Only root may mount. */
-    if (current->euid != 0)
+    if (!task_priv(current))
         return -EPERM;
 
     char source[MAX_PATH_LEN], target[MAX_PATH_LEN], fstype[16];
@@ -1794,7 +1794,7 @@ static int sys_mount(const char *user_source, const char *user_target,
 
 int sys_umount(const char *user_target)
 {
-    if (current->euid != 0)
+    if (!task_priv(current))
         return -EPERM;
 
     char target[MAX_PATH_LEN];
@@ -2409,7 +2409,7 @@ int sys_time(int *user_tloc)
  */
 int sys_settimeofday(struct timeval *user_tv, void *user_tz)
 {
-    if (current->euid != 0)
+    if (!task_priv(current))
         return -EPERM;
 
     if (!user_tv || !valid_user_pointer(user_tv, sizeof(struct timeval)))
@@ -2571,7 +2571,7 @@ int sys_sched_setparam(int pid, void *user_param)
     task_struct_t *task;
     int r = task_of_pid(pid, &task);
     if (r) return r;
-    if (task != current && current->euid != 0)
+    if (task != current && !task_priv(current))
         return -EPERM;
     if (!valid_user_pointer(user_param, sizeof(struct sched_param)))
         return -EFAULT;
@@ -2650,7 +2650,7 @@ int sys_setpriority(int which, int who, int niceval)
 
     if (niceval < -20) niceval = -20;
     if (niceval > 19)  niceval = 19;
-    if (current->euid != 0) {
+    if (!task_priv(current)) {
         int my = current->priority;
         if (niceval < my) return -EPERM; /* cannot raise priority */
     }
@@ -2700,7 +2700,7 @@ int sys_tkill(int tid, int sig)
     task_struct_t *t = pidns_find_tid(current->pid_ns, tid);
     if (!t || t->state == TASK_ZOMBIE || !t->sighand)
         return -ESRCH;
-    if (current->euid != 0 && current->euid != t->uid &&
+    if (!task_priv(current) && current->euid != t->uid &&
         current->uid != t->uid)
         return -EPERM;
     if (sig == 0)
@@ -2716,7 +2716,7 @@ int sys_tgkill(int tgid, int tid, int sig)
     if (!t || (int)pidns_tgid_in(t, current->pid_ns) != tgid ||
         t->state == TASK_ZOMBIE || !t->sighand)
         return -ESRCH;
-    if (current->euid != 0 && current->euid != t->uid &&
+    if (!task_priv(current) && current->euid != t->uid &&
         current->uid != t->uid)
         return -EPERM;
     if (sig == 0)
@@ -2754,7 +2754,7 @@ int sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void *uinfo)
         return -ESRCH;
     if (uinfo && !valid_user_pointer(uinfo, sizeof(struct linux_siginfo)))
         return -EFAULT;
-    if (current->euid != 0 && current->euid != t->uid &&
+    if (!task_priv(current) && current->euid != t->uid &&
         current->uid != t->uid)
         return -EPERM;
     if (sig == 0)
@@ -2881,7 +2881,7 @@ void acct_process_exit(struct task_struct *task)
 static int sys_acct_legacy(const char *upath)
 {
     if (!upath) { acct_enabled = 0; acct_path[0] = 0; return 0; }
-    if (current->euid != 0) return -EPERM;
+    if (!task_priv(current)) return -EPERM;
     char path[128];
     int r = copy_path_from_user_errno(upath, path, sizeof(path));
     if (r < 0) return r;
@@ -3237,7 +3237,7 @@ int sys_setrlimit(int resource, void *user_rlim)
         return -EINVAL;
 
     /* Non-root may only lower limits, never raise above the hard limit. */
-    if (current->euid != 0) {
+    if (!task_priv(current)) {
         if (rl.rlim_max > current->rlimit_max[resource])
             return -EPERM;
         if (rl.rlim_cur > current->rlimit_max[resource])
@@ -3266,7 +3266,7 @@ int sys_prlimit64(int pid, int resource, void *new_limit, void *old_limit)
             return -ESRCH;
         /* Only the same user (real or effective UID) or root may inspect or
          * change another process's resource limits. */
-        if (current->euid != 0 && target->uid != current->uid &&
+        if (!task_priv(current) && target->uid != current->uid &&
             target->euid != current->euid)
             return -EPERM;
     }
@@ -3279,7 +3279,7 @@ int sys_prlimit64(int pid, int resource, void *new_limit, void *old_limit)
             return -EFAULT;
         if (nl.rlim_cur > nl.rlim_max)
             return -EINVAL;
-        if (current->euid != 0 &&
+        if (!task_priv(current) &&
             (nl.rlim_max > rlim_to64(target->rlimit_max[resource]) ||
              nl.rlim_cur > rlim_to64(target->rlimit_max[resource])))
             return -EPERM;
@@ -3348,7 +3348,7 @@ int sys_unshare(uint32_t flags)
 
 int sys_sethostname(const char *user_name, int len)
 {
-    if (current->euid != 0)
+    if (!task_priv(current))
         return -EPERM;
     char buf[65];
     int r = copy_name_from_user(user_name, len, buf, sizeof(buf));
@@ -3362,7 +3362,7 @@ int sys_sethostname(const char *user_name, int len)
 
 int sys_setdomainname(const char *user_name, int len)
 {
-    if (current->euid != 0)
+    if (!task_priv(current))
         return -EPERM;
     char buf[65];
     int r = copy_name_from_user(user_name, len, buf, sizeof(buf));
@@ -3377,7 +3377,7 @@ int sys_setdomainname(const char *user_name, int len)
 int sys_reboot(uint32_t magic1, uint32_t magic2, uint32_t cmd, void *arg)
 {
     (void)arg;
-    if (current->euid != 0)
+    if (!task_priv(current))
         return -EPERM;
     if (magic1 != 0xfee1dead)
         return -EINVAL;
@@ -3414,7 +3414,7 @@ int sys_setreuid(uint32_t ruid, uint32_t euid)
     uint32_t ne = (euid == 0xFFFFFFFFU) ? t->euid : euid;
     if (nr > 0xFFFFu || ne > 0xFFFFu)
         return -EINVAL;
-    if (t->euid != 0) {
+    if (!task_priv(t)) {
         if (ruid != 0xFFFFFFFFU && ruid != t->uid && ruid != t->euid)
             return -EPERM;
         if (euid != 0xFFFFFFFFU && euid != t->uid && euid != t->suid)
@@ -3435,7 +3435,7 @@ int sys_setregid(uint32_t rgid, uint32_t egid)
     uint32_t ne = (egid == 0xFFFFFFFFU) ? t->egid : egid;
     if (nr > 0xFFFFu || ne > 0xFFFFu)
         return -EINVAL;
-    if (t->euid != 0) {
+    if (!task_priv(t)) {
         if (rgid != 0xFFFFFFFFU && rgid != t->gid && rgid != t->egid)
             return -EPERM;
         if (egid != 0xFFFFFFFFU && egid != t->gid && egid != t->sgid)
@@ -3457,7 +3457,7 @@ int sys_setresuid(uint32_t ruid, uint32_t euid, uint32_t suid)
     uint32_t ns = (suid == 0xFFFFFFFFU) ? t->suid : suid;
     if (nr > 0xFFFFu || ne > 0xFFFFu || ns > 0xFFFFu)
         return -EINVAL;
-    if (t->euid != 0) {
+    if (!task_priv(t)) {
         if (ruid != 0xFFFFFFFFU && ruid != t->uid && ruid != t->euid &&
             ruid != t->suid)
             return -EPERM;
@@ -3492,7 +3492,7 @@ int sys_setresgid(uint32_t rgid, uint32_t egid, uint32_t sgid)
     uint32_t ns = (sgid == 0xFFFFFFFFU) ? t->sgid : sgid;
     if (nr > 0xFFFFu || ne > 0xFFFFu || ns > 0xFFFFu)
         return -EINVAL;
-    if (t->euid != 0) {
+    if (!task_priv(t)) {
         if (rgid != 0xFFFFFFFFU && rgid != t->gid && rgid != t->egid &&
             rgid != t->sgid)
             return -EPERM;
@@ -3525,7 +3525,7 @@ int sys_setfsuid(uint32_t uid)
 {
     uint32_t old = current->fsuid;
     if (uid <= 0xFFFFu &&
-        (current->euid == 0 || uid == current->uid || uid == current->euid ||
+        (task_priv(current) || uid == current->uid || uid == current->euid ||
          uid == current->suid))
         current->fsuid = uid;
     return (int)old;
@@ -3535,7 +3535,7 @@ int sys_setfsgid(uint32_t gid)
 {
     uint32_t old = current->fsgid;
     if (gid <= 0xFFFFu &&
-        (current->euid == 0 || gid == current->gid || gid == current->egid ||
+        (task_priv(current) || gid == current->gid || gid == current->egid ||
          gid == current->sgid))
         current->fsgid = gid;
     return (int)old;
@@ -3560,7 +3560,7 @@ int sys_getgroups(int size, void *user_list)
 
 int sys_setgroups(int size, void *user_list)
 {
-    if (current->euid != 0)
+    if (!task_priv(current))
         return -EPERM;
     if (size < 0 || size > 16)
         return -EINVAL;
@@ -3800,7 +3800,7 @@ int sys_getrandom(void *user_buf, size_t buflen, unsigned int flags)
 /* sys_chroot - Change the calling process's root directory (root only). */
 int sys_chroot(const char *user_path)
 {
-    if (current->euid != 0)
+    if (!task_priv(current))
         return -EPERM;
 
     if (!valid_user_pointer(user_path, 1))
@@ -4156,7 +4156,7 @@ static int sys_ftime_old(void *u_tb)
 
 static int sys_stime_old(uint32_t *ut)
 {
-    if (current->euid != 0) return -EPERM;
+    if (!task_priv(current)) return -EPERM;
     uint32_t t = 0;
     if (!ut || copy_from_user(&t, ut, sizeof(t)) < 0) return -EFAULT;
     uint32_t now = rtc_get_real_boot_unix_time() +
@@ -4167,7 +4167,7 @@ static int sys_stime_old(uint32_t *ut)
 
 static int legacy_priv_zero(void)
 {
-    return current->euid == 0 ? 0 : -EPERM;
+    return task_priv(current) ? 0 : -EPERM;
 }
 
 
@@ -4657,7 +4657,7 @@ static int sys_pselect6_legacy(int nfds, void *r, void *w, void *e,
 static int sys_clock_settime_legacy(int clockid, void *uts)
 {
     if (clockid != 0) return -EINVAL;
-    if (current->euid != 0) return -EPERM;
+    if (!task_priv(current)) return -EPERM;
     if (!uts || !valid_user_pointer(uts, 8)) return -EFAULT;
     struct { int32_t tv_sec; int32_t tv_nsec; } ts;
     if (copy_from_user(&ts, uts, sizeof(ts)) < 0) return -EFAULT;
@@ -4675,7 +4675,7 @@ static int sys_rt_sigqueueinfo_legacy(int pid, int sig, void *uinfo)
     if (uinfo && (!valid_user_pointer(uinfo, sizeof(struct linux_siginfo)))) return -EFAULT;
     task_struct_t *t = find_task_by_pid((uint32_t)pid);
     if (!t || t->state == TASK_ZOMBIE || !t->sighand) return -ESRCH;
-    if (current->euid != 0 && current->euid != t->uid && current->uid != t->uid)
+    if (!task_priv(current) && current->euid != t->uid && current->uid != t->uid)
         return -EPERM;
     if (sig == 0) return 0;
     struct linux_siginfo info;
@@ -4704,7 +4704,7 @@ static int sys_sched_setscheduler_legacy(int pid, int policy, void *uparam)
     } else {
         if (prio != 0) return -EINVAL;
     }
-    if (t != current && current->euid != 0) return -EPERM;
+    if (t != current && !task_priv(current)) return -EPERM;
     t->policy = policy;
     t->rt_priority = prio;
     return 0;
@@ -4717,11 +4717,11 @@ static int sys_ioprio_set_legacy(int which, int who, int ioprio)
     if (which == 1) {
         task_struct_t *t = who ? find_task_by_pid((uint32_t)who) : current;
         if (!t) return -ESRCH;
-        if (t != current && current->euid != 0) return -EPERM;
+        if (t != current && !task_priv(current)) return -EPERM;
         t->ioprio = ioprio;
         return 0;
     }
-    if (current->euid != 0) return -EPERM;
+    if (!task_priv(current)) return -EPERM;
     extern list_head_t *task_list_head(void);
     list_head_t *pos;
     list_for_each(pos, task_list_head()) {
@@ -4760,11 +4760,11 @@ static int sys_capget_legacy(void *hdr, void *data)
     if (h.pid > 0) {
         t = find_task_by_pid((uint32_t)h.pid);
         if (!t) return -ESRCH;
-        if (t != current && current->euid != 0 && current->euid != t->uid) return -EPERM;
+        if (t != current && !task_priv(current) && current->euid != t->uid) return -EPERM;
     }
     uint32_t eff[2], prm[2], inh[2];
     if (!t->caps_set) {
-        uint32_t all = (t->euid == 0) ? 0xFFFFFFFFu : 0;
+        uint32_t all = (task_priv(t)) ? 0xFFFFFFFFu : 0;
         eff[0] = eff[1] = prm[0] = prm[1] = all;
         inh[0] = inh[1] = 0;
     } else {
@@ -4797,9 +4797,9 @@ static int sys_capset_legacy(void *hdr, void *data)
     if (h.pid > 0) {
         t = find_task_by_pid((uint32_t)h.pid);
         if (!t) return -ESRCH;
-        if (t != current && current->euid != 0) return -EPERM;
+        if (t != current && !task_priv(current)) return -EPERM;
     }
-    if (!t->caps_set && t->euid != 0) return -EPERM;
+    if (!t->caps_set && !task_priv(t)) return -EPERM;
     uint32_t eff[2], prm[2], inh[2];
     for (int i = 0; i < 2; i++) {
         if (copy_from_user(&eff[i], (char*)data + i*12, 4) < 0 ||
@@ -4922,7 +4922,7 @@ static int sys_adjtimex_legacy(void *utx)
     tx.time.tv_usec = (int32_t)((ns % 1000000000ULL) / 1000ULL);
     tx.precision = 1; tx.tolerance = 500; tx.tick = 10000; tx.status = 64;
     if (tx.modes) {
-        if (current->euid != 0) return -EPERM;
+        if (!task_priv(current)) return -EPERM;
         if (!(tx.modes & 0x0001) && !(tx.modes & 0x8000)) return -EINVAL;
         int64_t new_sec = (int64_t)tx.time.tv_sec + tx.offset / 1000000;
         uint32_t mono = (uint32_t)(clock_monotonic_ns() / 1000000000ULL);
@@ -5594,7 +5594,7 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
             return sys_chown((const char *)arg1, arg2, arg3);
 
         case SYS_INIT_MODULE: {
-            if (current->euid != 0)
+            if (!task_priv(current))
                 return -EPERM;
             char path[MAX_PATH_LEN];
             int r = copy_path_from_user((const char *)arg1, path, sizeof(path));
@@ -5604,7 +5604,7 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
             return rc < 0 ? rc : 0;
         }
         case SYS_DELETE_MODULE: {
-            if (current->euid != 0)
+            if (!task_priv(current))
                 return -EPERM;
             char name[64];
             int r = copy_path_from_user((const char *)arg1, name, sizeof(name));
@@ -5620,7 +5620,7 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
                                         sizeof(path));
             if (r < 0)
                 return r;
-            if (current->euid != 0)
+            if (!task_priv(current))
                 return -EPERM;
             int sr = (num == SYS_SWAPON) ? swap_enable(path)
                                           : swap_disable(path);

@@ -43,7 +43,7 @@ static vmsgq_t *new_vq(int key) {
 }
 static int vmsg_perm(vmsgq_t *q, int want)
 {
-    if (current->euid == 0) return 1;
+    if (task_priv(current)) return 1;
     uint32_t bits;
     if (current->euid == q->uid) bits = (q->mode >> 6) & 7;
     else if (current->egid == q->gid) bits = (q->mode >> 3) & 7;
@@ -100,7 +100,7 @@ int sys_msgrcv(int id, void *msgp, size_t msgsz, long msgtyp, int flag) {
 int sys_msgctl(int id, int cmd, void *buf) {
     int ipc64 = (cmd & 0x100) != 0; int c = cmd & ~0x100;
     vmsgq_t *q=find_vq(id); if(!q) return -EINVAL;
-    if(c==IPC_RMID){ if(current->euid!=0 && current->uid!=(uint32_t)q->uid && current->euid!=(uint32_t)q->uid)return -EPERM; while(q->head){vmsg_t*m=q->head;q->head=m->next;if(m->data)kfree(m->data);kfree(m);} memset(q,0,sizeof(*q)); wake_up(&select_wq); return 0; }
+    if(c==IPC_RMID){ if(!task_priv(current) && current->uid!=(uint32_t)q->uid && current->euid!=(uint32_t)q->uid)return -EPERM; while(q->head){vmsg_t*m=q->head;q->head=m->next;if(m->data)kfree(m->data);kfree(m);} memset(q,0,sizeof(*q)); wake_up(&select_wq); return 0; }
     if(c==IPC_STAT){
         unsigned char raw[88]; memset(raw,0,sizeof(raw));
         size_t sz=ipc64?88:52;
@@ -123,7 +123,7 @@ int sys_msgctl(int id, int cmd, void *buf) {
         if(copy_to_user(buf,raw,sz)<0)return -EFAULT; return 0;
     }
     if(c==IPC_SET){
-        if(current->euid!=0 && current->uid!=(uint32_t)q->uid)return -EPERM;
+        if(!task_priv(current) && current->uid!=(uint32_t)q->uid)return -EPERM;
         unsigned char raw[88]; memset(raw,0,sizeof(raw)); size_t sz=ipc64?88:52;
         if(!buf||!valid_user_pointer(buf,sz))return -EFAULT;
         if(copy_from_user(raw,buf,sz)<0)return -EFAULT;
@@ -180,7 +180,7 @@ static void sem_undo_record(task_struct_t *task, int semid, int num, int op)
 }
 static int vsem_perm(vsem_t *s, int want)
 {
-    if (current->euid == 0) return 1;
+    if (task_priv(current)) return 1;
     uint32_t bits;
     if (current->euid == s->uid) bits = (s->mode >> 6) & 7;
     else if (current->egid == s->gid) bits = (s->mode >> 3) & 7;
@@ -239,7 +239,7 @@ static void sem_clear_undo(int semid, int semnum)
 int sys_semctl(int id, int semnum, int cmd, unsigned long arg) {
     int c = cmd & ~0x100;
     vsem_t *s=find_sem(id); if(!s)return -EINVAL;
-    if(c==IPC_RMID){ if(current->euid!=0&&current->uid!=(uint32_t)s->uid&&current->euid!=(uint32_t)s->uid)return -EPERM; sem_clear_undo(s->id,-1); memset(s,0,sizeof(*s));wake_up(&select_wq);return 0; }
+    if(c==IPC_RMID){ if(!task_priv(current)&&current->uid!=(uint32_t)s->uid&&current->euid!=(uint32_t)s->uid)return -EPERM; sem_clear_undo(s->id,-1); memset(s,0,sizeof(*s));wake_up(&select_wq);return 0; }
     if(c==12 || c==11 || c==13 || c==14 || c==15){ if(!vsem_perm(s,4))return -EACCES; }
     if(c==16 || c==17){ if(!vsem_perm(s,2))return -EACCES; }
     if(c==11){ if(semnum<0||semnum>=s->nsems)return -EINVAL; return current->pid; }
@@ -300,7 +300,7 @@ int sys_shmget(int key, size_t size, int flag){
 static int shm_attach(int id, uint32_t addr, int flags, uint32_t *out){
     vshm_t *s=find_shm(id); if(!s)return -EINVAL;
     if(flags & ~(SHM_RDONLY|SHM_RND|SHM_REMAP|SHM_EXEC)){ return -EINVAL; }
-    if(current->euid != 0){
+    if(!task_priv(current)){
         uint32_t bits;
         if(current->euid==(uint32_t)s->uid) bits=(s->mode>>6)&7;
         else if(current->egid==(uint32_t)s->gid) bits=(s->mode>>3)&7;
@@ -377,7 +377,7 @@ int sys_shmctl(int id,int cmd,void *buf){
         if(copy_to_user(buf,raw,sz)<0)return -EFAULT; return 0;
     }
     if(c==IPC_SET){
-        if(current->euid!=0 && current->uid!=(uint32_t)s->uid) return -EPERM;
+        if(!task_priv(current) && current->uid!=(uint32_t)s->uid) return -EPERM;
         unsigned char raw[84]; memset(raw,0,sizeof(raw));
         size_t sz=ipc64?84:52;
         if(!buf||!valid_user_pointer(buf,sz))return -EFAULT;

@@ -296,6 +296,51 @@ typedef struct task_struct {
     uint32_t      sticks;          /* ticks in kernel mode                   */
 } task_struct_t;
 
+/* Capability numbers and coarse capability check.  A task with no explicit
+ * capset has the traditional root capability set when euid==0. */
+#define CAP_CHOWN 0
+#define CAP_DAC_OVERRIDE 1
+#define CAP_DAC_READ_SEARCH 2
+#define CAP_FOWNER 3
+#define CAP_FSETID 4
+#define CAP_KILL 5
+#define CAP_SETGID 6
+#define CAP_SETUID 7
+#define CAP_SETPCAP 8
+#define CAP_NET_BIND_SERVICE 10
+#define CAP_NET_ADMIN 12
+#define CAP_NET_RAW 13
+#define CAP_IPC_LOCK 14
+#define CAP_IPC_OWNER 15
+#define CAP_SYS_MODULE 16
+#define CAP_SYS_RAWIO 17
+#define CAP_SYS_CHROOT 18
+#define CAP_SYS_PTRACE 19
+#define CAP_SYS_PACCT 20
+#define CAP_SYS_ADMIN 21
+#define CAP_SYS_BOOT 22
+#define CAP_SYS_NICE 23
+#define CAP_SYS_RESOURCE 24
+#define CAP_SYS_TIME 25
+#define CAP_SYS_TTY_CONFIG 26
+#define CAP_MKNOD 27
+
+static inline int task_capable(task_struct_t *t, int cap)
+{
+    if (!t) return 0;
+    if (!t->caps_set) return t->euid == 0;
+    if (cap < 0 || cap > 63) return 0;
+    return (int)((t->cap_eff[cap / 32] >> (cap % 32)) & 1u);
+}
+
+/* Broad administrative privilege used by legacy euid==0 checks. */
+static inline int task_priv(task_struct_t *t)
+{
+    if (!t) return 0;
+    if (!t->caps_set) return t->euid == 0;
+    return task_capable(t, CAP_SYS_ADMIN);
+}
+
 /* =========================================================================
  * Current Task
  * ========================================================================= */

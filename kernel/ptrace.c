@@ -80,7 +80,7 @@ static int ptrace_may_access(task_struct_t *t)
         return -EPERM;
     if (t->state == TASK_ZOMBIE)
         return -ESRCH;
-    if (current->euid == 0)
+    if (task_priv(current))
         return 0;
     if (current->euid == t->uid || current->euid == t->euid ||
         current->uid == t->uid)
