@@ -4674,15 +4674,71 @@ static int sys_ioprio_get_legacy(int which, int who)
 
 static int sys_capget_legacy(void *hdr, void *data)
 {
-    if (!hdr || !data || !valid_user_pointer(hdr, 8) ||
-        !valid_user_pointer(data, 8)) return -EFAULT;
-    uint32_t v = 0;
-    if (copy_to_user(data, &v, sizeof(v)) < 0) return -EFAULT;
+    if (!hdr || !valid_user_pointer(hdr, 8)) return -EFAULT;
+    struct { uint32_t version; int32_t pid; } h;
+    if (copy_from_user(&h, hdr, sizeof(h)) < 0) return -EFAULT;
+    const uint32_t V3 = 0x20080522u, V1 = 0x19980330u;
+    if (h.version != V3 && h.version != V1) {
+        h.version = V3;
+        (void)copy_to_user(hdr, &h, sizeof(h));
+        return -EINVAL;
+    }
+    task_struct_t *t = current;
+    if (h.pid < 0) return -EINVAL;
+    if (h.pid > 0) {
+        t = find_task_by_pid((uint32_t)h.pid);
+        if (!t) return -ESRCH;
+        if (t != current && current->euid != 0 && current->euid != t->uid) return -EPERM;
+    }
+    uint32_t eff[2], prm[2], inh[2];
+    if (!t->caps_set) {
+        uint32_t all = (t->euid == 0) ? 0xFFFFFFFFu : 0;
+        eff[0] = eff[1] = prm[0] = prm[1] = all;
+        inh[0] = inh[1] = 0;
+    } else {
+        eff[0] = t->cap_eff[0]; eff[1] = t->cap_eff[1];
+        prm[0] = t->cap_prm[0]; prm[1] = t->cap_prm[1];
+        inh[0] = t->cap_inh[0]; inh[1] = t->cap_inh[1];
+    }
+    if (h.version == V1) {
+        if (!data || !valid_user_pointer(data, 12)) return -EFAULT;
+        if (copy_to_user(data, &eff[0], 4) < 0 || copy_to_user((char*)data+4, &prm[0], 4) < 0 ||
+            copy_to_user((char*)data+8, &inh[0], 4) < 0) return -EFAULT;
+    } else {
+        if (!data || !valid_user_pointer(data, 24)) return -EFAULT;
+        for (int i = 0; i < 2; i++) {
+            if (copy_to_user((char*)data + i*12, &eff[i], 4) < 0 ||
+                copy_to_user((char*)data + i*12 + 4, &prm[i], 4) < 0 ||
+                copy_to_user((char*)data + i*12 + 8, &inh[i], 4) < 0) return -EFAULT;
+        }
+    }
     return 0;
 }
 static int sys_capset_legacy(void *hdr, void *data)
 {
-    if (!hdr || !data) return -EFAULT;
+    if (!hdr || !data || !valid_user_pointer(hdr, 8) || !valid_user_pointer(data, 24)) return -EFAULT;
+    struct { uint32_t version; int32_t pid; } h;
+    if (copy_from_user(&h, hdr, sizeof(h)) < 0) return -EFAULT;
+    if (h.version != 0x20080522u) return -EINVAL;
+    task_struct_t *t = current;
+    if (h.pid < 0) return -EINVAL;
+    if (h.pid > 0) {
+        t = find_task_by_pid((uint32_t)h.pid);
+        if (!t) return -ESRCH;
+        if (t != current && current->euid != 0) return -EPERM;
+    }
+    if (!t->caps_set && t->euid != 0) return -EPERM;
+    uint32_t eff[2], prm[2], inh[2];
+    for (int i = 0; i < 2; i++) {
+        if (copy_from_user(&eff[i], (char*)data + i*12, 4) < 0 ||
+            copy_from_user(&prm[i], (char*)data + i*12 + 4, 4) < 0 ||
+            copy_from_user(&inh[i], (char*)data + i*12 + 8, 4) < 0) return -EFAULT;
+        if (eff[i] & ~prm[i]) return -EPERM;
+    }
+    t->cap_eff[0] = eff[0]; t->cap_eff[1] = eff[1];
+    t->cap_prm[0] = prm[0]; t->cap_prm[1] = prm[1];
+    t->cap_inh[0] = inh[0]; t->cap_inh[1] = inh[1];
+    t->caps_set = 1;
     return 0;
 }
 

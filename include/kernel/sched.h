@@ -163,6 +163,10 @@ typedef struct task_struct {
     uint8_t       no_new_privs;  /* PR_SET_NO_NEW_PRIVS: no setuid on exec */
     uint8_t       dumpable;      /* PR_SET_DUMPABLE (informational)  */
     uint8_t       child_subreaper; /* PR_SET_CHILD_SUBREAPER          */
+    uint8_t       caps_set;        /* capset has explicitly set caps  */
+    uint32_t      cap_eff[2];      /* effective capability set         */
+    uint32_t      cap_prm[2];      /* permitted capability set         */
+    uint32_t      cap_inh[2];      /* inheritable capability set       */
     int           pdeathsig;     /* PR_SET_PDEATHSIG signal number   */
     uint32_t      rlimit_cur[RLIM_NLIMITS];   /* soft limits         */
     uint32_t      rlimit_max[RLIM_NLIMITS];   /* hard limits         */

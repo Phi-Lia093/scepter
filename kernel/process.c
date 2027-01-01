@@ -275,6 +275,10 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
     child->personality = parent->personality;
     child->no_new_privs = parent->no_new_privs;
     child->dumpable = parent->dumpable;
+    child->caps_set = parent->caps_set;
+    child->cap_eff[0] = parent->cap_eff[0]; child->cap_eff[1] = parent->cap_eff[1];
+    child->cap_prm[0] = parent->cap_prm[0]; child->cap_prm[1] = parent->cap_prm[1];
+    child->cap_inh[0] = parent->cap_inh[0]; child->cap_inh[1] = parent->cap_inh[1];
     memcpy(child->rlimit_cur, parent->rlimit_cur, sizeof(child->rlimit_cur));
     memcpy(child->rlimit_max, parent->rlimit_max, sizeof(child->rlimit_max));
     child->cleartid = 0;
@@ -488,6 +492,10 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     child->personality = parent->personality;
     child->no_new_privs = parent->no_new_privs;
     child->dumpable = parent->dumpable;
+    child->caps_set = parent->caps_set;
+    child->cap_eff[0] = parent->cap_eff[0]; child->cap_eff[1] = parent->cap_eff[1];
+    child->cap_prm[0] = parent->cap_prm[0]; child->cap_prm[1] = parent->cap_prm[1];
+    child->cap_inh[0] = parent->cap_inh[0]; child->cap_inh[1] = parent->cap_inh[1];
     memcpy(child->rlimit_cur, parent->rlimit_cur, sizeof(child->rlimit_cur));
     memcpy(child->rlimit_max, parent->rlimit_max, sizeof(child->rlimit_max));
     memcpy(child->tls, parent->tls, sizeof(child->tls));
