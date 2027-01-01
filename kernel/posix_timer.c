@@ -22,6 +22,7 @@ typedef struct posix_timer {
     int clockid;
     int notify;
     int signo;
+    int sigev_value;
     uint64_t next;
     uint64_t interval;
     int overrun;
@@ -87,7 +88,7 @@ int sys_timer_create(int clockid, void *sigevent, void *utimerid)
     if (next_timer_id <= 0) next_timer_id = 1;
     t->owner_tgid = current->tgid ? current->tgid : current->pid;
     t->owner_tid = current->pid;
-    t->clockid = clockid; t->notify = notify; t->signo = signo;
+    t->clockid = clockid; t->notify = notify; t->signo = signo; t->sigev_value = ev[0];
     if (copy_to_user(utimerid, &t->id, 4) < 0) { t->used = 0; return -EFAULT; }
     return 0;
 }
@@ -164,8 +165,14 @@ void posix_timer_tick(void)
         if (!t->used || !t->next) continue;
         uint64_t now = timer_now(t);
         if (now < t->next) continue;
-        if (t->notify == SIGEV_SIGNAL)
-            (void)send_signal(t->owner_tgid, t->signo);
+        if (t->notify == SIGEV_SIGNAL) {
+            struct linux_siginfo si;
+            memset(&si, 0, sizeof(si));
+            si.si_signo = t->signo; si.si_errno = 0; si.si_code = -2; /* SI_TIMER */
+            uint32_t *fx = (uint32_t *)si._sifields;
+            fx[0] = (uint32_t)t->id; fx[1] = (uint32_t)t->overrun; fx[2] = (uint32_t)t->sigev_value;
+            (void)send_signal_info(t->owner_tgid, t->signo, &si);
+        }
         if (t->interval) {
             uint64_t behind = now - t->next;
             uint64_t missed = behind / t->interval;
