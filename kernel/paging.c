@@ -801,7 +801,9 @@ void mmu_free_user_pages(struct task_struct *task, uintptr_t start,
         if (!mmu_user_lookup(task, a, &phys, NULL))
             continue;
         (void)mmu_user_update(task, a, 0, 0);
-        page_free_phys(phys);
+        vma_t *mv = vma_find(task, (uint32_t)a);
+        if (!(mv && mv->vm_shm_id))
+            page_free_phys(phys);
     }
 }
 
@@ -858,6 +860,13 @@ int mmu_copy_user(struct task_struct *parent, struct task_struct *child)
             continue;
         vma = vma_find(parent, vaddr);
 
+        if (vma && vma->vm_shm_id) {
+            /* SysV shared-memory attachments share the segment's physical
+             * pages across fork; they are not freed by either mm. */
+            if (mmu_map_user(child, vaddr, phys, flags) < 0)
+                return -1;
+            continue;
+        }
         if (!vma || (vma->vm_flags & VM_IO) || vma->vm_shared) {
             uint64_t child_phys = page_alloc_user_page();
             void *old_map, *new_map;

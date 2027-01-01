@@ -45,6 +45,7 @@ static void do_exit_common(int status, int group)
     task_struct_t *task = current;
     int is_leader = (task->pid == task->tgid);
     if (is_leader && task->pid != 0) sysvipc_sem_exit(task);
+    if (task->mm && task->mm->refcount == 1) sysvipc_shm_release_task(task);
     
     /* Encode the wait status (POSIX layout):
      *   - normal exit(code)          -> (code & 0xff) << 8
@@ -364,6 +365,8 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
         cvma->vm_file     = fs_file_get(pvma->vm_file);
         cvma->vm_file_off = pvma->vm_file_off;
         cvma->vm_shared   = pvma->vm_shared;
+        cvma->vm_shm_id   = pvma->vm_shm_id;
+        if (pvma->vm_shm_id) sysvipc_shm_fork(pvma->vm_shm_id);
         
         vma_insert(child, cvma);
     }

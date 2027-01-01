@@ -36,6 +36,7 @@ typedef struct vma {
     struct open_file *vm_file;  /* refcounted backing file (NULL = none)    */
     uintptr_t vm_file_off;    /* base offset in the backing file          */
     int         vm_shared;      /* 1 = MAP_SHARED (write-back on unmap)     */
+    int         vm_shm_id;      /* SysV SHM segment id (0 = not SHM)        */
     uintptr_t vm_phys_base;   /* physical base for VM_IO device maps      */
 } vma_t;
 

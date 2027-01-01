@@ -35,6 +35,7 @@ vma_t *vma_create(uintptr_t start, uintptr_t end, uint32_t flags, uint32_t type)
     vma->vm_file = NULL;
     vma->vm_file_off = 0;
     vma->vm_shared = 0;
+    vma->vm_shm_id = 0;
     vma->vm_phys_base = 0;
     
     /* Initialize list node */

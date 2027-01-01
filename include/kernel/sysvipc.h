@@ -11,6 +11,11 @@ int sys_semget(int key, int nsems, int flag);
 int sys_semop(int id, void *sops, unsigned nsops);
 int sys_semctl(int id, int semnum, int cmd, unsigned long arg);
 int sys_shmget(int key, size_t size, int flag);
+int sys_shmat(int id, uint32_t addr, int flags, uint32_t *out_addr);
+int sys_shmdt(uint32_t addr);
+int sys_shmctl(int id, int cmd, void *buf);
+void sysvipc_shm_fork(int id);
 struct task_struct;
+void sysvipc_shm_release_task(struct task_struct *task);
 void sysvipc_sem_exit(struct task_struct *task);
 #endif
