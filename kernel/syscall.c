@@ -4039,7 +4039,18 @@ static int sys_madvise_legacy(uint32_t addr, uint32_t len, int advice)
             for (uint32_t p = addr; p < end; p += 4096) {
                 vma_t *v = vma_find(current, p);
                 if (!v) return -ENOMEM;
-                if (v->vm_shared || v->vm_file) continue; /* keep file-backed content */
+                if (v->vm_file) {
+                    if (!mmu_user_present(current, p)) continue;
+                    uint8_t page[4096];
+                    int rr = fs_pread_file(v->vm_file, page, sizeof(page),
+                                           v->vm_file_off + (p - v->vm_start));
+                    if (rr < 0) return rr;
+                    if (rr < (int)sizeof(page))
+                        memset(page + rr, 0, sizeof(page) - (size_t)rr);
+                    if (copy_to_user((void *)p, page, sizeof(page)) < 0)
+                        return -EFAULT;
+                    continue;
+                }
                 if (!mmu_user_present(current, p)) continue;
                 uint8_t zeros[256];
                 memset(zeros, 0, sizeof(zeros));
