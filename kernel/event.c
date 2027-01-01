@@ -33,11 +33,15 @@ typedef struct eventfd_obj {
     wait_queue_head_t wq;
 } eventfd_obj_t;
 
+#ifndef EPOLLONESHOT
+#define EPOLLONESHOT 0x40000000u
+#endif
 typedef struct epoll_watch {
     list_head_t node;
     int fd;
     uint32_t events;
     uint64_t data;
+    int disabled;
 } epoll_watch_t;
 
 typedef struct epoll_obj {
@@ -305,7 +309,7 @@ int sys_epoll_ctl(int epfd, int op, int fd, void *uev)
         if (w) return -EEXIST;
         w = (epoll_watch_t *)kalloc(sizeof(*w));
         if (!w) return -ENOMEM;
-        w->fd = fd; w->events = ev.events; w->data = ev.data;
+        w->fd = fd; w->events = ev.events; w->data = ev.data; w->disabled = 0;
         list_add_tail(&w->node, &e->watches);
         return 0;
     }
@@ -316,7 +320,7 @@ int sys_epoll_ctl(int epfd, int op, int fd, void *uev)
     }
     if (op == EPOLL_CTL_MOD) {
         if (!w) return -ENOENT;
-        w->events = ev.events; w->data = ev.data;
+        w->events = ev.events; w->data = ev.data; w->disabled = 0;
         return 0;
     }
     return -EINVAL;
@@ -338,6 +342,7 @@ int sys_epoll_wait(int epfd, void *uevents, int maxevents, int timeout)
         list_for_each(p, &e->watches) {
             if (n >= maxevents) break;
             epoll_watch_t *w = list_entry(p, epoll_watch_t, node);
+            if (w->disabled) continue;
             if (!fs_fd_valid(w->fd)) continue;
             int rev = fs_poll(w->fd) & (w->events | POLLERR | POLLHUP | POLLNVAL);
             if (rev) {
@@ -345,6 +350,7 @@ int sys_epoll_wait(int epfd, void *uevents, int maxevents, int timeout)
                 out.events = (uint32_t)rev; out.data = w->data;
                 if (copy_to_user((char *)uevents + n * sizeof(out),
                                  &out, sizeof(out)) < 0) return -EFAULT;
+                if (w->events & EPOLLONESHOT) w->disabled = 1;
                 n++;
             }
         }
