@@ -4319,9 +4319,12 @@ static int sys_preadv_legacy(int fd, struct iovec *uvec, int count,
 static int sys_splice_legacy(int in_fd, void *uoff_in, int out_fd,
                              void *uoff_out, size_t len, unsigned int flags)
 {
-    if (flags) return -EINVAL;
+    if (flags & ~0x0Fu) return -EINVAL;
     if (!fs_fd_valid(in_fd) || !fs_fd_valid(out_fd)) return -EBADF;
     if (len == 0) return 0;
+    open_file_t *sfi = fs_get_file(in_fd), *sfo = fs_get_file(out_fd);
+    if (sfi && sfi->pipe && uoff_in) return -EINVAL;
+    if (sfo && sfo->pipe && uoff_out) return -EINVAL;
     if (uoff_in && !valid_user_pointer(uoff_in, sizeof(uint64_t))) return -EFAULT;
     if (uoff_out && !valid_user_pointer(uoff_out, sizeof(uint64_t))) return -EFAULT;
     char buf[2048];
