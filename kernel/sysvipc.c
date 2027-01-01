@@ -36,6 +36,16 @@ static vmsgq_t *new_vq(int key) {
     for (int i=0;i<MAXVQ;i++) if (!vqs[i].used) { memset(&vqs[i],0,sizeof(vqs[i])); vqs[i].used=1; vqs[i].key=key; vqs[i].id=next_id++; vqs[i].qbytes=16384; return &vqs[i]; }
     return NULL;
 }
+static int vmsg_perm(vmsgq_t *q, int want)
+{
+    if (current->euid == 0) return 1;
+    uint32_t bits;
+    if (current->euid == q->uid) bits = (q->mode >> 6) & 7;
+    else if (current->egid == q->gid) bits = (q->mode >> 3) & 7;
+    else bits = q->mode & 7;
+    return (bits & want) == want;
+}
+
 int sys_msgget(int key, int flag) {
     vmsgq_t *q = key == IPC_PRIVATE ? NULL : find_vq_key(key);
     if (q && (flag & IPC_CREAT) && (flag & IPC_EXCL)) return -EEXIST;
@@ -48,6 +58,7 @@ int sys_msgget(int key, int flag) {
 }
 int sys_msgsnd(int id, const void *msgp, size_t msgsz, int flag) {
     vmsgq_t *q = find_vq(id); if (!q) return -EINVAL;
+    if (!vmsg_perm(q, 2)) return -EACCES;
     if (!msgp || !valid_user_pointer(msgp, 4 + msgsz)) return -EFAULT;
     long type=0; if (copy_from_user(&type,msgp,4)<0) return -EFAULT;
     if (type <= 0) return -EINVAL;
@@ -64,6 +75,7 @@ int sys_msgsnd(int id, const void *msgp, size_t msgsz, int flag) {
 }
 int sys_msgrcv(int id, void *msgp, size_t msgsz, long msgtyp, int flag) {
     vmsgq_t *q=find_vq(id); if(!q) return -EINVAL;
+    if (!vmsg_perm(q, 4)) return -EACCES;
     if(!msgp || !valid_user_pointer(msgp,4)) return -EFAULT;
     for (;;) {
         vmsg_t **pp=&q->head; vmsg_t *m=NULL;
@@ -83,7 +95,7 @@ int sys_msgrcv(int id, void *msgp, size_t msgsz, long msgtyp, int flag) {
 int sys_msgctl(int id, int cmd, void *buf) {
     int ipc64 = (cmd & 0x100) != 0; int c = cmd & ~0x100;
     vmsgq_t *q=find_vq(id); if(!q) return -EINVAL;
-    if(c==IPC_RMID){ while(q->head){vmsg_t*m=q->head;q->head=m->next;if(m->data)kfree(m->data);kfree(m);} memset(q,0,sizeof(*q)); wake_up(&select_wq); return 0; }
+    if(c==IPC_RMID){ if(current->euid!=0 && current->uid!=(uint32_t)q->uid && current->euid!=(uint32_t)q->uid)return -EPERM; while(q->head){vmsg_t*m=q->head;q->head=m->next;if(m->data)kfree(m->data);kfree(m);} memset(q,0,sizeof(*q)); wake_up(&select_wq); return 0; }
     if(c==IPC_STAT){
         unsigned char raw[88]; memset(raw,0,sizeof(raw));
         size_t sz=ipc64?88:52;
