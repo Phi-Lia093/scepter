@@ -13,6 +13,7 @@
 #define IN_CREATE 0x00000100u
 #define IN_DELETE 0x00000200u
 #define IN_Q_OVERFLOW 0x00004000u
+#define IN_IGNORED 0x00008000u
 int sys_inotify_init(void);
 int sys_inotify_init1(int flags);
 int sys_inotify_add_watch(int fd, const char *path, uint32_t mask);

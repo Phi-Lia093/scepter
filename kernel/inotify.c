@@ -151,7 +151,9 @@ int sys_inotify_add_watch(int fd,const char *path,uint32_t mask) {
 int sys_inotify_rm_watch(int fd,int wd) {
     int type=0; inotify_obj_t *o=(inotify_obj_t*)fs_get_event_object(fd,&type);
     if(!o||type!=EVENT_TYPE_INOTIFY)return -EINVAL;
-    iwatch_t *w=find_watch(o,wd); if(!w)return -EINVAL; w->used=0; return 0;
+    iwatch_t *w=find_watch(o,wd); if(!w)return -EINVAL;
+    (void)enqueue_event(o,wd,IN_IGNORED,NULL,0);
+    w->used=0; return 0;
 }
 int sys_fanotify_init(unsigned flags, unsigned event_f_flags) {
     (void)event_f_flags; if(flags&~0x0000000Fu)return -EINVAL;
