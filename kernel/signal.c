@@ -263,6 +263,15 @@ int signal_dequeue_siginfo(task_struct_t *task, int sig, struct linux_siginfo *o
             if (out) *out = n->info;
             list_del(&n->node);
             kfree(n);
+            /* Multiple queued instances of a real-time signal keep the
+             * pending bit asserted until the final instance is consumed. */
+            list_for_each(pos, &task->sigqueue) {
+                sigqueue_node_t *rest = list_entry(pos, sigqueue_node_t, node);
+                if (rest->info.si_signo == sig) {
+                    task->pending |= SIG_BIT(sig);
+                    break;
+                }
+            }
             return 1;
         }
     }
@@ -271,8 +280,23 @@ int signal_dequeue_siginfo(task_struct_t *task, int sig, struct linux_siginfo *o
 static void signal_queue_info(task_struct_t *task, int sig,
                               const struct linux_siginfo *info)
 {
-    if (!info || (task->pending & SIG_BIT(sig)))
+    /* Standard signals coalesce.  Real-time signals queue multiple records,
+     * up to a bounded per-task queue (Linux SIGQUEUE_MAX/RLIMIT_SIGPENDING
+     * accounting is still approximate). */
+    if (sig < SIGRTMIN && (task->pending & SIG_BIT(sig)))
         return;
+    struct linux_siginfo def;
+    if (!info) {
+        if (sig < SIGRTMIN) return;
+        memset(&def, 0, sizeof(def));
+        def.si_signo = sig;
+        def.si_code = 0;
+        info = &def;
+    }
+    int queued = 0;
+    list_head_t *qp;
+    list_for_each(qp, &task->sigqueue) queued++;
+    if (queued >= 64) return;
     sigqueue_node_t *n = (sigqueue_node_t *)kalloc(sizeof(*n));
     if (!n) return;
     memset(n, 0, sizeof(*n));
