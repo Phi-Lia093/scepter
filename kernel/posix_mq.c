@@ -28,6 +28,9 @@ typedef struct mq_queue {
     int msgsize;
     mq_msg_t *head;
     int curmsgs;
+    int notify_active;
+    int notify_pid;
+    int notify_signo;
 } mq_queue_t;
 typedef struct mq_handle {
     mq_queue_t *q;
@@ -135,6 +138,11 @@ int sys_mq_timedsend(int mqd, const char *umsg, size_t len, unsigned prio, void 
     mq_msg_t **pp = &h->q->head;
     while (*pp && (*pp)->prio >= prio) pp = &(*pp)->next;
     m->next = *pp; *pp = m; h->q->curmsgs++;
+    if (h->q->curmsgs == 1 && h->q->notify_active) {
+        int np = h->q->notify_pid, ns = h->q->notify_signo;
+        h->q->notify_active = 0;
+        (void)send_signal((uint32_t)np, ns);
+    }
     wake_up(&select_wq);
     return 0;
 }
@@ -163,8 +171,24 @@ int sys_mq_notify(int mqd, void *sigevent)
 {
     mq_handle_t *h = get_handle(mqd);
     if (!h) return -EBADF;
-    if (!sigevent) return 0;
-    return -ENOSYS;
+    if (!sigevent) { h->q->notify_active = 0; return 0; }
+    if (!valid_user_pointer(sigevent, 12)) return -EFAULT;
+    int32_t ev[4];
+    memset(ev, 0, sizeof(ev));
+    if (copy_from_user(ev, sigevent, sizeof(ev)) < 0) return -EFAULT;
+    int notify = ev[2], signo = ev[1];
+    if (notify == 1) { /* SIGEV_NONE: registration accepted, no signal */
+        h->q->notify_active = 0;
+        h->q->notify_pid = current->pid;
+        h->q->notify_signo = 0;
+        return 0;
+    }
+    if (notify != 0) return -EINVAL; /* SIGEV_SIGNAL; SIGEV_THREAD unsupported */
+    if (signo < 1 || signo >= NSIG) return -EINVAL;
+    h->q->notify_active = 1;
+    h->q->notify_pid = current->pid;
+    h->q->notify_signo = signo;
+    return 0;
 }
 int sys_mq_getsetattr(int mqd, void *unew, void *uold)
 {
