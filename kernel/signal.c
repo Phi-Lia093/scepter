@@ -252,6 +252,20 @@ int sys_rt_sigsuspend(void *user_mask, uint32_t sigsetsize)
     return sigsuspend_mask(linux_mask_to_kernel(mask64));
 }
 
+static void send_sigchld_info(task_struct_t *parent, task_struct_t *child,
+                               int code, int status)
+{
+    if (!parent || parent == child || !parent->sighand) return;
+    if (parent->sighand->hflags[SIGCHLD] & SA_NOCLDSTOP) return;
+    struct linux_siginfo si;
+    memset(&si, 0, sizeof(si));
+    si.si_signo = SIGCHLD; si.si_errno = 0; si.si_code = code;
+    uint32_t *fx = (uint32_t *)si._sifields;
+    fx[0] = child->pid; fx[1] = child->uid; fx[2] = (uint32_t)status;
+    fx[3] = child->uticks; fx[4] = child->sticks;
+    (void)send_signal_info(parent->pid, SIGCHLD, &si);
+}
+
 /* Queued siginfo support.  Standard signals (1..31) do not queue multiple
  * instances; every queued record is consumed by do_signal/sigtimedwait. */
 int signal_dequeue_siginfo(task_struct_t *task, int sig, struct linux_siginfo *out)
@@ -350,8 +364,10 @@ int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
             task->stop_reported = 0;
             task->continued = 1;
             task_struct_t *parent = find_task_by_pid(task->ppid);
-            if (parent && parent != task)
+            if (parent && parent != task) {
+                send_sigchld_info(parent, task, 6, SIGCONT);
                 wake_up(&parent->wait);
+            }
         } else if (task->state == TASK_BLOCKED) {
             wake_up(&task->wait);
         }
@@ -1006,10 +1022,12 @@ void do_signal(registers_t *regs)
                 task->stop_reported = 0;
                 task->continued = 0;
 
-                /* Wake a parent waiting in waitpid(WUNTRACED). */
+                /* Notify/wake a parent waiting in waitpid(WUNTRACED). */
                 task_struct_t *parent = find_task_by_pid(task->ppid);
-                if (parent && parent != task)
+                if (parent && parent != task) {
+                    send_sigchld_info(parent, task, 5, sig);
                     wake_up(&parent->wait);
+                }
 
                 sigsuspend_finish(task);
                 schedule();                 /* blocked until SIGCONT */
