@@ -3134,7 +3134,8 @@ int sys_sysinfo(void *user_info)
 
 int sys_getrusage(int who, void *user_ru)
 {
-    if (who != 0 && who != 1)   /* RUSAGE_SELF / RUSAGE_CHILDREN */
+    /* Linux: RUSAGE_SELF=0, RUSAGE_CHILDREN=-1, RUSAGE_THREAD=1. */
+    if (who != 0 && who != -1 && who != 1)
         return -EINVAL;
     if (!valid_user_pointer(user_ru, sizeof(struct rusage)))
         return -EFAULT;
@@ -3144,7 +3145,7 @@ int sys_getrusage(int who, void *user_ru)
 
     uint32_t uticks = current->uticks;
     uint32_t sticks = current->sticks;
-    if (who == 1) { /* RUSAGE_CHILDREN: reaped children accumulated */
+    if (who == -1) { /* RUSAGE_CHILDREN: reaped children accumulated */
         uticks = (uint32_t)current->child_uticks;
         sticks = (uint32_t)current->child_sticks;
     }
