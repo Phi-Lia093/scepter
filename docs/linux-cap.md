@@ -53,14 +53,15 @@ Counts against the Linux 3.2 i386 UAPI (`asm/unistd_32.h`):
   367 effective handlers plus one ENOSYS stub**.
 - **Backend status:** the ABI surface is complete, including deprecated calls,
   but several complex subsystems are explicit `-ENOSYS` ABI placeholders
-  pending full backends: inotify/fanotify, SysV shared memory, perf_event_open and ptrace.  eventfd/eventfd2,
+  pending full backends: inotify event delivery/fanotify, SysV shared memory, perf_event_open and ptrace.  eventfd/eventfd2,
   epoll_create/ctl/wait/pwait/create1, timerfd_create/settime/gettime and
   signalfd/signalfd4 are implemented with event-object VFS hooks; POSIX timers
   have a tick-driven signal backend; POSIX message queues have an in-memory
   message/priority backend; SysV message queues and semaphores have basic
   in-memory backends (shmget remains ENOSYS); Linux AIO read/write/fsync/noop
   submissions complete synchronously through io_submit/io_getevents; add_key/
-  request_key/keyctl have a minimal in-memory user-key backend.
+  request_key/keyctl have a minimal in-memory user-key backend; inotify fd/watch
+  management exists without filesystem event delivery.
   Xattr/file-handle calls return `EOPNOTSUPP` because the VFS has no inode
   xattr store.  See [syscall-plan.md](syscall-plan.md) and
   [syscalls.md](syscalls.md) for the per-phase status.
