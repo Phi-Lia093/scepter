@@ -30,3 +30,20 @@ int sys_inotify_rm_watch(int fd,int wd)
     if(!o||type!=EVENT_TYPE_INOTIFY)return -EINVAL;
     (void)wd; return 0;
 }
+
+int sys_fanotify_init(unsigned flags, unsigned event_f_flags)
+{
+    (void)event_f_flags;
+    if (flags & ~0x0000000Fu) return -EINVAL;
+    inotify_obj_t *o=(inotify_obj_t*)kalloc(sizeof(*o)); if(!o)return -ENOMEM;
+    o->next_wd=1;
+    int fd=fs_alloc_event_fd(o,EVENT_TYPE_FANOTIFY,O_RDONLY,0);
+    if(fd<0){kfree(o);return fd;} return fd;
+}
+int sys_fanotify_mark(int fd, unsigned flags, uint64_t mask, int dirfd, const char *path)
+{
+    (void)flags;(void)mask;(void)dirfd;(void)path;
+    int type=0; void *o=fs_get_event_object(fd,&type);
+    if(!o||type!=EVENT_TYPE_FANOTIFY)return -EINVAL;
+    return 0;
+}

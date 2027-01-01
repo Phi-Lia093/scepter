@@ -10,6 +10,7 @@
 #define EVENT_TYPE_SIGNALFD 4
 #define EVENT_TYPE_MQ 5
 #define EVENT_TYPE_INOTIFY 6
+#define EVENT_TYPE_FANOTIFY 7
 
 int event_read(void *obj, int type, void *buf, size_t count, int nonblock);
 int event_write(void *obj, int type, const void *buf, size_t count, int nonblock);

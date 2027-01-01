@@ -5189,7 +5189,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_PUTPMSG: case SYS_PIVOT_ROOT:
         case SYS_VSERVER:
         case SYS_KEXEC_LOAD: case SYS_WAITID:
-        case SYS_PERF_EVENT_OPEN: case SYS_FANOTIFY_INIT: case SYS_FANOTIFY_MARK:
+        case SYS_PERF_EVENT_OPEN:
         case SYS_CLOCK_ADJTIME:
             return sys_phase3_unavailable();
 
@@ -5222,6 +5222,8 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_INOTIFY_INIT1: return sys_inotify_init1((int)arg1);
         case SYS_INOTIFY_ADD_WATCH: return sys_inotify_add_watch((int)arg1, (const char *)arg2, (uint32_t)arg3);
         case SYS_INOTIFY_RM_WATCH: return sys_inotify_rm_watch((int)arg1, (int)arg2);
+        case SYS_FANOTIFY_INIT: return sys_fanotify_init(arg1, arg2);
+        case SYS_FANOTIFY_MARK: return sys_fanotify_mark((int)arg1, arg2, ((uint64_t)arg3 | ((uint64_t)arg4 << 32)), (int)arg5, (const char *)arg6);
         case SYS_TIMER_CREATE: return sys_timer_create((int)arg1, (void *)arg2, (void *)arg3);
         case SYS_TIMER_SETTIME: return sys_timer_settime((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
         case SYS_TIMER_GETTIME: return sys_timer_gettime((int)arg1, (void *)arg2);

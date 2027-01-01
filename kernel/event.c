@@ -198,7 +198,7 @@ void event_close_obj(void *obj, int type)
     if (type == EVENT_TYPE_MQ) {
         posix_mq_close_handle(obj);
     } else if (type == EVENT_TYPE_EVENTFD || type == EVENT_TYPE_TIMERFD ||
-        type == EVENT_TYPE_SIGNALFD || type == EVENT_TYPE_EPOLL || type == EVENT_TYPE_INOTIFY) {
+        type == EVENT_TYPE_SIGNALFD || type == EVENT_TYPE_EPOLL || type == EVENT_TYPE_INOTIFY || type == EVENT_TYPE_FANOTIFY) {
         if (type == EVENT_TYPE_EPOLL) {
             epoll_obj_t *e = (epoll_obj_t *)obj;
             list_head_t *p, *n;
