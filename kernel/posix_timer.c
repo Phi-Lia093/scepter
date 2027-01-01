@@ -18,6 +18,7 @@ typedef struct posix_timer {
     int used;
     int id;
     uint32_t owner_tgid;
+    uint32_t owner_tid;
     int clockid;
     int notify;
     int signo;
@@ -29,12 +30,30 @@ typedef struct posix_timer {
 static posix_timer_t timers[MAX_POSIX_TIMERS];
 static int next_timer_id = 1;
 
-static uint64_t timer_now(int clockid)
+static uint64_t timer_now(const posix_timer_t *t)
 {
-    if (clockid == 1) return clock_monotonic_ns();
-    uint64_t ns = 0;
-    (void)clock_get_ns(0, &ns);
-    return ns;
+    if (t->clockid == 1) return clock_monotonic_ns();
+    if (t->clockid == 0) {
+        uint64_t ns = 0;
+        (void)clock_get_ns(0, &ns);
+        return ns;
+    }
+    /* CLOCK_PROCESS_CPUTIME_ID(2) / CLOCK_THREAD_CPUTIME_ID(3): account CPU
+     * time in 10 ms scheduler ticks. */
+    uint64_t ticks = 0;
+    if (t->clockid == 3) {
+        task_struct_t *o = find_task_by_pid(t->owner_tid);
+        if (o) ticks = (uint64_t)o->uticks + o->sticks;
+    } else {
+        extern list_head_t *task_list_head(void);
+        list_head_t *tl = task_list_head(), *p;
+        list_for_each(p, tl) {
+            task_struct_t *u = list_entry(p, task_struct_t, task_list);
+            if (u->pid != 0 && u->tgid == t->owner_tgid)
+                ticks += (uint64_t)u->uticks + u->sticks;
+        }
+    }
+    return ticks * 10000000ULL;
 }
 
 static posix_timer_t *find_timer(int id)
@@ -51,7 +70,7 @@ static int read_itimer_ts(void *ptr, int32_t *sec, int32_t *nsec)
 
 int sys_timer_create(int clockid, void *sigevent, void *utimerid)
 {
-    if (clockid != 0 && clockid != 1) return -EINVAL;
+    if (clockid < 0 || clockid > 3) return -EINVAL;
     if (!utimerid || !valid_user_pointer(utimerid, 4)) return -EFAULT;
     int32_t ev[4];
     memset(ev, 0, sizeof(ev));
@@ -67,6 +86,7 @@ int sys_timer_create(int clockid, void *sigevent, void *utimerid)
     t->used = 1; t->id = next_timer_id++;
     if (next_timer_id <= 0) next_timer_id = 1;
     t->owner_tgid = current->tgid ? current->tgid : current->pid;
+    t->owner_tid = current->pid;
     t->clockid = clockid; t->notify = notify; t->signo = signo;
     if (copy_to_user(utimerid, &t->id, 4) < 0) { t->used = 0; return -EFAULT; }
     return 0;
@@ -93,7 +113,7 @@ int sys_timer_settime(int timerid, int flags, void *unew, void *uold)
     if (ni_s < 0 || ni_n < 0 || ni_n >= 1000000000 || nv_s < 0 || nv_n < 0 || nv_n >= 1000000000)
         return -EINVAL;
     if (uold) {
-        uint64_t now = timer_now(t->clockid);
+        uint64_t now = timer_now(t);
         int32_t oi_s = (int32_t)(t->interval / 1000000000ULL);
         int32_t oi_n = (int32_t)(t->interval % 1000000000ULL);
         uint64_t rem = t->next > now ? t->next - now : 0;
@@ -104,7 +124,7 @@ int sys_timer_settime(int timerid, int flags, void *unew, void *uold)
     }
     t->interval = (uint64_t)ni_s * 1000000000ULL + (uint64_t)ni_n;
     uint64_t val = (uint64_t)nv_s * 1000000000ULL + (uint64_t)nv_n;
-    t->next = val ? (((flags & 0x01) ? val : timer_now(t->clockid) + val)) : 0;
+    t->next = val ? (((flags & 0x01) ? val : timer_now(t) + val)) : 0;
     t->overrun = 0;
     return 0;
 }
@@ -114,7 +134,7 @@ int sys_timer_gettime(int timerid, void *uval)
     posix_timer_t *t = find_timer(timerid);
     if (!t) return -EINVAL;
     if (!uval) return -EFAULT;
-    uint64_t now = timer_now(t->clockid);
+    uint64_t now = timer_now(t);
     uint64_t rem = t->next > now ? t->next - now : 0;
     int32_t is[2] = { (int32_t)(t->interval / 1000000000ULL), (int32_t)(t->interval % 1000000000ULL) };
     int32_t val[2] = { (int32_t)(rem / 1000000000ULL), (int32_t)(rem % 1000000000ULL) };
@@ -142,7 +162,7 @@ void posix_timer_tick(void)
     for (int i = 0; i < MAX_POSIX_TIMERS; i++) {
         posix_timer_t *t = &timers[i];
         if (!t->used || !t->next) continue;
-        uint64_t now = timer_now(t->clockid);
+        uint64_t now = timer_now(t);
         if (now < t->next) continue;
         if (t->notify == SIGEV_SIGNAL)
             (void)send_signal(t->owner_tgid, t->signo);

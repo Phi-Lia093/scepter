@@ -110,4 +110,4 @@ script; commit and push.
 
 - **Signals (in progress):** queued siginfo payload support added for `rt_sigqueueinfo`/`rt_tgsigqueueinfo`; do_signal/sigtimedwait/signalfd consume the queued record. NSIG=65/64-signal numbers and 64-bit masks are now implemented; multiple queued real-time instances now work (bounded per-task queue); per-UID RLIMIT_SIGPENDING queue accounting is enforced and sigqueueinfo validates ownership/si_code; remaining signalfd/signal edge semantics are still pending (signalfd_siginfo field mapping added).
 
-- **Time and timers (in progress):** adjtimex query and basic ADJ_OFFSET support added; TIMER_ABSTIME/TFD_TIMER_ABSTIME support added; remaining NTP discipline/PLL/frequency/status controls and POSIX timer edge semantics are pending.
+- **Time and timers (in progress):** adjtimex query and basic ADJ_OFFSET support added; TIMER_ABSTIME/TFD_TIMER_ABSTIME support added; CLOCK_PROCESS/THREAD_CPUTIME_ID POSIX timers added; remaining NTP discipline/PLL/frequency/status controls and POSIX timer edge semantics are pending.
