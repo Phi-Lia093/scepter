@@ -217,10 +217,23 @@ int sys_semop(int id, void *usops, unsigned nsops) {
         return 0;
     }
 }
+static void sem_clear_undo(int semid, int semnum)
+{
+    extern list_head_t *task_list_head(void);
+    list_head_t *pos;
+    list_for_each(pos, task_list_head()) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        for (int i=0;i<4;i++) if (t->sem_undo[i].used && t->sem_undo[i].semid==semid) {
+            if (semnum < 0) memset(&t->sem_undo[i],0,sizeof(t->sem_undo[i]));
+            else if (semnum >= 0 && semnum < 16) t->sem_undo[i].adj[semnum] = 0;
+        }
+    }
+}
+
 int sys_semctl(int id, int semnum, int cmd, unsigned long arg) {
     int c = cmd & ~0x100;
     vsem_t *s=find_sem(id); if(!s)return -EINVAL;
-    if(c==IPC_RMID){ if(current->euid!=0&&current->uid!=(uint32_t)s->uid&&current->euid!=(uint32_t)s->uid)return -EPERM; memset(s,0,sizeof(*s));wake_up(&select_wq);return 0; }
+    if(c==IPC_RMID){ if(current->euid!=0&&current->uid!=(uint32_t)s->uid&&current->euid!=(uint32_t)s->uid)return -EPERM; sem_clear_undo(s->id,-1); memset(s,0,sizeof(*s));wake_up(&select_wq);return 0; }
     if(c==12 || c==11 || c==13 || c==14 || c==15){ if(!vsem_perm(s,4))return -EACCES; }
     if(c==16 || c==17){ if(!vsem_perm(s,2))return -EACCES; }
     if(c==11){ if(semnum<0||semnum>=s->nsems)return -EINVAL; return current->pid; }
@@ -232,11 +245,12 @@ int sys_semctl(int id, int semnum, int cmd, unsigned long arg) {
         return 0;
     }
     if(c==14||c==15) return 0;
-    if(c==16){if(semnum<0||semnum>=s->nsems)return -EINVAL;s->val[semnum]=(int)arg;s->otime=sysv_now();wake_up(&select_wq);return 0;}
+    if(c==16){if(semnum<0||semnum>=s->nsems)return -EINVAL;s->val[semnum]=(int)arg;sem_clear_undo(s->id,semnum);s->otime=sysv_now();wake_up(&select_wq);return 0;}
     if(c==17){
         if(semnum!=0) return -EINVAL;
         if(!arg||!valid_user_pointer((void*)arg,s->nsems*sizeof(int)))return -EFAULT;
         for(int i=0;i<s->nsems;i++){ int v; if(copy_from_user(&v,(int*)arg+i,sizeof(int))<0)return -EFAULT; s->val[i]=v; }
+        sem_clear_undo(s->id,-1);
         s->otime=sysv_now();wake_up(&select_wq); return 0;
     }
     return 0;
