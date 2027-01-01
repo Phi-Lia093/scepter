@@ -51,6 +51,7 @@ void hpet_sched_timer_disable(void);
 #define KERNEL_CLOCK_REALTIME           0
 #define KERNEL_CLOCK_MONOTONIC          1
 #define KERNEL_CLOCK_PROCESS_CPUTIME_ID 2
+#define KERNEL_CLOCK_THREAD_CPUTIME_ID 3
 
 /* Detect/calibrate the clocksource.  Call after the timer interrupt and ACPI
  * are initialized. */

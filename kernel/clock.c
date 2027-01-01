@@ -343,13 +343,31 @@ int clock_get_ns(int clockid, uint64_t *ns)
     case KERNEL_CLOCK_MONOTONIC:
         *ns = clock_monotonic_ns();
         return 0;
-    case KERNEL_CLOCK_PROCESS_CPUTIME_ID:
-        if (current)
-            *ns = (uint64_t)(current->uticks + current->sticks) *
-                  1000000000ULL / timer_get_hz();
-        else
-            *ns = 0;
+    case KERNEL_CLOCK_PROCESS_CPUTIME_ID: {
+        uint64_t ticks = 0;
+        if (current) {
+            extern list_head_t *task_list_head(void);
+            list_head_t *pos;
+            list_for_each(pos, task_list_head()) {
+                task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+                if (t->pid != 0 && t->tgid == current->tgid)
+                    ticks += (uint64_t)t->uticks + t->sticks;
+            }
+        }
+        *ns = ticks * 1000000000ULL / timer_get_hz();
         return 0;
+    }
+    case KERNEL_CLOCK_THREAD_CPUTIME_ID:
+        *ns = current ? (uint64_t)(current->uticks + current->sticks) *
+                            1000000000ULL / timer_get_hz() : 0;
+        return 0;
+    case 4: /* CLOCK_MONOTONIC_RAW */
+    case 7: /* CLOCK_BOOTTIME */
+        *ns = clock_monotonic_ns(); return 0;
+    case 5: /* CLOCK_REALTIME_COARSE */
+        *ns = clock_realtime_ns(); return 0;
+    case 6: /* CLOCK_MONOTONIC_COARSE */
+        *ns = clock_monotonic_ns(); return 0;
     default:
         return -EINVAL;
     }

@@ -1629,8 +1629,12 @@ static int clock_getres_core(int clockid, timespec_t *ts)
             return 0;
         }
         case CLOCK_PROCESS_CPUTIME_ID:
+        case 3:
             /* CPU-time accounting is driven by the scheduler tick. */
             *ts = (timespec_t){ 0, 1000000000 / (int32_t)timer_get_hz() };
+            return 0;
+        case 4: case 5: case 6: case 7:
+            *ts = (timespec_t){ 0, 1000000 };
             return 0;
         default:
             return -EINVAL;
