@@ -867,6 +867,15 @@ int mmu_copy_user(struct task_struct *parent, struct task_struct *child)
                 return -1;
             continue;
         }
+        if (vma && vma->vm_shared && !vma->vm_file && !(vma->vm_flags & VM_IO)) {
+            /* MAP_SHARED|MAP_ANONYMOUS mappings share present pages across
+             * fork; page references keep the physical page alive until both
+             * mappings are gone. */
+            if (mmu_map_user(child, vaddr, phys, flags) < 0)
+                return -1;
+            page_ref_inc(phys);
+            continue;
+        }
         if (!vma || (vma->vm_flags & VM_IO) || vma->vm_shared) {
             uint64_t child_phys = page_alloc_user_page();
             void *old_map, *new_map;
