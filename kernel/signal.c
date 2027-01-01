@@ -277,17 +277,14 @@ int signal_dequeue_siginfo(task_struct_t *task, int sig, struct linux_siginfo *o
     }
     return 0;
 }
-static void signal_queue_info(task_struct_t *task, int sig,
-                              const struct linux_siginfo *info)
+static int signal_queue_info(task_struct_t *task, int sig,
+                             const struct linux_siginfo *info)
 {
-    /* Standard signals coalesce.  Real-time signals queue multiple records,
-     * up to a bounded per-task queue (Linux SIGQUEUE_MAX/RLIMIT_SIGPENDING
-     * accounting is still approximate). */
     if (sig < SIGRTMIN && (task->pending & SIG_BIT(sig)))
-        return;
+        return 0;
     struct linux_siginfo def;
     if (!info) {
-        if (sig < SIGRTMIN) return;
+        if (sig < SIGRTMIN) return 0;
         memset(&def, 0, sizeof(def));
         def.si_signo = sig;
         def.si_code = 0;
@@ -296,14 +293,17 @@ static void signal_queue_info(task_struct_t *task, int sig,
     int queued = 0;
     list_head_t *qp;
     list_for_each(qp, &task->sigqueue) queued++;
-    if (queued >= 64) return;
+    uint32_t lim = task->rlimit_cur[RLIMIT_SIGPENDING];
+    if (lim != RLIM_INFINITY && (uint32_t)queued >= lim)
+        return -EAGAIN;
     sigqueue_node_t *n = (sigqueue_node_t *)kalloc(sizeof(*n));
-    if (!n) return;
+    if (!n) return -ENOMEM;
     memset(n, 0, sizeof(*n));
     n->info = *info;
     n->info.si_signo = sig;
     INIT_LIST_HEAD(&n->node);
     list_add_tail(&n->node, &task->sigqueue);
+    return 0;
 }
 
 /**
@@ -313,11 +313,11 @@ static void signal_queue_info(task_struct_t *task, int sig,
 int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
 {
     if (signum < 1 || signum >= NSIG)
-        return -1;
+        return -EINVAL;
 
     task_struct_t *task = find_task_by_pid(pid);
     if (!task || task->state == TASK_ZOMBIE || !task->sighand)
-        return -1;
+        return -ESRCH;
 
     /* Discard signals that are ignored by disposition.  Still wake blocked
      * waiters so wait4() can re-scan for a zombie child. */
@@ -330,7 +330,9 @@ int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
         return 0;
     }
 
-    signal_queue_info(task, signum, info);
+    int qr = signal_queue_info(task, signum, info);
+    if (qr < 0)
+        return qr;
     task->pending |= SIG_BIT(signum);
     wake_up(&timer_wq);
 

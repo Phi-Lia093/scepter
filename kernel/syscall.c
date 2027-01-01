@@ -2724,7 +2724,7 @@ int sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void *uinfo)
     memset(&info, 0, sizeof(info));
     if (uinfo && copy_from_user(&info, uinfo, sizeof(info)) < 0) return -EFAULT;
     info.si_signo = sig;
-    return send_signal_info((uint32_t)tid, sig, &info) < 0 ? -ESRCH : 0;
+    return send_signal_info((uint32_t)tid, sig, &info);
 }
 
 int sys_set_tid_address(void *cleartid_ptr)
@@ -4321,7 +4321,7 @@ static int sys_rt_sigqueueinfo_legacy(int pid, int sig, void *uinfo)
     memset(&info, 0, sizeof(info));
     if (uinfo && copy_from_user(&info, uinfo, sizeof(info)) < 0) return -EFAULT;
     info.si_signo = sig;
-    return send_signal_info((uint32_t)pid, sig, &info) < 0 ? -ESRCH : 0;
+    return send_signal_info((uint32_t)pid, sig, &info);
 }
 
 static int sys_sched_setscheduler_legacy(int pid, int policy, void *uparam)
