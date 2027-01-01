@@ -114,6 +114,15 @@ int sys_fanotify_init(unsigned flags, unsigned event_f_flags) {
     if(fd<0){kfree(o);return fd;} return fd;
 }
 int sys_fanotify_mark(int fd,unsigned flags,uint64_t mask,int dirfd,const char *path) {
-    (void)flags;(void)mask;(void)dirfd;(void)path;
-    int type=0; void *o=fs_get_event_object(fd,&type); if(!o||type!=EVENT_TYPE_FANOTIFY)return -EINVAL; return 0;
+    (void)flags;(void)dirfd;
+    int type=0; inotify_obj_t *o=(inotify_obj_t*)fs_get_event_object(fd,&type);
+    if(!o||type!=EVENT_TYPE_FANOTIFY)return -EINVAL;
+    if(!path)return 0;
+    char kp[IN_PATH_MAX]; int r=copy_in_path(path,kp,sizeof(kp)); if(r<0)return r;
+    for(int i=0;i<IN_MAX_WATCH;i++) if(watches[i].used&&watches[i].owner==o&&!strcmp(watches[i].path,kp)){ watches[i].mask=(uint32_t)mask; return 0; }
+    for(int i=0;i<IN_MAX_WATCH;i++) if(!watches[i].used){
+        watches[i].used=1; watches[i].owner=o; watches[i].wd=o->next_wd++; watches[i].mask=(uint32_t)mask;
+        strncpy(watches[i].path,kp,IN_PATH_MAX-1); return 0;
+    }
+    return -ENOSPC;
 }
