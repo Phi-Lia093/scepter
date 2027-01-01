@@ -6,6 +6,7 @@
 #include "kernel/process.h"
 #include "kernel/pidns.h"
 #include "kernel/cgroup.h"
+#include "kernel/userns.h"
 #include "kernel/tls.h"
 #include "kernel/fpu.h"
 #include "cpu.h"
@@ -53,7 +54,7 @@ static void ensure_root_namespaces(void)
     root_ipc_ns = next_ns_id++;
     root_pid_ns = pidns_root_id();
     root_net_ns = next_ns_id++;
-    root_user_ns = next_ns_id++;
+    root_user_ns = userns_root_id();
     root_cgroup_ns = cgroup_ns_root_id();
     root_uts = (uts_namespace_t *)kalloc(sizeof(uts_namespace_t));
     if (root_uts) {
@@ -151,7 +152,7 @@ void ns_unshare_task(task_struct_t *task, uint32_t flags)
     if (mask & CLONE_NEWNS) ns->mnt_ns = fs_mntns_create(old->mnt_ns);
     if (mask & CLONE_NEWPID) ns->pid_ns = pidns_create(old->pid_ns);
     if (mask & CLONE_NEWNET) ns->net_ns = next_ns_id++;
-    if (mask & CLONE_NEWUSER) ns->user_ns = next_ns_id++;
+    if (mask & CLONE_NEWUSER) ns->user_ns = userns_create(old->user_ns, current ? current->uid : 0, current ? current->gid : 0);
     if (mask & CLONE_NEWCGROUP) ns->cgroup_ns = cgroup_ns_create(old->cgroup_ns, current ? current->cgroup_id : cgroup_root_id());
     old->refcount--;
     if (old->refcount == 0)

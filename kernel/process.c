@@ -7,6 +7,7 @@
 #include "kernel/ptrace.h"
 #include "kernel/pidns.h"
 #include "kernel/cgroup.h"
+#include "kernel/userns.h"
 #include "kernel/syscall.h"
 #include "kernel/sched.h"
 #include "kernel/exec.h"
@@ -313,6 +314,8 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
     child->cap_eff[0] = parent->cap_eff[0]; child->cap_eff[1] = parent->cap_eff[1];
     child->cap_prm[0] = parent->cap_prm[0]; child->cap_prm[1] = parent->cap_prm[1];
     child->cap_inh[0] = parent->cap_inh[0]; child->cap_inh[1] = parent->cap_inh[1];
+    if (flags & CLONE_NEWUSER)
+        userns_grant_new_ns_caps(child);
     memcpy(child->rlimit_cur, parent->rlimit_cur, sizeof(child->rlimit_cur));
     memcpy(child->rlimit_max, parent->rlimit_max, sizeof(child->rlimit_max));
     child->cleartid = 0;
@@ -537,6 +540,8 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     child->cap_eff[0] = parent->cap_eff[0]; child->cap_eff[1] = parent->cap_eff[1];
     child->cap_prm[0] = parent->cap_prm[0]; child->cap_prm[1] = parent->cap_prm[1];
     child->cap_inh[0] = parent->cap_inh[0]; child->cap_inh[1] = parent->cap_inh[1];
+    if (flags & CLONE_NEWUSER)
+        userns_grant_new_ns_caps(child);
     memcpy(child->rlimit_cur, parent->rlimit_cur, sizeof(child->rlimit_cur));
     memcpy(child->rlimit_max, parent->rlimit_max, sizeof(child->rlimit_max));
     memcpy(child->tls, parent->tls, sizeof(child->tls));
@@ -1682,10 +1687,10 @@ int process_group_in_session(int pgid, int sid)
  * User / group ids
  * ============================================================================ */
 
-int sys_getuid(void)  { return (int)current->uid; }
-int sys_geteuid(void) { return (int)current->euid; }
-int sys_getgid(void)  { return (int)current->gid; }
-int sys_getegid(void) { return (int)current->egid; }
+int sys_getuid(void)  { return (int)userns_uid_out(current->ns->user_ns, current->uid); }
+int sys_geteuid(void) { return (int)userns_uid_out(current->ns->user_ns, current->euid); }
+int sys_getgid(void)  { return (int)userns_gid_out(current->ns->user_ns, current->gid); }
+int sys_getegid(void) { return (int)userns_gid_out(current->ns->user_ns, current->egid); }
 
 /**
  * sys_setuid - POSIX setuid(2).
@@ -1697,6 +1702,10 @@ int sys_setuid(uint32_t uid)
     task_struct_t *task = current;
     if (uid > 0xFFFFu)
         return -EINVAL;
+    uint32_t kuid = userns_uid_in(task->ns->user_ns, uid);
+    if (kuid == 65534u && uid != 65534u)
+        return -EINVAL;
+    uid = kuid;
     if (task->euid == 0) {
         task->uid = task->euid = task->suid = uid;
         task->fsuid = uid;
@@ -1719,6 +1728,10 @@ int sys_setgid(uint32_t gid)
     task_struct_t *task = current;
     if (gid > 0xFFFFu)
         return -EINVAL;
+    uint32_t kgid = userns_gid_in(task->ns->user_ns, gid);
+    if (kgid == 65534u && gid != 65534u)
+        return -EINVAL;
+    gid = kgid;
     if (task->euid == 0) {
         task->gid = task->egid = task->sgid = gid;
         task->fsgid = gid;

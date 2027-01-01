@@ -15,6 +15,7 @@
 #include "kernel/signal.h"
 #include "kernel/ptrace.h"
 #include "kernel/nsfs.h"
+#include "kernel/userns.h"
 #include "kernel/pidns.h"
 #include "kernel/kmsg.h"
 #include "kernel/event.h"
@@ -3338,6 +3339,8 @@ int sys_unshare(uint32_t flags)
                  CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET |
                  CLONE_NEWCGROUP))
         ns_unshare_task(current, flags);
+    if (flags & CLONE_NEWUSER)
+        userns_grant_new_ns_caps(current);
     if (flags & CLONE_NEWNS)
         fs_unshare_task(current);
     return 0;

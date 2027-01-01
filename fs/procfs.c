@@ -25,6 +25,7 @@
 #include "kernel/kallsyms.h"
 #include "kernel/kmod.h"
 #include "kernel/nsfs.h"
+#include "kernel/userns.h"
 #include "mm/buddy.h"
 #include "mm/slab.h"
 #include "lib/string.h"
@@ -427,6 +428,28 @@ static int procfs_open(void *fs_private, const char *path, int flags,
         kfree(f); return -1;
     }
 
+    if (!strcmp(name, "self/uid_map") || !strcmp(name, "thread-self/uid_map") ||
+        !strcmp(name, "self/gid_map") || !strcmp(name, "thread-self/gid_map") ||
+        !strcmp(name, "self/setgroups") || !strcmp(name, "thread-self/setgroups")) {
+        int is_gid = strchr(name, 'g') != NULL;
+        int is_sg = (strlen(name) >= 9 && !strcmp(name + strlen(name) - 9, "setgroups"));
+        f->special = is_sg ? 6 : (is_gid ? 5 : 4);
+        char tmp[1024];
+        int n;
+        if (is_sg)
+            n = 0; /* generated dynamically in read */
+        else
+            n = userns_map_format(current->ns->user_ns, is_gid, tmp, sizeof(tmp));
+        if (!is_sg) {
+            f->data = (char *)kalloc((size_t)n + 1);
+            if (!f->data) { kfree(f); return -1; }
+            memcpy(f->data, tmp, (size_t)n);
+            f->data[n] = 0; f->len = (uint32_t)n;
+        }
+        *file_private = f;
+        return 0;
+    }
+
     /* Opening the directory itself. */
     if (*name == '\0') {
         *file_private = f;
@@ -481,6 +504,13 @@ static int procfs_read(void *file_private, void *buf, size_t count)
 {
     procfs_file_t *f = (procfs_file_t *)file_private;
     if (f && f->special == 3) return 0;
+    if (f && f->special == 6) {
+        const char *s = userns_setgroups_allowed(current->ns->user_ns) ? "allow\n" : "deny\n";
+        if (f->offset) return 0;
+        size_t n = strlen(s);
+        if (count < n) n = count;
+        memcpy(buf, s, n); f->offset = (uint32_t)n; return (int)n;
+    }
     if (!f || !f->data) return -1;
 
     if (f->offset >= f->len)
@@ -523,8 +553,12 @@ static int procfs_readdir(void *file_private, dirent_t *dirent)
     procfs_file_t *f = (procfs_file_t *)file_private;
     if (!f || f->data) return -1;   /* only the directory fd supports readdir */
     if (f->special == 1) {
-        if (f->dir_pos++ == 0) {
-            strcpy(dirent->name, "ns"); dirent->inode = 9001; dirent->type = DT_DIR;
+        static const char *self_names[] = { "ns", "uid_map", "gid_map", "setgroups" };
+        if (f->dir_pos < 4) {
+            strcpy(dirent->name, self_names[f->dir_pos]);
+            dirent->inode = 9001 + (uint32_t)f->dir_pos;
+            dirent->type = (f->dir_pos == 0) ? DT_DIR : DT_REG;
+            f->dir_pos++;
             return 1;
         }
         return 0;
@@ -577,6 +611,13 @@ static int procfs_stat(void *fs_private, const char *path, stat_t *st)
         st->type = DT_DIR; st->inode = 9001; st->mode = 0555;
         st->uid = 0; st->gid = 0; return 0;
     }
+    if (!strcmp(name, "self/uid_map") || !strcmp(name, "thread-self/uid_map") ||
+        !strcmp(name, "self/gid_map") || !strcmp(name, "thread-self/gid_map") ||
+        !strcmp(name, "self/setgroups") || !strcmp(name, "thread-self/setgroups")) {
+        st->type = DT_REG; st->inode = 9200; st->mode = 0644;
+        st->uid = current ? current->uid : 0;
+        st->gid = current ? current->gid : 0; return 0;
+    }
     if (!strncmp(name, "self/ns/", 8) || !strncmp(name, "thread-self/ns/", 15)) {
         const char *leaf = !strncmp(name, "self/ns/", 8) ? name + 8 : name + 15;
         for (int i = 0; i < 7; i++) {
@@ -616,6 +657,11 @@ static int procfs_fstat(void *file_private, stat_t *st)
         st->type = DT_REG; st->size = 0; st->mode = 0444; st->inode = 9100;
         st->uid = 0; st->gid = 0; return 0;
     }
+    if (f->special == 4 || f->special == 5 || f->special == 6) {
+        st->type = DT_REG; st->size = f->len; st->mode = 0644; st->inode = 9200;
+        st->uid = current ? current->uid : 0;
+        st->gid = current ? current->gid : 0; return 0;
+    }
     if (f->data) {
         st->type = DT_REG;
         st->size = f->len;
@@ -637,6 +683,20 @@ static int procfs_write(void *file_private, const void *buf, size_t count)
 {
     procfs_file_t *f = (procfs_file_t *)file_private;
     extern int acpi_proc_sleep_write(const char *buf, size_t len);
+    if (f && f->special >= 4 && f->special <= 6) {
+        if (f->special == 6) {
+            if (count >= 4 && !strncmp((const char *)buf, "deny", 4))
+                userns_setgroups_set(current->ns->user_ns, 0);
+            else if (count >= 5 && !strncmp((const char *)buf, "allow", 5))
+                userns_setgroups_set(current->ns->user_ns, 1);
+            else
+                return -EINVAL;
+            return (int)count;
+        }
+        int r = userns_map_write(current->ns->user_ns, f->special == 5,
+                                 (const char *)buf, (int)count);
+        return r;
+    }
     if (!f || f->idx != PROC_ACPI_SLEEP)
         return -1;   /* read-only */
     return acpi_proc_sleep_write((const char *)buf, count);
