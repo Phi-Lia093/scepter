@@ -2065,6 +2065,8 @@ int fs_chmod(const char *path, uint32_t mode)
         }
         mode &= 07777;
         uint32_t r = fs_drivers[mp->fs_id].ops.chmod(mp->fs_private, rel, mode);
+        if (r == 0)
+            inotify_notify(abs, IN_ATTRIB, NULL);
         if (r == 0 && current->fsuid != 0) {
             /* chmod by a non-owner is impossible; owner may clear suid/sgid
              * only - the driver stores exactly what we pass. */
@@ -2197,10 +2199,12 @@ int fs_chown(const char *path, int uid, int gid)
                 return -EPERM;           /* owner may only chgrp to own group */
         }
         int r = fs_drivers[mp->fs_id].ops.chown(mp->fs_private, rel, uid, gid);
-        if (r == 0)
+        if (r == 0) {
             /* chown clears setuid/setgid bits (no capability framework). */
             (void)fs_drivers[mp->fs_id].ops.chmod(mp->fs_private, rel,
                                                   st.mode & ~(uint32_t)(04000 | 02000));
+            inotify_notify(abs, IN_ATTRIB, NULL);
+        }
         return r;
     }
 }
