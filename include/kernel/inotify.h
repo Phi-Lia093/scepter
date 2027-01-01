@@ -1,10 +1,23 @@
 #ifndef KERNEL_INOTIFY_H
 #define KERNEL_INOTIFY_H
 #include <stdint.h>
-int sys_fanotify_init(unsigned flags, unsigned event_f_flags);
-int sys_fanotify_mark(int fd, unsigned flags, uint64_t mask, int dirfd, const char *path);
+#include <stddef.h>
+#define IN_ACCESS 0x00000001u
+#define IN_MODIFY 0x00000002u
+#define IN_ATTRIB 0x00000004u
+#define IN_CLOSE_WRITE 0x00000008u
+#define IN_CLOSE_NOWRITE 0x00000010u
+#define IN_OPEN 0x00000020u
+#define IN_CREATE 0x00000100u
+#define IN_DELETE 0x00000200u
 int sys_inotify_init(void);
 int sys_inotify_init1(int flags);
 int sys_inotify_add_watch(int fd, const char *path, uint32_t mask);
 int sys_inotify_rm_watch(int fd, int wd);
+int sys_fanotify_init(unsigned flags, unsigned event_f_flags);
+int sys_fanotify_mark(int fd, unsigned flags, uint64_t mask, int dirfd, const char *path);
+void inotify_notify(const char *path, uint32_t mask, const char *name);
+int inotify_read_obj(void *obj, void *buf, size_t count);
+int inotify_poll_obj(void *obj);
+void inotify_close_obj(void *obj);
 #endif

@@ -3,6 +3,7 @@
 #include "net/socket.h"
 #include "kernel/sched.h"
 #include "kernel/event.h"
+#include "kernel/inotify.h"
 #include "mm/slab.h"
 #include "lib/printk.h"
 #include "lib/string.h"
@@ -1199,6 +1200,7 @@ int fs_write(int fd, const void *buf, size_t count)
         n = fs_drivers[file->fs_id].ops.write(file->file_private, buf, count);
         if (n > 0) {
             file->offset += n;  /* Shared offset updated! */
+            inotify_notify(file->path, IN_MODIFY, NULL);
         }
     } else {
     }

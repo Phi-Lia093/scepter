@@ -1,6 +1,7 @@
 /* Event objects: eventfd, epoll and timerfd (Phase 3B). */
 #include "kernel/event.h"
 #include "kernel/posix_mq.h"
+#include "kernel/inotify.h"
 #include "kernel/sched.h"
 #include "fs/fs.h"
 #include "uaccess.h"
@@ -144,6 +145,15 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
         wake_up(&select_wq);
         return 8;
     }
+    if (type == EVENT_TYPE_INOTIFY) {
+        for (;;) {
+            int r = inotify_read_obj(obj, buf, count);
+            if (r != -EAGAIN) return r;
+            if (nonblock) return -EAGAIN;
+            if (current->pending) return -EINTR;
+            sleep_on(&select_wq);
+        }
+    }
     return -EINVAL;
 }
 
@@ -188,6 +198,7 @@ int event_poll_obj(void *obj, int type, int flags)
         signalfd_obj_t *sf = (signalfd_obj_t *)obj;
         return (current->pending & sf->mask) ? POLLIN : 0;
     }
+    if (type == EVENT_TYPE_INOTIFY) return inotify_poll_obj(obj);
     if (type == EVENT_TYPE_EPOLL) return 0;
     return 0;
 }
@@ -195,10 +206,14 @@ int event_poll_obj(void *obj, int type, int flags)
 void event_close_obj(void *obj, int type)
 {
     if (!obj) return;
+    if (type == EVENT_TYPE_INOTIFY) {
+        inotify_close_obj(obj);
+        return;
+    }
     if (type == EVENT_TYPE_MQ) {
         posix_mq_close_handle(obj);
     } else if (type == EVENT_TYPE_EVENTFD || type == EVENT_TYPE_TIMERFD ||
-        type == EVENT_TYPE_SIGNALFD || type == EVENT_TYPE_EPOLL || type == EVENT_TYPE_INOTIFY || type == EVENT_TYPE_FANOTIFY) {
+        type == EVENT_TYPE_SIGNALFD || type == EVENT_TYPE_EPOLL || type == EVENT_TYPE_FANOTIFY) {
         if (type == EVENT_TYPE_EPOLL) {
             epoll_obj_t *e = (epoll_obj_t *)obj;
             list_head_t *p, *n;
