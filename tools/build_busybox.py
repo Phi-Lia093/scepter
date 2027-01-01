@@ -19,6 +19,7 @@ clang/lld come from the LLVM installation used by the rest of the build.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -75,7 +76,7 @@ def _patch_deps(src: Path) -> None:
             p.write_text(patched, encoding="utf-8")
 
 
-def _write_wrapper() -> None:
+def _wrapper_text() -> str:
     if not (SYSROOT / "usr" / "lib" / "libc.a").is_file():
         raise SystemExit("[busybox] musl sysroot missing; run "
                          "python tools/build_musl.py")
@@ -103,8 +104,12 @@ def _write_wrapper() -> None:
         '-Wl,--end-group "$SYSROOT/usr/lib/crtn.o"',
         "",
     ]
+    return "\n".join(lines)
+
+
+def _write_wrapper() -> str:
+    text = _wrapper_text()
     WRAPPER.parent.mkdir(parents=True, exist_ok=True)
-    text = "\n".join(lines)
     # Only touch the wrapper when its contents change: a newer mtime would
     # make kbuild re-run commands that name it.
     try:
@@ -117,6 +122,7 @@ def _write_wrapper() -> None:
             WRAPPER.chmod(0o755)
         except OSError:
             pass
+    return text
 
 
 def _run(cmd: list[str], cwd: Path | None = None) -> None:
@@ -157,6 +163,62 @@ def shlex_quote(x: str) -> str:
     return "'" + x.replace("'", "'\\''") + "'"
 
 
+def _hash_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _hash_file(path: Path) -> str:
+    try:
+        return _hash_bytes(path.read_bytes())
+    except OSError:
+        return "missing"
+
+
+def _tree_hash(root: Path) -> str:
+    """Content hash of the vendored UAPI headers (about 5 MB, fast)."""
+    h = hashlib.sha256()
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            h.update(p.relative_to(root).as_posix().encode())
+            h.update(b"\0")
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def _fingerprint(rev: str, config_text: str, wrapper_text: str) -> str:
+    """Everything that influences the BusyBox build output.
+
+    MSYS make on Windows needs ~28 s just to walk the BusyBox tree and report
+    "up to date"; if this fingerprint matches build/busybox-stamp we skip make
+    entirely (the whole check takes well under a second)."""
+    h = hashlib.sha256()
+    h.update(b"busybox 1.36.1\n")
+    h.update(rev.encode() + b"\n")
+    h.update(_hash_bytes(config_text.encode()).encode())
+    h.update(_tree_hash(UAPI).encode())
+    h.update(_hash_file(Path(__file__)).encode())
+    for p in (SYSROOT / "usr" / "lib" / f for f in
+              ("libc.a", "libc.so", "crt1.o", "crti.o", "crtn.o",
+               "libcompiler_rt.a")):
+        try:
+            st = p.stat()
+            h.update(f"{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())
+        except OSError:
+            h.update(b"missing")
+    try:
+        st = (SYSROOT / "lib" / "ld-musl-i386.so.1").stat()
+        h.update(f"ldso:{st.st_size}:{st.st_mtime_ns}".encode())
+    except OSError:
+        h.update(b"ldso-missing")
+    h.update(wrapper_text.encode())
+    for p in (SRC / "scripts" / "Kbuild.include",
+              SRC / "scripts" / "Makefile.build",
+              SRC / ".config", SRC / "include" / "autoconf.h",
+              SRC / "include" / "applets.h"):
+        h.update(_hash_file(p).encode())
+    return h.hexdigest()
+
+
 def build() -> int:
     if not (SUBMODULE / "Makefile").is_file():
         raise SystemExit(
@@ -184,7 +246,7 @@ def build() -> int:
         marker.write_text(rev + "\n", encoding="utf-8")
 
     _patch_deps(SRC)
-    _write_wrapper()
+    wrapper_text = _write_wrapper()
 
     # Configure only when tools/busybox.config changed.  oldconfig rewrites
     # .config in its own layout, so comparing it directly with the stored
@@ -203,6 +265,20 @@ def build() -> int:
         _make(SRC, ["oldconfig"], pipe_input="yes ''")
         applied_path.write_text(cfg_text, encoding="utf-8")
 
+    stamp = ROOT / "build" / "busybox-stamp"
+    fingerprint = _fingerprint(rev, cfg_text, wrapper_text)
+    try:
+        stamp_ok = (stamp.is_file()
+                    and stamp.read_text(encoding="utf-8").strip() == fingerprint)
+    except OSError:
+        stamp_ok = False
+    if (stamp_ok and OUT.is_file() and LINKS.is_file()
+            and (SRC / "busybox").is_file()):
+        n = sum(1 for line in LINKS.read_text().splitlines() if line.strip())
+        print(f"[busybox] up to date: BusyBox 1.36.1 static musl "
+              f"({n} applets), skipping make")
+        return 0
+
     jobs = str(max(1, min(8, os.cpu_count() or 4)))
     print("[busybox] building BusyBox 1.36.1 (static, musl libc)...")
     _make(SRC, [f"-j{jobs}", "busybox", "busybox.links"])
@@ -217,6 +293,10 @@ def build() -> int:
             same = False
         if not same:
             shutil.copy2(src_file, dst_file)
+    try:
+        stamp.write_text(fingerprint + "\n", encoding="utf-8")
+    except OSError:
+        pass
     n = sum(1 for line in LINKS.read_text().splitlines() if line.strip())
     print(f"[busybox] {OUT} ({OUT.stat().st_size} bytes, {n} applet links)")
     return 0

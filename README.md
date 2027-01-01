@@ -10,8 +10,9 @@ Linux or macOS.
 
 The current ABI, CPU, boot and hardware plan is in
 [docs/roadmap.md](docs/roadmap.md).  Current implementation references:
-[driver/CPU/memory reference](docs/drivers.md) and
-[syscall reference](docs/syscalls.md).
+[driver/CPU/memory reference](docs/drivers.md),
+[syscall reference](docs/syscalls.md) and
+[Linux UAPI support on x86](docs/linux-cap.md).
 
 ## Requirements
 

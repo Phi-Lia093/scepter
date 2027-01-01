@@ -217,4 +217,4 @@ without bus-master IDE.
 | Video/console | `driver/char/vga.c`, `driver/video/`, `driver/char/tty.c`, `driver/char/serial*.c`, `lib/printk.c` |
 | Input/other char | `driver/char/kbd.c`, `driver/char/mouse.c`, `driver/char/miscdev.c`, `driver/char/random.c`, `driver/char/pcspk.c`, `kernel/kmsg.c` |
 | Network | `net/net.c`, `net/loopback.c`, `net/proto.c`, `driver/net/rtl8139.c` |
-| Syscall ABI | `kernel/syscall.c`, `include/kernel/syscall.h`, `kernel/uaccess.c`; see `docs/syscalls.md` |
+| Syscall ABI | `kernel/syscall.c`, `include/kernel/syscall.h`, `kernel/uaccess.c`; see `docs/syscalls.md` and `docs/linux-cap.md` |

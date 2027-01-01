@@ -107,6 +107,9 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
 
 ## Unsupported interfaces
 
+See [linux-cap.md](linux-cap.md) for the x86 UAPI support audit (what the
+vendored Linux headers promise versus what this kernel implements).
+
 No socket/socketcall ABI, `futex`, System V IPC, POSIX message queues, AIO,
 `epoll`/`eventfd`/`timerfd`/`signalfd`, `inotify`/`fanotify`, `openat2`,
 `seccomp`, `bpf`, `keyctl`, `arch_prctl`, or full thread-group support is

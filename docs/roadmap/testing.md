@@ -304,3 +304,19 @@ they are now written only when contents change and the applied config is
 remembered in `.scepter-config-applied`.  A second `scepter.py build` only
 prints `make: 'busybox.links' is up to date.` and `build_busybox.py` output
 shrinks from compile noise to two lines.
+
+Build speed / Linux UAPI audit (2027-01-01): `build_busybox.py` now short-circuits
+before starting MSYS make when a content fingerprint (submodule rev, config,
+UAPI headers, musl sysroot libs, wrapper, patched kbuild files, script itself,
+outputs) matches `build/busybox-stamp`.  Measured: an up-to-date
+`python tools/build_busybox.py` fell from ~28 s to 0.14 s ("[busybox] up to
+date: ... skipping make"), and an incremental `python tools/scepter.py build`
+fell from ~33 s to 1.5 s.  Created `docs/linux-cap.md`: an x86/i386-only Linux
+UAPI capability audit derived from `asm/unistd_32.h` versus
+`include/kernel/syscall.h`/`kernel/syscall.c`: 442 i386 syscall names, 178
+dispatched (one ENOSYS stub: clock_nanosleep_time64), 264 without handlers;
+tables cover process/signals/time/memory/files/network/IPC/scheduling/modules,
+x86-specific ABI (int 0x80 only, no vDSO/vsyscall/x86-64/x32, TLS via
+set/get_thread_area, auxv pairs), ioctl and /proc/UAPI surfaces, plus
+appendices with the full supported and missing syscall lists.  README,
+docs/syscalls.md and docs/drivers.md link to it.
