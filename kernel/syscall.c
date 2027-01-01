@@ -4092,6 +4092,21 @@ static int sys_mremap_legacy(uint32_t old_addr, uint32_t old_size,
             return -ENOMEM;
         return (int)old_addr;
     }
+    if (!use_fixed && (old_size & 0xFFFu) == 0 && (new_size & 0xFFFu) == 0) {
+        uint32_t new_end = old_addr + new_size;
+        if (new_end > old_addr) {
+            int free_tail = 1;
+            for (uint32_t p = old_end; p < new_end; p += 4096) {
+                if (vma_find(current, p)) { free_tail = 0; break; }
+            }
+            if (free_tail) {
+                int tail = sys_mmap(old_end, new_size - old_size, 3,
+                                    LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS |
+                                    LINUX_MAP_FIXED, -1, 0);
+                if (tail >= 0) return (int)old_addr;
+            }
+        }
+    }
     if (!(flags & 1)) return -ENOMEM;
     int map_flags = LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS;
     if (use_fixed) map_flags |= LINUX_MAP_FIXED;
