@@ -4,7 +4,7 @@ This document explains how to write, build, load and unload Scepter kernel
 modules and how the module loader works.  Scepter currently has **no production
 driver kmods**: modules exist so kernel hackers and tests can extend or probe
 the kernel from userland.  Test modules live under `tests/` and are never
-embedded into the kernel image or a normal `scepter.py run` initramfs.
+embedded into the kernel image or a normal `make run` initramfs.
 
 ## Format
 
@@ -81,20 +81,21 @@ manually as long as it is exported in KALLSYMS.
 ### KALLSYMS
 
 The kernel exports a table of non-internal symbols generated at build time
-(`tools/gen_kallsyms.py`, from `llvm-nm` on the linked kernel) and embeds it
-in the kernel.  Interfaces:
+(`tools/gen_kallsyms.sh`, from `llvm-nm` on the bootstrap-linked kernel) and
+embeds it in the kernel.  Interfaces:
 
 - `uintptr_t kallsyms_lookup(const char *name)` — used by the loader.
 - `/proc/kallsyms` — lists `AAAAXXXX T name` for each exported symbol
   (root-only, mode 0400).  Userland test drivers (e.g. `testmod sym`) parse
   this file; there is no separate non-Linux symbol-lookup syscall.
 
-The table is rebuilt automatically after each kernel link (two-pass build in
-`tools/scepter.py build`), so modules see the current kernel symbols.
+The table is rebuilt automatically by the Makefile's two-link bootstrap
+dependency chain (`kernel.nosym.elf` -> generated source -> final kernel), so
+modules see the current kernel symbols.
 
 ## Building kmods
 
-The build system is `tools/build_kmods.py`.  It compiles every `*.c` in a
+The build step is `tools/build_kmods.sh` / `make kmods`.  It compiles every `*.c` in a
 source directory (default `tests/`) for `i386-unknown-none-elf` with the
 kernel's integer-only flags (`-march=i486 -mno-80387 -mno-mmx -mno-sse
 -mno-sse2 -mgeneral-regs-only -fno-pic -fno-pie -fno-stack-protector
@@ -102,14 +103,15 @@ kernel's integer-only flags (`-march=i486 -mno-80387 -mno-mmx -mno-sse
 `ld.lld -r` into `<name>.kmod` under `build/kmods/`.
 
 ```sh
-python tools/build_kmods.py --src tests --out build/kmods
+make kmods
+# or, with explicit overrides:
+KMOD_SRC=tests KMOD_OUT=build/kmods bash tools/build_kmods.sh
 ```
 
-`tools/mkinitramfs.py` embeds `build/kmods/*.kmod` under `/lib/modules/` when
-they exist (pass `--no-modules` to skip them).  The test matrix
-(`python tools/scepter.py matrix`) builds the modules and loads them in the
-initramfs init via `insmod=`/`rmmod=` config lines; `scepter.py run` does not
-include modules.
+`tools/build_initramfs.sh` embeds `build/kmods/*.kmod` under `/lib/modules/`
+only when passed `--with-modules`.  The normal `make initramfs` and `make run`
+paths pass `--no-modules`.  `make matrix` builds the modules and loads them in
+the initramfs init via `insmod=`/`rmmod=` config lines.
 
 ## Safety notes
 
@@ -147,7 +149,7 @@ Current kmods under `tests/`:
 Run them with:
 
 ```sh
-python tools/scepter.py matrix --timeout 25
+make matrix TIMEOUT=25
 ```
 
 which boots 128 MiB on `486`, `pentium`, `pentium3`, `qemu32` and `max` with

@@ -182,7 +182,7 @@ slots.
 
 ## 6. Build and instruction-set policy
 
-`cmake/i386-toolchain.cmake` uses:
+The kernel rules in the top-level `Makefile` use:
 
 ```
 -m32 -march=i386 -ffreestanding -fno-builtin -fno-stack-protector
@@ -202,10 +202,10 @@ that path. Generic kernel code therefore cannot emit x87, MMX, SSE or SIMD.
 The only x87 instructions allowed are the explicit state helpers in
 `kernel/fpu.c` and the presence probe in `kernel/cpu_probe.s`.
 
-`tools/scepter.py build` now requires `llvm-objdump` and runs
-`tools/check_kernel_isa.py` after the build. The check fails on x87 arithmetic
-or any XMM/YMM/MM/ST register use outside the allowed state helpers. It does
-not flag two-digit data bytes embedded in `.text`.
+`make kernel` requires `llvm-objdump` and runs `tools/check_kernel_isa.sh`
+after publishing `boot/kernel.elf`.  The check fails on x87 arithmetic or any
+XMM/YMM/MM/ST register use outside the allowed state helpers. It does not flag
+two-digit data bytes embedded in `.text`.
 
 ## 7. Verification and remaining limits
 

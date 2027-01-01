@@ -32,8 +32,8 @@ Milestone 1 is complete under its exit criteria:
   with fixed files `bcb`, `kernel.img` and `initrd.img`; there are no A/B
   slots or fallback images and a boot error is a boot failure.  `bootvol`
   lets the running system update kernel.img/bcb in place while denying
-  creation, deletion and size changes.  `tools/bootctl.py` is the host-side
-  boot manager (`--install`, `--validate`, `--show`).  Stage 2 sets VBE
+  creation, deletion and size changes.  `tools/mk_bootpart.sh` builds the
+  boot volume and `tools/validate_image.sh` validates it.  Stage 2 sets VBE
   through the real INT 10h BIOS and keeps the DISPI and text fallbacks.
 - Per-task x87/MMX/SSE/SSE2 state is saved and restored with FNSAVE/FRSTOR or
   FXSAVE/FXRSTOR (XMM and MXCSR included), including across fork, context

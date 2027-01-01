@@ -1,4 +1,4 @@
-# CMake / Ninja build tree (kernel, bootloader, userspace, serial log)
+# Make / shell build tree (kernel, bootloader, userspace, serial log)
 build/
 build-*/
 .vscode/

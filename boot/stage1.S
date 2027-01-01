@@ -9,7 +9,7 @@
  * builds a test-only stage 1 that takes the CHS path directly.
  *
  * The last 66 bytes of the sector (partition table + 0x55AA) are written
- * by tools/mkimage.py, so the code and data below must stay within 446
+ * by tools/mk_mbr.sh (via tools/mk_parts.sh), so the code and data below must stay within 446
  * bytes (the build asserts this).
  */
 .code16

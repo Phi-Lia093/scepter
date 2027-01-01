@@ -5,7 +5,7 @@
 #include <stddef.h>
 
 /* KALLSYMS interface: kernel symbol lookup by name, backed by a table
- * generated at build time (tools/gen_kallsyms.py) from exported symbols.
+ * generated at build time (tools/gen_kallsyms.sh) from exported symbols.
  * Used by the kmod loader to resolve undefined symbols. */
 uintptr_t kallsyms_lookup(const char *name);
 

@@ -156,30 +156,30 @@ Boot order with an initramfs:
    the buddy allocator (`buddy_reserved_to_free`).
 
 Without an initramfs the disk root is mounted at `/` exactly as before.
-`tools/mkinitramfs.py` builds a gzip-cpio image from `build/musl-root`;
-`python tools/scepter.py matrix` builds it, creates an 8 MiB swap-partition
-disk (`/dev/hdb1`, type 0x82, `SWAPSPACE2` signature), and boots the 128 MiB
+`tools/build_initramfs.sh` builds a gzip-cpio image from `build/musl-root`;
+`make matrix` builds it, creates an 8 MiB disk with a 2 MiB swap partition
+(`/dev/hdb1`, type 0x82, `SWAPSPACE2` signature), and boots the 128 MiB
 maximum-feature matrix for `486`, `pentium`, `pentium3`, `qemu32` and `max`
 (initramfs root → disk chroot → `swapon`/`swapoff` from the disk root).
 ## 7. Verification and limits
 
 - Memory tests are `tests/` kmods (`memsmoke`, `mmstress`) which call the
   exported buddy API through KALLSYMS; they are built by
-  `tools/build_kmods.py` and loaded only during `scepter.py matrix`. The old
+  `tools/build_kmods.sh` and loaded only during `make matrix`. The old
   in-kernel `mmtest` hook (order 0-10 split/coalesce, refcount, DMA, highmem
   kmap nesting, above-4-GiB mapping, randomized allocate/free) was removed
   from the kernel; the buddy self-test code no longer ships in the kernel.
 - `memstress` maps/touches 256 MiB and forks a 64 MiB COW region.
 - `mlocktest` verified mlock/munlock/unmapped ENOMEM/MAP_LOCKED/mlockall.
 - Swap is exercised from userland: swapon/swapoff use Linux i386 syscall
-  numbers 87/115; `scepter.py matrix` attaches a
+  numbers 87/115; `make matrix` attaches the
   2 MiB Linux-swap partition `/dev/hdb1` on a second disk and the disk
   root's rc runs `swapon`/`swapoff` (512 pages / 2 MiB), while
-  `scepter.py run` enables it from `/etc/initramfs.conf` (`swapon=/dev/hdb1`).
+  `make run` enables it from `/etc/initramfs.conf` (`swapon=/dev/hdb1`).
   The old kernel `swaptest` hook was removed from the kernel tree.
 
 Kernel modules: see [modding.md](modding.md). Test modules live under
-`tests/` and are built by `tools/build_kmods.py`; the kernel never loads
+`tests/` and are built by `tools/build_kmods.sh` (`make kmods`); the kernel never loads
 hardcoded modules.
 
 Implemented audit items (2026-12-30): gfp-style `page_alloc_gfp()` with

@@ -8,7 +8,7 @@
  * data segments.
  *
  * The boot volume is an MBR partition of type 0xDA created by
- * tools/mkimage.py.  It contains the bootfs superblock and three fixed
+ * tools/mk_bootpart.sh and placed on the disk by tools/assemble_image.sh.  It contains the bootfs superblock and three fixed
  * files: "bcb" (4 KiB Boot Control Block), "kernel.img" and "initrd.img"
  * (the gzip-cpio initramfs image extent).  There is a single kernel image
  * and no A/B slot or fallback; any failure is a boot error.  The optional
@@ -112,12 +112,6 @@ void *memcpy(void *dst, const void *src, u32 n)
     while (n--)
         *d++ = *s++;
     return dst;
-}
-
-static u32 get32(const u8 *p)
-{
-    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) |
-           ((u32)p[3] << 24);
 }
 
 static inline void outb(u16 port, u8 val)
@@ -1035,6 +1029,14 @@ static void load_initramfs_bootvol(u32 part_lba, u32 part_sectors,
     }
 }
 
+/* Clang's -m16 code generator can fold a constant address above 64 KiB into
+ * a 16-bit absolute address, dropping the segment offset.  Load the MBR via a
+ * noinline helper whose address argument stays in a 32-bit register. */
+static __attribute__((noinline)) u8 load_byte(u32 addr)
+{
+    return *(const volatile u8 *)(uintptr_t)addr;
+}
+
 /* Find the 0xDA boot volume, validate bootfs, then load the single kernel
  * image described by its bcb file.  Any error is fatal: there is no A/B
  * slot or fallback image. */
@@ -1053,13 +1055,20 @@ static void __attribute__((noreturn)) bootfs_try_boot(boot_info_t *bi)
     if (disk_read(0, 1, 0x1000, 0))
         fatal("boot failure: cannot read MBR");
     mbr = (const u8 *)BOUNCE_ADDR;
-    if (mbr[510] != 0x55 || mbr[511] != 0xAA)
+    if (load_byte((u32)(uintptr_t)(mbr + 510)) != 0x55 ||
+        load_byte((u32)(uintptr_t)(mbr + 511)) != 0xAA)
         fatal("boot failure: invalid MBR signature");
     for (i = 0; i < 4; i++) {
         const u8 *pe = mbr + 446 + i * 16;
-        if (pe[4] == 0xDA) {
-            part_lba = get32(pe + 8);
-            part_sectors = get32(pe + 12);
+        if (load_byte((u32)(uintptr_t)(pe + 4)) == 0xDA) {
+            part_lba = (u32)load_byte((u32)(uintptr_t)(pe + 8)) |
+                       ((u32)load_byte((u32)(uintptr_t)(pe + 9)) << 8) |
+                       ((u32)load_byte((u32)(uintptr_t)(pe + 10)) << 16) |
+                       ((u32)load_byte((u32)(uintptr_t)(pe + 11)) << 24);
+            part_sectors = (u32)load_byte((u32)(uintptr_t)(pe + 12)) |
+                           ((u32)load_byte((u32)(uintptr_t)(pe + 13)) << 8) |
+                           ((u32)load_byte((u32)(uintptr_t)(pe + 14)) << 16) |
+                           ((u32)load_byte((u32)(uintptr_t)(pe + 15)) << 24);
             part_num = (u32)i + 1;
             part_found = 1;
             break;

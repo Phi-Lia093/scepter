@@ -81,7 +81,7 @@ post-transition task credentials.
 
 ## Users, login, su, sudo
 
-`tools/mkusers.py` writes into the userland staging root:
+`tools/mkusers.sh` writes into the userland staging root:
 
 * `/etc/passwd` — `root` (0, gid 0), `user` (1000, gid 1000)
 * `/etc/group` — `root:0`, `wheel:10:user`, `user:1000`
@@ -90,8 +90,9 @@ post-transition task credentials.
 * `/etc/sudoers` — `root ALL=(ALL) ALL`, `%wheel ALL=(ALL) ALL`
   (mode 0440)
 
-`tools/mkimage.py` installs `/bin/su` and `/bin/sudo` with mode 04755 and
-`/init`/`/bin/*` with 0755, `/etc/shadow` 0600, `/etc/sudoers` 0440.
+`tools/mk_rootfs.sh` applies `/bin/su` and `/bin/sudo` mode 04755,
+`/init`/`/bin/*` 0755, `/etc/shadow` 0600 and `/etc/sudoers` 0440.  The ext2
+inodes are created under `fakeroot`, so populated files are root-owned.
 
 * `login` — must run as root.  Prompts for user and password on `/dev/tty`
   (echo off), verifies with `crypt(3)` against `/etc/shadow`, drops groups/

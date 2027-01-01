@@ -6,23 +6,26 @@ A two-stage boot loader written for Scepter; GRUB/multiboot is not involved.
 | --- | --- |
 | `stage1.S`, `stage1.ld` | 512-byte MBR sector. 16-bit real mode, BIOS INT 13h LBA read of stage 2, then `jmp 0000:7E00`. |
 | `stage2.S`, `stage2.ld` | 16-bit entry, A20, unreal-mode enter/leave helpers, GDT, 32-bit protected-mode `boot_jump(entry)`. |
-| `stage2.c` | FAT16 reader + ELF32 loader (`clang -m16`, 16-bit code with 32-bit C pointers). |
+| `stage2.c` | bootfs/BCB reader + ELF32/initramfs loader (`clang -m16`, 16-bit code with 32-bit C pointers). |
 
 The MBR partition table and `0x55AA` signature are written by
-`tools/mkimage.py`; the code/data in `stage1.bin` must stay within the first
-446 bytes.
+`tools/mk_mbr.sh` (called by `tools/mk_parts.sh`); the code/data in
+`stage1.bin` must stay within the first 446 bytes.
 
 ## Memory map while stage 2 runs
 
 | Address | Use |
 | --- | --- |
-| `0x05000` | scratch sector (MBR, FAT boot sector, directory sector) |
+| `0x03000` / `0x03400` | VBE controller/mode information |
+| `0x04000` | bootfs superblock |
+| `0x05000` | Boot Control Block (4 KiB) |
 | `0x06000` | `boot_info_t` hand-off area (`BOOT_INFO_ADDR`) |
 | `0x07C00` | stack top (grows down) |
 | `0x07E00` | stage 2 code/data/bss (at most 16 KiB, 32 sectors) |
-| `0x10000` | 64 KiB bounce buffer for file/directory clusters |
-| `0x20000` | cached first FAT copy (up to 64 KiB) |
+| `0x10000` | 64 KiB sector bounce buffer |
+| `0x20000` | 64 KiB file/CRC buffer |
 | `0x100000` | kernel ELF32 `PT_LOAD` segments |
+| `0x800000` | optional initramfs blob |
 
 ## Unreal mode
 
@@ -52,18 +55,24 @@ it, switches to the higher half and passes the boot info pointer (converted
 to a higher-half direct-map address) to `kernel_main()`.
 
 `boot_info_t` (see `include/bootinfo.h`) contains the BIOS drive, the 1-based
-MBR slots of the FAT boot partition and the root filesystem, the E820 map
-collected with INT 15h/EAX=E820, and the optional kernel command line read
-from `/boot/cmdline`.  Framebuffer fields exist in the protocol but are not
-filled by stage 2 yet.
+MBR slots of the bootfs boot volume and the root filesystem, the E820 map
+collected with INT 15h/EAX=E820, and the kernel command line read from the
+BCB.  VBE framebuffer fields are filled when stage 2 selects a supported
+linear framebuffer; text mode is the fallback.
 
 ## Building
 
-The loader is built by `boot/CMakeLists.txt`; use the Python driver:
+The loader is built by the top-level `Makefile`:
 
 ```text
-python tools/scepter.py build
+make bootloader       # stage1.bin + stage2.bin
+make                  # kernel, loader, userspace and scepter.img
 ```
 
 `stage1.bin` and `stage2.bin` end up in `build/boot/`.  Diagnostics from
 stage 2 go to COM1, the same UART the kernel later uses.
+
+Clang's 16-bit code generator may fold a constant address above 64 KiB into
+a 16-bit absolute address.  The MBR byte reads in `stage2.c` therefore use a
+small noinline helper so the bootfs buffer remains addressable with 32-bit
+registers.
