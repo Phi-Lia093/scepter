@@ -7,6 +7,7 @@
 #define EVENT_TYPE_EVENTFD 1
 #define EVENT_TYPE_EPOLL   2
 #define EVENT_TYPE_TIMERFD 3
+#define EVENT_TYPE_SIGNALFD 4
 
 int event_read(void *obj, int type, void *buf, size_t count, int nonblock);
 int event_write(void *obj, int type, const void *buf, size_t count, int nonblock);
@@ -24,5 +25,7 @@ int sys_epoll_pwait(int epfd, void *events, int maxevents, int timeout,
 int sys_timerfd_create(int clockid, int flags);
 int sys_timerfd_settime(int fd, int flags, void *new_value, void *old_value);
 int sys_timerfd_gettime(int fd, void *value);
+int sys_signalfd(int fd, void *mask, size_t sigsetsize);
+int sys_signalfd4(int fd, void *mask, int flags, size_t sigsetsize);
 
 #endif

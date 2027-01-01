@@ -53,10 +53,10 @@ Counts against the Linux 3.2 i386 UAPI (`asm/unistd_32.h`):
   367 effective handlers plus one ENOSYS stub**.
 - **Backend status:** the ABI surface is complete, including deprecated calls,
   but several complex subsystems are explicit `-ENOSYS` ABI placeholders
-  pending full backends: signalfd, inotify/fanotify, POSIX timers,
+  pending full backends: inotify/fanotify, POSIX timers,
   POSIX message queues, SysV IPC, AIO, keyctl/perf and ptrace.  eventfd/eventfd2,
-  epoll_create/ctl/wait/pwait/create1 and timerfd_create/settime/gettime are
-  implemented with event-object VFS hooks.
+  epoll_create/ctl/wait/pwait/create1, timerfd_create/settime/gettime and
+  signalfd/signalfd4 are implemented with event-object VFS hooks.
   Xattr/file-handle calls return `EOPNOTSUPP` because the VFS has no inode
   xattr store.  See [syscall-plan.md](syscall-plan.md) and
   [syscalls.md](syscalls.md) for the per-phase status.

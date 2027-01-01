@@ -50,6 +50,10 @@ typedef struct timerfd_obj {
     wait_queue_head_t wq;
 } timerfd_obj_t;
 
+typedef struct signalfd_obj {
+    uint32_t mask;       /* kernel mask: bit N for signal N */
+} signalfd_obj_t;
+
 static uint64_t event_now_ns(int clockid)
 {
     uint64_t ns = 0;
@@ -99,6 +103,28 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
         memcpy(buf, &v, 8);
         wake_up(&select_wq);
         return 8;
+    }
+    if (type == EVENT_TYPE_SIGNALFD) {
+        signalfd_obj_t *sf = (signalfd_obj_t *)obj;
+        if (count < 128) return -EINVAL;
+        for (;;) {
+            uint32_t avail = current->pending & sf->mask;
+            if (avail) {
+                int sig = 1;
+                while (sig < NSIG && !(avail & (1u << sig))) sig++;
+                current->pending &= ~(1u << sig);
+                unsigned char info[128];
+                memset(info, 0, sizeof(info));
+                uint32_t signo = (uint32_t)sig;
+                memcpy(info, &signo, sizeof(signo));
+                if (count > 128) memcpy((char *)buf + 128, &info[0], 0);
+                memcpy(buf, info, 128);
+                return 128;
+            }
+            if (nonblock) return -EAGAIN;
+            if (current->pending) return -EINTR;
+            sleep_on(&current->wait);
+        }
     }
     if (type == EVENT_TYPE_TIMERFD) {
         timerfd_obj_t *t = (timerfd_obj_t *)obj;
@@ -157,6 +183,10 @@ int event_poll_obj(void *obj, int type, int flags)
         if (t->next && event_now_ns(t->clockid) >= t->next) return POLLIN;
         return 0;
     }
+    if (type == EVENT_TYPE_SIGNALFD) {
+        signalfd_obj_t *sf = (signalfd_obj_t *)obj;
+        return (current->pending & sf->mask) ? POLLIN : 0;
+    }
     if (type == EVENT_TYPE_EPOLL) return 0;
     return 0;
 }
@@ -165,7 +195,7 @@ void event_close_obj(void *obj, int type)
 {
     if (!obj) return;
     if (type == EVENT_TYPE_EVENTFD || type == EVENT_TYPE_TIMERFD ||
-        type == EVENT_TYPE_EPOLL) {
+        type == EVENT_TYPE_SIGNALFD || type == EVENT_TYPE_EPOLL) {
         if (type == EVENT_TYPE_EPOLL) {
             epoll_obj_t *e = (epoll_obj_t *)obj;
             list_head_t *p, *n;
@@ -351,4 +381,41 @@ int sys_timerfd_gettime(int fd, void *uval)
     char ob[16]; memcpy(ob, &it, 8); memcpy(ob + 8, &val, 8);
     if (copy_to_user(uval, ob, 16) < 0) return -EFAULT;
     return 0;
+}
+
+
+/* ---- signalfd ------------------------------------------------------------- */
+static uint32_t signalfd_kernel_mask(uint64_t m)
+{
+    return ((uint32_t)m << 1) & 0xFFFFFFFEu;
+}
+
+int sys_signalfd4(int fd, void *umask, int flags, size_t sigsetsize)
+{
+    if (sigsetsize != 8) return -EINVAL;
+    if (!umask || !valid_user_pointer(umask, 8)) return -EFAULT;
+    uint64_t m = 0;
+    if (copy_from_user(&m, umask, 8) < 0) return -EFAULT;
+    if (flags & ~(O_NONBLOCK | O_CLOEXEC)) return -EINVAL;
+    signalfd_obj_t *sf = NULL;
+    if (fd == -1) {
+        sf = (signalfd_obj_t *)kalloc(sizeof(*sf));
+        if (!sf) return -ENOMEM;
+        sf->mask = signalfd_kernel_mask(m);
+        fd = fs_alloc_event_fd(sf, EVENT_TYPE_SIGNALFD,
+                               O_RDONLY | (flags & O_NONBLOCK ? O_NONBLOCK : 0),
+                               (flags & O_CLOEXEC) != 0);
+        if (fd < 0) { kfree(sf); return fd; }
+        return fd;
+    }
+    int type = 0;
+    sf = (signalfd_obj_t *)fs_get_event_object(fd, &type);
+    if (!sf || type != EVENT_TYPE_SIGNALFD) return -EINVAL;
+    sf->mask = signalfd_kernel_mask(m);
+    return fd;
+}
+
+int sys_signalfd(int fd, void *umask, size_t sigsetsize)
+{
+    return sys_signalfd4(fd, umask, 0, sigsetsize);
 }

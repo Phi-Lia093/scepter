@@ -5188,8 +5188,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_MQ_TIMEDRECEIVE: case SYS_MQ_NOTIFY: case SYS_MQ_GETSETATTR:
         case SYS_KEXEC_LOAD: case SYS_WAITID: case SYS_ADD_KEY: case SYS_REQUEST_KEY:
         case SYS_KEYCTL: case SYS_INOTIFY_INIT: case SYS_INOTIFY_ADD_WATCH:
-        case SYS_INOTIFY_RM_WATCH: case SYS_INOTIFY_INIT1: case SYS_SIGNALFD:
-        case SYS_SIGNALFD4:
+        case SYS_INOTIFY_RM_WATCH: case SYS_INOTIFY_INIT1:
         case SYS_PERF_EVENT_OPEN: case SYS_FANOTIFY_INIT: case SYS_FANOTIFY_MARK:
         case SYS_CLOCK_ADJTIME:
             return sys_phase3_unavailable();
@@ -5204,6 +5203,8 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_TIMERFD_CREATE: return sys_timerfd_create((int)arg1, (int)arg2);
         case SYS_TIMERFD_SETTIME: return sys_timerfd_settime((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
         case SYS_TIMERFD_GETTIME: return sys_timerfd_gettime((int)arg1, (void *)arg2);
+        case SYS_SIGNALFD: return sys_signalfd((int)arg1, (void *)arg2, (size_t)arg3);
+        case SYS_SIGNALFD4: return sys_signalfd4((int)arg1, (void *)arg2, (int)arg3, (size_t)arg4);
 
         /* ---- Phase 4 remaining legacy calls ---- */
         case SYS_USTAT: return sys_ustat_legacy(arg1, (void *)arg2);
