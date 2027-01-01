@@ -856,9 +856,27 @@ int mmu_copy_user(struct task_struct *parent, struct task_struct *child)
         uint32_t flags;
         vma_t *vma;
 
-        if (!mmu_user_lookup(parent, vaddr, &phys, &flags))
-            continue;
         vma = vma_find(parent, vaddr);
+        if (!mmu_user_lookup(parent, vaddr, &phys, &flags)) {
+            if (vma && vma->vm_shared && !vma->vm_file &&
+                !(vma->vm_flags & VM_IO)) {
+                /* Populate untouched shared-anonymous pages so both address
+                 * spaces share the same physical page after fork. */
+                uint64_t np = page_alloc_user_page();
+                if (!np) return -1;
+                void *mp = kmap_page(np);
+                if (mp) { memset(mp, 0, PAGE_SIZE); kunmap_page(mp); }
+                uint32_t pf = 0x01 | 0x04 | ((vma->vm_flags & VM_WRITE) ? 0x02 : 0);
+                if (mmu_map_user(parent, vaddr, np, pf) < 0) {
+                    page_free_phys(np);
+                    return -1;
+                }
+                if (mmu_map_user(child, vaddr, np, pf) < 0)
+                    return -1;
+                page_ref_inc(np);
+            }
+            continue;
+        }
 
         if (vma && vma->vm_shm_id) {
             /* SysV shared-memory attachments share the segment's physical
