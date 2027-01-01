@@ -18,6 +18,7 @@ struct task_struct;
 #define CLONE_PARENT      0x00008000
 #define CLONE_THREAD      0x00010000
 #define CLONE_NEWNS       0x00020000
+#define CLONE_NEWCGROUP   0x02000000
 #define CLONE_SYSVSEM     0x00040000
 #define CLONE_SETTLS      0x00080000
 #define CLONE_PARENT_SETTID 0x00100000
@@ -202,3 +203,11 @@ int sys_setgid(uint32_t gid);
 int sys_umask(uint32_t mask);
 
 #endif /* PROCESS_H */
+int sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void *info);
+
+void robust_list_walk(struct task_struct *task);
+
+int sys_futex_waitv(void *waiters, uint32_t nr, uint32_t flags, void *timeout, uint32_t clockid);
+int sys_rseq(void *rseq, uint32_t len, int flags, uint32_t sig);
+
+int sys_clone3(registers_t *regs, void *uargs, uint32_t size);

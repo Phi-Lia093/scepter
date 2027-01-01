@@ -50,10 +50,10 @@ int spawn_init(const char *path)
     /* Set task properties */
     task->ppid = 0;
     strncpy(task->name, "init", sizeof(task->name) - 1);
-    task->cwd[0] = '/';
-    task->cwd[1] = '\0';
-    task->root[0] = '/';
-    task->root[1] = '\0';
+    task->fs->cwd[0] = '/';
+    task->fs->cwd[1] = '\0';
+    task->fs->root[0] = '/';
+    task->fs->root[1] = '\0';
     
     /* Init is root and the leader of its own session + process group. */
     task->uid  = task->euid = 0;
@@ -67,7 +67,7 @@ int spawn_init(const char *path)
     task->cleartid = 0;
     task->pgid = task->pid;
     task->sid  = task->pid;
-    task->umask = 0;
+    task->fs->umask = 0;
     task->itimer_remaining = 0;
     task->itimer_interval  = 0;
     task->uticks = 0;

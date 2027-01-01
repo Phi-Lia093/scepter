@@ -46,7 +46,7 @@ wait_queue_head_t select_wq;
  *
  * resolve_path: build an absolute, normalised path from cwd + input.
  *   - If input starts with '/' use it directly.
- *   - Otherwise prepend current->cwd.
+ *   - Otherwise prepend current->fs->cwd.
  *   - Collapse "." and ".." components.
  *   - Result is written into out[0..size-1] (NUL-terminated).
  *   - Returns 0 on success, -1 if the result exceeds size.
@@ -58,7 +58,7 @@ static int resolve_path(const char *input, char *out, size_t size)
     int  tlen = 0;
 
     /* The current process's chroot root (default "/"). */
-    const char *root = current->root;
+    const char *root = current->fs->root;
     if (root[0] == '\0') root = "/";
     int rootlen = (int)strlen(root);
 
@@ -87,11 +87,11 @@ static int resolve_path(const char *input, char *out, size_t size)
         tlen = (int)strlen(tmp);
     } else {
         /* Relative – prepend cwd */
-        int cwdlen = strlen(current->cwd);
+        int cwdlen = strlen(current->fs->cwd);
         int inlen  = strlen(input);
         if (cwdlen + 1 + inlen + 1 >= MAX_PATH_LEN) return -1;
 
-        strcpy(tmp, current->cwd);
+        strcpy(tmp, current->fs->cwd);
         tlen = cwdlen;
         /* Ensure separator */
         if (tlen > 0 && tmp[tlen - 1] != '/') {
@@ -248,7 +248,7 @@ static fd_entry_t *alloc_fd_entry(open_file_t *file)
     if (current->rlimit_cur[RLIMIT_NOFILE] != RLIM_INFINITY) {
         int n = 0;
         fd_entry_t *e;
-        list_for_each_entry(e, &current->files, node) n++;
+        list_for_each_entry(e, &current->files->list, node) n++;
         if (n >= (int)current->rlimit_cur[RLIMIT_NOFILE])
             return NULL;
     }
@@ -260,7 +260,7 @@ static fd_entry_t *alloc_fd_entry(open_file_t *file)
     fde->file    = file;
     fde->cloexec = 0;
 
-    list_add_tail(&fde->node, &current->files);
+    list_add_tail(&fde->node, &current->files->list);
     return fde;
 }
 
@@ -276,7 +276,7 @@ static int alloc_fd_number(void)
 static fd_entry_t *find_fd_entry(int fd)
 {
     fd_entry_t *fde;
-    list_for_each_entry(fde, &current->files, node) {
+    list_for_each_entry(fde, &current->files->list, node) {
         if (fde->fd == fd) return fde;
     }
     return NULL;
@@ -348,7 +348,7 @@ int fs_pwrite_file(open_file_t *file, const void *buf, size_t count,
 static void free_fd_entry(int fd)
 {
     fd_entry_t *fde;
-    list_for_each_entry(fde, &current->files, node) {
+    list_for_each_entry(fde, &current->files->list, node) {
         if (fde->fd == fd) {
             list_del(&fde->node);
             kfree(fde);
@@ -833,7 +833,7 @@ int fs_unmount(const char *mount_path)
     /* Never unmount the caller's chroot root or any mount that contains it
      * (e.g. the disk root mounted at /mnt after chroot("/mnt"), or the
      * initramfs at /).  Tearing those down would destroy the live root. */
-    root = current->root;
+    root = current->fs->root;
     if (root[0] == '\0') root = "/";
     {
         size_t abslen = strlen(abs);
@@ -880,7 +880,7 @@ static int fs_open_impl(const char *path, int flags, uint32_t mode,
     if (current->rlimit_cur[RLIMIT_NOFILE] != RLIM_INFINITY) {
         int n = 0;
         fd_entry_t *e;
-        list_for_each_entry(e, &current->files, node) n++;
+        list_for_each_entry(e, &current->files->list, node) n++;
         if (n >= (int)current->rlimit_cur[RLIMIT_NOFILE])
             return -EMFILE;
     }
@@ -1045,7 +1045,7 @@ int fs_pipe(int fds[2])
     if (current->rlimit_cur[RLIMIT_NOFILE] != RLIM_INFINITY) {
         int n = 0;
         fd_entry_t *e;
-        list_for_each_entry(e, &current->files, node) n++;
+        list_for_each_entry(e, &current->files->list, node) n++;
         if (n + 1 >= (int)current->rlimit_cur[RLIMIT_NOFILE])
             return -1;
     }
@@ -1065,7 +1065,7 @@ int fs_pipe(int fds[2])
     rfde->fd      = alloc_fd_number();
     rfde->file    = rfile;
     rfde->cloexec = 0;
-    list_add_tail(&rfde->node, &current->files);
+    list_add_tail(&rfde->node, &current->files->list);
 
     /* Write end */
     open_file_t *wfile = alloc_open_file(-1, NULL, NULL, O_WRONLY);
@@ -1077,7 +1077,7 @@ int fs_pipe(int fds[2])
     wfde->fd      = alloc_fd_number();
     wfde->file    = wfile;
     wfde->cloexec = 0;
-    list_add_tail(&wfde->node, &current->files);
+    list_add_tail(&wfde->node, &current->files->list);
 
     fds[0] = rfde->fd;
     fds[1] = wfde->fd;
@@ -1292,7 +1292,7 @@ int vfs_get_mount(int index, vfs_mount_info_t *info)
 
     static const char *hd[] = { "hda", "hdb", "hdc", "hdd" };
 
-    const char *root = current->root;
+    const char *root = current->fs->root;
     size_t rootlen;
     if (root[0] == '\0') root = "/";
     rootlen = strlen(root);
@@ -1588,8 +1588,8 @@ int fs_chdir(const char *path)
     }
     /* If FS doesn't implement stat, we trust the caller */
 
-    strncpy(current->cwd, abs, MAX_PATH_LEN - 1);
-    current->cwd[MAX_PATH_LEN - 1] = '\0';
+    strncpy(current->fs->cwd, abs, MAX_PATH_LEN - 1);
+    current->fs->cwd[MAX_PATH_LEN - 1] = '\0';
     return 0;
 }
 
@@ -1598,11 +1598,11 @@ char *fs_getcwd(char *buf, size_t size)
     if (!buf || size == 0) return NULL;
 
     /* Report cwd relative to the chroot root. */
-    const char *root = current->root;
+    const char *root = current->fs->root;
     if (root[0] == '\0') root = "/";
     size_t rootlen = strlen(root);
 
-    const char *cwd = current->cwd;
+    const char *cwd = current->fs->cwd;
     if (rootlen > 1 && strncmp(cwd, root, rootlen) == 0) {
         cwd += rootlen;
         if (cwd[0] == '\0') cwd = "/";
@@ -1638,8 +1638,8 @@ int fs_chroot(const char *path)
             return -ENOTDIR;
     }
 
-    strncpy(current->root, abs, MAX_PATH_LEN - 1);
-    current->root[MAX_PATH_LEN - 1] = '\0';
+    strncpy(current->fs->root, abs, MAX_PATH_LEN - 1);
+    current->fs->root[MAX_PATH_LEN - 1] = '\0';
     return 0;
 }
 
@@ -1690,7 +1690,7 @@ int fs_dup_min(int oldfd, int minfd, int cloexec)
     if (current->rlimit_cur[RLIMIT_NOFILE] != RLIM_INFINITY) {
         int n = 0;
         fd_entry_t *e;
-        list_for_each_entry(e, &current->files, node) n++;
+        list_for_each_entry(e, &current->files->list, node) n++;
         if (n >= (int)current->rlimit_cur[RLIMIT_NOFILE])
             return -EMFILE;
     }
@@ -1701,7 +1701,7 @@ int fs_dup_min(int oldfd, int minfd, int cloexec)
     while (!found) {
         found = 1;
         list_head_t *pos;
-        list_for_each(pos, &current->files) {
+        list_for_each(pos, &current->files->list) {
             fd_entry_t *fde = list_entry(pos, fd_entry_t, node);
             if (fde->fd == newfd) {
                 newfd++;
@@ -1721,11 +1721,11 @@ int fs_dup_min(int oldfd, int minfd, int cloexec)
     old_fde->file->refcount++;
 
     /* Keep next_fd in sync so alloc_fd_entry() won't hand out the same fd. */
-    if (newfd >= current->next_fd)
-        current->next_fd = newfd + 1;
+    if (newfd >= current->files->next_fd)
+        current->files->next_fd = newfd + 1;
 
     INIT_LIST_HEAD(&new_fde->node);
-    list_add_tail(&new_fde->node, &current->files);
+    list_add_tail(&new_fde->node, &current->files->list);
     return newfd;
 }
 
@@ -1766,11 +1766,11 @@ int fs_dup2_fd(int oldfd, int newfd, int cloexec)
     old_fde->file->refcount++;
 
     /* Keep next_fd in sync. */
-    if (newfd >= current->next_fd)
-        current->next_fd = newfd + 1;
+    if (newfd >= current->files->next_fd)
+        current->files->next_fd = newfd + 1;
 
     INIT_LIST_HEAD(&new_fde->node);
-    list_add_tail(&new_fde->node, &current->files);
+    list_add_tail(&new_fde->node, &current->files->list);
     return newfd;
 }
 
@@ -1780,7 +1780,7 @@ int fs_dup2_fd(int oldfd, int newfd, int cloexec)
 void fs_close_on_exec(void)
 {
     list_head_t *pos, *tmp;
-    list_for_each_safe(pos, tmp, &current->files) {
+    list_for_each_safe(pos, tmp, &current->files->list) {
         fd_entry_t *fde = list_entry(pos, fd_entry_t, node);
         if (fde->cloexec)
             fs_close(fde->fd);
@@ -2238,8 +2238,8 @@ int fs_fchdir(int fd)
         if (resolve_path(buf, abs, sizeof(abs)) != 0)
             return -ENOENT;
 
-        strncpy(current->cwd, abs, MAX_PATH_LEN - 1);
-        current->cwd[MAX_PATH_LEN - 1] = '\0';
+        strncpy(current->fs->cwd, abs, MAX_PATH_LEN - 1);
+        current->fs->cwd[MAX_PATH_LEN - 1] = '\0';
         return 0;
     }
 
@@ -2252,7 +2252,7 @@ int fs_close_range(unsigned int first, unsigned int last)
 
     /* Collect fds first (fs_close mutates the list). */
     list_head_t *pos, *tmp;
-    list_for_each_safe(pos, tmp, &current->files) {
+    list_for_each_safe(pos, tmp, &current->files->list) {
         fd_entry_t *fde = list_entry(pos, fd_entry_t, node);
         if ((unsigned)fde->fd >= first && (unsigned)fde->fd <= last) {
             fs_close(fde->fd);

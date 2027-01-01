@@ -93,6 +93,34 @@ typedef struct mm_struct {
 #define RLIM_DEFAULT_NOFILE  1024
 #define RLIM_DEFAULT_NPROC   64
 
+typedef struct nsproxy {
+    uint32_t refcount;
+    uint32_t id;
+    char     nodename[65];
+    char     domainname[65];
+} nsproxy_t;
+
+typedef struct sighand_struct {
+    uint32_t handlers[NSIG];
+    uint32_t hmask[NSIG];
+    uint32_t hflags[NSIG];
+    uint32_t restorer[NSIG];
+    uint32_t refcount;
+} sighand_struct_t;
+
+typedef struct fs_struct {
+    char        cwd[MAX_PATH_LEN];
+    char        root[MAX_PATH_LEN];
+    uint32_t    umask;
+    uint32_t    refcount;
+} fs_struct_t;
+
+typedef struct files_struct {
+    list_head_t list;        /* fd_entry_t list (head node) */
+    int         next_fd;
+    uint32_t    refcount;
+} files_struct_t;
+
 /* =========================================================================
  * Task Structure
  * ========================================================================= */
@@ -114,7 +142,6 @@ typedef struct task_struct {
     uint32_t      fsgid;         /* filesystem group id              */
     uint32_t      ngroups;       /* number of supplementary groups   */
     uint32_t      groups[16];    /* supplementary group list         */
-    uint32_t      umask;         /* file creation mask               */
     uint32_t      personality;   /* execution domain (PER_LINUX=0)   */
     uint8_t       no_new_privs;  /* PR_SET_NO_NEW_PRIVS: no setuid on exec */
     uint8_t       dumpable;      /* PR_SET_DUMPABLE (informational)  */
@@ -132,6 +159,7 @@ typedef struct task_struct {
     list_head_t   children;      /* Head of children list */
     list_head_t   sibling;       /* Node in parent's children list */
     wait_queue_head_t wait;      /* Wait queue (for wait()/blocking) */
+    void         *wait_node;     /* stack wait_queue_t while blocked */
     
     /* ---- CPU Context (saved on context switch) ---- */
     uintptr_t kernel_esp;    /* Kernel stack pointer */
@@ -151,24 +179,23 @@ typedef struct task_struct {
     uintptr_t kernel_stack_guard; /* Unmapped page just below kernel_stack */
     
     /* ---- File System ---- */
-    list_head_t   files;
-    int           next_fd;
-    char          cwd[MAX_PATH_LEN];
-    char          root[MAX_PATH_LEN];   /* chroot() root dir (default "/") */
+    files_struct_t *files;      /* shared by CLONE_FILES threads */
+    fs_struct_t    *fs;         /* cwd/root/umask shared by CLONE_FS */
     
     /* ---- Exit Status ---- */
     int           exit_code;
     int           thread_reap;      /* non-leader zombie ready for cleanup */
     uintptr_t     robust_list;      /* set_robust_list() head */
     size_t        robust_len;
+    uintptr_t     rseq_ptr;         /* registered rseq area (0 = none) */
+    uint32_t      rseq_len;
+    uintptr_t     futex_wait_addr;  /* current futex address while blocked */
 
     /* ---- Signals ---- */
     uint32_t      pending;            /* pending signal mask (bit i = signal i) */
     uint32_t      blocked;            /* blocked signal mask                    */
-    uint32_t      sig_handlers[NSIG]; /* user handler / SIG_DFL / SIG_IGN       */
-    uint32_t      sig_hmask[NSIG];    /* extra signals blocked during handler   */
-    uint32_t      sig_hflags[NSIG];   /* SA_* flags for each signal             */
-    uint32_t      sig_restorer[NSIG]; /* Linux SA_RESTORER trampoline           */
+    sighand_struct_t *sighand;   /* shared signal dispositions (CLONE_SIGHAND) */
+    nsproxy_t      *ns;         /* UTS/IPC/net/pid namespace identity */
     uint32_t      altstack_sp;        /* sigaltstack base (0 = disabled)        */
     uint32_t      altstack_size;      /* sigaltstack size                       */
     uint32_t      sigsuspend_saved_mask; /* mask to restore after sigsuspend    */
@@ -253,6 +280,21 @@ task_struct_t *alloc_task(void);
  */
 void free_task(task_struct_t *task);
 void mm_get_task(task_struct_t *task);
+files_struct_t *files_struct_alloc(void);
+void files_struct_get(files_struct_t *fs);
+void files_put_task(task_struct_t *task);
+void files_unshare_task(task_struct_t *task);
+fs_struct_t *fs_struct_alloc(void);
+void fs_struct_get(fs_struct_t *fs);
+void fs_put_task(task_struct_t *task);
+sighand_struct_t *sighand_alloc(void);
+void sighand_put_task(task_struct_t *task);
+nsproxy_t *nsproxy_alloc(void);
+void nsproxy_get(nsproxy_t *ns);
+void ns_put_task(task_struct_t *task);
+void ns_unshare_task(task_struct_t *task, int new_namespace);
+void sighand_unshare_task(task_struct_t *task);
+void fs_unshare_task(task_struct_t *task);
 void mm_put_task(task_struct_t *task);
 
 /**

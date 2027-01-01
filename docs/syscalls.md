@@ -50,21 +50,27 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
   path. `fork`/`vfork` children get their own tgid; threads share the leader
   tgid. `exit` ends the calling thread, `exit_group` ends the group; `gettid`
   returns the per-thread tid and `getpid` returns the tgid. `tkill` targets a
-  tid and `tgkill` verifies the tgid. Namespace clone flags, CLONE_FILES/
-  CLONE_FS sharing (currently copied), shared sighand changes, robust-list
-  kernel walking and clone3 are not implemented.
-- **Thread synchronization:** `futex` implements WAIT/WAKE and
-  WAIT_BITSET/WAKE_BITSET with private/realtime flag bits and relative WAIT
-  timeout; all waiters share one queue and recheck the user word. PI/requeue/
-  wake-op futexes and futex_waitv are absent. `set_tid_address` records a
-  clear-tid pointer; `set_robust_list`/`get_robust_list` store/return the
-  pointer but do not walk the list in-kernel. Single-CPU
-  `sched_setaffinity`/`sched_getaffinity` accept/write CPU 0.
+  tid and `tgkill` verifies the tgid. CLONE_FILES/CLONE_FS/CLONE_SIGHAND use
+  reference-counted shared fd/cwd/sighand objects when set; `clone3`435 and
+  `unshare`310 are implemented.  Namespace UTS identity is private per
+  namespace and CLONE_NEWNS gives a private fs_struct; NEWNET/IPC/PID/USER/
+  CGROUP currently allocate a distinct proxy ID without full subsystem
+  isolation. `execve` from a multithreaded group kills sibling threads.
+- **Thread synchronization:** `futex` implements address-aware WAIT/WAKE and
+  WAIT_BITSET/WAKE_BITSET, relative WAIT timeout, REQUEUE/CMP_REQUEUE,
+  LOCK/UNLOCK/TRYLOCK PI owner tracking, WAKE_OP and `futex_waitv`449.
+  Waiters share one queue and recheck the user word; PI priority boosting and
+  full waitv timeout semantics are partial. `set_tid_address` records a
+  clear-tid pointer; `set_robust_list`/`get_robust_list` register/return the
+  list and thread exit walks it (FUTEX_OWNER_DIED + wake). `rseq`386 registers
+  an area and writes CPU 0 ids. Single-CPU `sched_setaffinity`/
+  `sched_getaffinity` accept/write CPU 0.
 - **Signals:** Linux real-time signal ABI handlers, masks, alternate stacks,
   `rt_sigreturn`/`sigreturn`, `pause`, `alarm` and interval timers work.
-  Per-thread pending masks and `tkill`/`tgkill` are supported; thread signal
-  frames are placed on their mmap stacks. `kill(2)` targets the group leader;
-  full process-wide signal fanout and `rt_tgsigqueueinfo` are absent.
+  Per-thread pending masks, `tkill`/`tgkill`, process-wide `kill(2)` fanout
+  and `rt_tgsigqueueinfo`335 (payload accepted but not queued) are supported;
+  thread signal frames are placed on their mmap stacks. `rt_sigqueueinfo`178
+  and full queued siginfo delivery are absent.
 - **File I/O:** open/read/write paths use Linux flag conversion. `pread` and
   `pwrite` take 32-bit offsets; `llseek` returns a 64-bit result;
   `truncate64`/`ftruncate64` reject a nonzero high word with `-EFBIG`.
@@ -132,12 +138,16 @@ and `AF_UNIX` socketpair/named stream sockets are implemented through both
 `socketcall` and direct syscalls; `sendmmsg`/`recvmmsg` work for `mmsghdr`
 arrays.  IPv6 has Ethernet NDP/SLAAC/DHCPv6, while the subsystem still has
 documented compatibility gaps (see [net.md](net.md)). Shared-VM threads,
-`gettid`, `tkill`/`tgkill`, `exit_group`, `futex(WAIT|WAKE)`, robust-list
-registration and single-CPU affinity stubs are implemented. No System V IPC,
-POSIX message queues, AIO, `epoll`/`eventfd`/`timerfd`/`signalfd`,
-`inotify`/`fanotify`, `openat2`, `seccomp`, `bpf`, `keyctl`, `arch_prctl`,
-PI/requeue futexes, namespaces or clone3 are implemented. Unknown syscall
-numbers return `-ENOSYS`. `clone` without CLONE_THREAD remains a COW process.
+shared CLONE_FILES/CLONE_FS/CLONE_SIGHAND objects, `gettid`, `tkill`/`tgkill`,
+`kill` fanout, `rt_tgsigqueueinfo`, `exit_group`, futex WAIT/WAKE/REQUEUE/PI/
+WAKE_OP and `futex_waitv`, robust-list exit walking, rseq registration,
+clone3, unshare/UTS namespaces, exec sibling termination and single-CPU
+affinity stubs are implemented. No System V IPC, POSIX message queues, AIO,
+`epoll`/`eventfd`/`timerfd`/`signalfd`, `inotify`/`fanotify`, `openat2`,
+`seccomp`, `bpf`, `keyctl`, `arch_prctl` or `setns` are implemented. Unknown
+syscall numbers return `-ENOSYS`. `clone` without CLONE_THREAD remains a COW
+process. Full isolation for NEWNET/IPC/PID/USER/CGROUP and PI priority
+boosting remain partial; see [threads.md](threads.md).
 The classic `mmap` syscall (number 90) is not defined; userland uses `mmap2`
 (192). There is no legacy 16-bit uid/gid ABI.
 

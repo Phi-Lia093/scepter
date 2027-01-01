@@ -35,6 +35,202 @@ static uint32_t next_pid = 1;
  * Memory Management Initialization
  * ============================================================================ */
 
+static uint32_t next_ns_id = 1;
+
+nsproxy_t *nsproxy_alloc(void)
+{
+    nsproxy_t *ns = (nsproxy_t *)kalloc(sizeof(nsproxy_t));
+    if (!ns)
+        return NULL;
+    memset(ns, 0, sizeof(nsproxy_t));
+    ns->refcount = 1;
+    ns->id = next_ns_id++;
+    strncpy(ns->nodename, "scepter", sizeof(ns->nodename) - 1);
+    strncpy(ns->domainname, "(none)", sizeof(ns->domainname) - 1);
+    return ns;
+}
+
+void nsproxy_get(nsproxy_t *ns)
+{
+    if (ns)
+        ns->refcount++;
+}
+
+void ns_put_task(task_struct_t *task)
+{
+    if (!task || !task->ns)
+        return;
+    nsproxy_t *ns = task->ns;
+    task->ns = NULL;
+    if (ns->refcount > 1)
+        ns->refcount--;
+    else
+        kfree(ns);
+}
+
+void ns_unshare_task(task_struct_t *task, int new_namespace)
+{
+    if (!task || !task->ns || !new_namespace)
+        return;
+    nsproxy_t *old = task->ns;
+    nsproxy_t *ns = (nsproxy_t *)kalloc(sizeof(nsproxy_t));
+    if (!ns)
+        return;
+    memcpy(ns, old, sizeof(nsproxy_t));
+    ns->refcount = 1;
+    ns->id = next_ns_id++;
+    old->refcount--;
+    task->ns = ns;
+}
+
+sighand_struct_t *sighand_alloc(void)
+{
+    sighand_struct_t *sh = (sighand_struct_t *)kalloc(sizeof(sighand_struct_t));
+    if (sh) {
+        memset(sh, 0, sizeof(sighand_struct_t));
+        sh->refcount = 1;
+    }
+    return sh;
+}
+
+void sighand_put_task(task_struct_t *task)
+{
+    if (!task || !task->sighand)
+        return;
+    sighand_struct_t *sh = task->sighand;
+    task->sighand = NULL;
+    if (sh->refcount > 1)
+        sh->refcount--;
+    else
+        kfree(sh);
+}
+
+void sighand_unshare_task(task_struct_t *task)
+{
+    if (!task || !task->sighand || task->sighand->refcount <= 1)
+        return;
+    sighand_struct_t *old = task->sighand;
+    sighand_struct_t *sh = (sighand_struct_t *)kalloc(sizeof(sighand_struct_t));
+    if (!sh)
+        return;
+    memcpy(sh, old, sizeof(sighand_struct_t));
+    sh->refcount = 1;
+    old->refcount--;
+    task->sighand = sh;
+}
+
+fs_struct_t *fs_struct_alloc(void)
+{
+    fs_struct_t *fs = (fs_struct_t *)kalloc(sizeof(fs_struct_t));
+    if (!fs)
+        return NULL;
+    memset(fs, 0, sizeof(fs_struct_t));
+    fs->cwd[0] = '/';
+    fs->root[0] = '/';
+    fs->refcount = 1;
+    return fs;
+}
+
+void fs_struct_get(fs_struct_t *fs)
+{
+    if (fs)
+        fs->refcount++;
+}
+
+void fs_put_task(task_struct_t *task)
+{
+    if (!task || !task->fs)
+        return;
+    fs_struct_t *fs = task->fs;
+    task->fs = NULL;
+    if (fs->refcount > 1)
+        fs->refcount--;
+    else
+        kfree(fs);
+}
+
+void fs_unshare_task(task_struct_t *task)
+{
+    if (!task || !task->fs || task->fs->refcount <= 1)
+        return;
+    fs_struct_t *old = task->fs;
+    fs_struct_t *fs = (fs_struct_t *)kalloc(sizeof(fs_struct_t));
+    if (!fs)
+        return;
+    memcpy(fs, old, sizeof(fs_struct_t));
+    fs->refcount = 1;
+    old->refcount--;
+    task->fs = fs;
+}
+
+files_struct_t *files_struct_alloc(void)
+{
+    files_struct_t *fs = (files_struct_t *)kalloc(sizeof(files_struct_t));
+    if (!fs)
+        return NULL;
+    INIT_LIST_HEAD(&fs->list);
+    fs->next_fd = 0;
+    fs->refcount = 1;
+    return fs;
+}
+
+void files_struct_get(files_struct_t *fs)
+{
+    if (fs)
+        fs->refcount++;
+}
+
+/* Drop a task's reference to its fd table.  The last reference closes every
+ * fd; this can run from another task (scheduler zombie reaping) by temporarily
+ * switching current->files while fs_close() walks the list. */
+void files_unshare_task(task_struct_t *task)
+{
+    if (!task || !task->files || task->files->refcount <= 1)
+        return;
+    files_struct_t *old = task->files;
+    files_struct_t *fs = files_struct_alloc();
+    if (!fs)
+        return;
+    fs->next_fd = old->next_fd;
+    list_head_t *pos;
+    list_for_each(pos, &old->list) {
+        fd_entry_t *pfd = list_entry(pos, fd_entry_t, node);
+        fd_entry_t *cfd = (fd_entry_t *)kalloc(sizeof(fd_entry_t));
+        if (!cfd)
+            break;
+        cfd->fd = pfd->fd;
+        cfd->file = pfd->file;
+        cfd->cloexec = pfd->cloexec;
+        INIT_LIST_HEAD(&cfd->node);
+        if (cfd->file)
+            cfd->file->refcount++;
+        list_add_tail(&cfd->node, &fs->list);
+    }
+    old->refcount--;
+    task->files = fs;
+}
+
+void files_put_task(task_struct_t *task)
+{
+    if (!task || !task->files)
+        return;
+    files_struct_t *fs = task->files;
+    task->files = NULL;
+    if (fs->refcount > 1) {
+        fs->refcount--;
+        return;
+    }
+    files_struct_t *saved = current->files;
+    current->files = fs;
+    list_head_t *pos, *tmp;
+    list_for_each_safe(pos, tmp, &fs->list) {
+        fd_entry_t *fde = list_entry(pos, fd_entry_t, node);
+        fs_close(fde->fd);
+    }
+    current->files = (saved == fs) ? NULL : saved;
+    kfree(fs);
+}
+
 /**
  * Initialize memory management for a task
  * Sets up page directory with kernel space copied from kernel_page_table
@@ -108,18 +304,42 @@ task_struct_t *alloc_task(void)
     task->rlimit_cur[RLIMIT_MEMLOCK] = 0;
     task->rlimit_max[RLIMIT_MEMLOCK] = 0;
     
-    /* Initialize lists */
+    /* Initialize lists and the private fd table. */
     INIT_LIST_HEAD(&task->task_list);
     INIT_LIST_HEAD(&task->children);
     INIT_LIST_HEAD(&task->sibling);
-    INIT_LIST_HEAD(&task->files);
+    task->files = files_struct_alloc();
+    if (!task->files) {
+        kfree(task);
+        return NULL;
+    }
+    task->fs = fs_struct_alloc();
+    if (!task->fs) {
+        kfree(task->files);
+        kfree(task);
+        return NULL;
+    }
+    task->sighand = sighand_alloc();
+    if (!task->sighand) {
+        kfree(task->fs);
+        kfree(task->files);
+        kfree(task);
+        return NULL;
+    }
+    task->ns = nsproxy_alloc();
+    if (!task->ns) {
+        kfree(task->sighand);
+        kfree(task->fs);
+        kfree(task->files);
+        kfree(task);
+        return NULL;
+    }
     init_waitqueue_head(&task->wait);
     
     /* Assign a per-thread tid and a process/task-group id. */
     task->pid = next_pid++;
     task->tgid = task->pid;
     task->state = TASK_READY;
-    task->next_fd = 0;
     
     /* Allocate a 32KB kernel stack plus one guard page directly below it.
      * The guard page stays reserved in the buddy metadata but its direct-map
@@ -206,6 +426,10 @@ void free_task(task_struct_t *task)
      * user page tables themselves.  (sys_exec keeps the mmu_state state in
      * sync with the active CR3, so this walks the process's real, current
      * mappings.) */
+    files_put_task(task);
+    fs_put_task(task);
+    sighand_put_task(task);
+    ns_put_task(task);
     if (task->mm)
         mm_put_task(task);
 
@@ -333,6 +557,7 @@ void sleep_on(wait_queue_head_t *wq)
     wait.task = current;
     wait.active = 1;
     INIT_LIST_HEAD(&wait.node);
+    current->wait_node = &wait;
 
     list_add_tail(&wait.node, &wq->task_list);
     current->state = TASK_BLOCKED;
@@ -343,6 +568,7 @@ void sleep_on(wait_queue_head_t *wq)
         wait.active = 0;
         list_del(&wait.node);
     }
+    current->wait_node = NULL;
 }
 
 /**
@@ -359,6 +585,8 @@ void wake_up(wait_queue_head_t *wq)
         if (w->task && w->task->state == TASK_BLOCKED) {
             w->task->state = TASK_READY;
         }
+        if (w->task && w->task->wait_node == w)
+            w->task->wait_node = NULL;
         w->active = 0;
         list_del(&w->node);
     }
@@ -465,7 +693,7 @@ static void reap_thread_zombies(void)
         if (t == current || t->pid == 0)
             continue;
         if (t->state == TASK_ZOMBIE && t->thread_reap &&
-            t->pid != t->tgid) {
+            t->pid != t->tgid && !t->wait_node) {
             list_del(&t->task_list);
             free_task(t);
         }
@@ -549,13 +777,16 @@ void sched_init(void)
     INIT_LIST_HEAD(&kernel_task.task_list);
     INIT_LIST_HEAD(&kernel_task.children);
     INIT_LIST_HEAD(&kernel_task.sibling);
-    INIT_LIST_HEAD(&kernel_task.files);
+    kernel_task.files = files_struct_alloc();
+    kernel_task.fs = fs_struct_alloc();
+    kernel_task.sighand = sighand_alloc();
+    kernel_task.ns = nsproxy_alloc();
     init_task_mm(&kernel_task);
     init_waitqueue_head(&kernel_task.wait);
     
-    kernel_task.next_fd = 3;
-    kernel_task.cwd[0] = '/';
-    kernel_task.cwd[1] = '\0';
+    kernel_task.files->next_fd = 3;
+    kernel_task.fs->cwd[0] = '/';
+    kernel_task.fs->cwd[1] = '\0';
     
     /* Default resource limits (memset zeroed them; PID 0 runs kernel-internal
      * fs_open during spawn and must not be rejected by RLIMIT_NOFILE). */

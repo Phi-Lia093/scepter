@@ -65,6 +65,10 @@ static void do_exit_common(int status, int group)
             t->state = TASK_ZOMBIE;
             t->thread_reap = (t->pid != t->tgid);
         }
+        /* Wake the common blocking queues so wait-node removal can happen
+         * before the zombie sweep frees a sibling kernel stack. */
+        futex_wake_all();
+        wake_up(&timer_wq);
     }
 
     /* A session leader exiting hangs up its controlling terminal and sends
@@ -83,6 +87,9 @@ static void do_exit_common(int status, int group)
 
     /* Clear the thread ID while the address space is still installed.  This
      * is what CLONE_CHILD_CLEARTID and set_tid_address() waiters observe. */
+    /* Walk the user robust list while the address space is still installed;
+     * the kernel marks owned futexes FUTEX_OWNER_DIED and wakes waiters. */
+    robust_list_walk(task);
     if (task->cleartid) {
         uint32_t zero = 0;
         copy_to_user((void *)task->cleartid, &zero, sizeof(zero));
@@ -90,16 +97,11 @@ static void do_exit_common(int status, int group)
         futex_wake_all();
     }
 
-    /* Close all open file descriptors (with proper reference counting) */
-    if (!list_empty(&task->files)) {
-        list_for_each_safe(pos, tmp, &task->files) {
-            fd_entry_t *fde = list_entry(pos, fd_entry_t, node);
-            if (fde) {
-                /* fs_close handles refcounting and closes file if last ref */
-                fs_close(fde->fd);
-            }
-        }
-    }
+    /* Drop this thread's fd-table reference; the last CLONE_FILES reference
+     * closes every descriptor. */
+    files_put_task(task);
+    fs_put_task(task);
+    sighand_put_task(task);
     
     /* Free user memory when this is the last reference to the address
      * space.  CLONE_VM siblings keep their shared mm alive. */
@@ -204,7 +206,7 @@ static void fork_cleanup_failed(task_struct_t *child)
  */
 /* Shared fork path.  child_stack != 0 selects the i386 clone(2) return stack
  * used by musl posix_spawn; memory is still copied (M1 has no shared VM). */
-static int fork_common(registers_t *regs, uint32_t child_stack)
+static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
 {
     task_struct_t *parent = current;
 
@@ -230,9 +232,21 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
     /* Copy basic fields */
     child->ppid = parent->pid;
     strncpy(child->name, parent->name, sizeof(child->name));
-    strncpy(child->cwd, parent->cwd, sizeof(child->cwd));
-    strncpy(child->root, parent->root, sizeof(child->root));
-    child->next_fd = parent->next_fd;
+    if ((flags & CLONE_FS) && !(flags & CLONE_NEWNS)) {
+        kfree(child->fs);
+        child->fs = parent->fs;
+        child->fs->refcount++;
+    } else {
+        memcpy(child->fs, parent->fs, sizeof(fs_struct_t));
+        child->fs->refcount = 1;
+    }
+    child->files->next_fd = parent->files->next_fd;
+    child->ns = parent->ns;
+    child->ns->refcount++;
+    if (flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
+                 CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET |
+                 CLONE_NEWCGROUP))
+        ns_unshare_task(child, 1);
     
     /* Process identity: children inherit the parent's process group,
      * session, and credentials (POSIX fork semantics). */
@@ -248,7 +262,6 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
     child->fsgid = parent->fsgid;
     child->ngroups = parent->ngroups;
     memcpy(child->groups, parent->groups, sizeof(child->groups));
-    child->umask = parent->umask;
     child->personality = parent->personality;
     child->no_new_privs = parent->no_new_privs;
     child->dumpable = parent->dumpable;
@@ -274,10 +287,10 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
     
     /* Signal state: handlers are inherited, but the child starts with no
      * pending/blocked signals, no handler in flight, and is not stopped. */
-    memcpy(child->sig_handlers, parent->sig_handlers, sizeof(child->sig_handlers));
-    memcpy(child->sig_hmask,    parent->sig_hmask,    sizeof(child->sig_hmask));
-    memcpy(child->sig_hflags,   parent->sig_hflags,   sizeof(child->sig_hflags));
-    memcpy(child->sig_restorer, parent->sig_restorer, sizeof(child->sig_restorer));
+    memcpy(child->sighand->handlers, parent->sighand->handlers, sizeof(child->sighand->handlers));
+    memcpy(child->sighand->hmask,    parent->sighand->hmask,    sizeof(child->sighand->hmask));
+    memcpy(child->sighand->hflags,   parent->sighand->hflags,   sizeof(child->sighand->hflags));
+    memcpy(child->sighand->restorer, parent->sighand->restorer, sizeof(child->sighand->restorer));
     child->altstack_sp = parent->altstack_sp;
     child->altstack_size = parent->altstack_size;
     child->pending    = 0;
@@ -287,6 +300,11 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
     child->stop_sig   = 0;
     child->stop_reported = 0;
     child->continued  = 0;
+    if (flags & CLONE_SIGHAND) {
+        kfree(child->sighand);
+        child->sighand = parent->sighand;
+        child->sighand->refcount++;
+    }
 
     /* Inherit scheduling priority */
     child->priority = parent->priority;
@@ -294,9 +312,14 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
     /* Add child to parent's children list */
     list_add_tail(&child->sibling, &parent->children);
     
-    /* Duplicate file descriptors - share open files with parent */
+    /* Duplicate file descriptors, unless CLONE_FILES shares the table. */
     list_head_t *pos;
-    list_for_each(pos, &parent->files) {
+    if (flags & CLONE_FILES) {
+        kfree(child->files);
+        child->files = parent->files;
+        child->files->refcount++;
+    } else {
+    list_for_each(pos, &parent->files->list) {
         fd_entry_t *pfd = list_entry(pos, fd_entry_t, node);
         
         /* Allocate new fd_entry for child */
@@ -319,7 +342,8 @@ static int fork_common(registers_t *regs, uint32_t child_stack)
         }
         
         /* Add to child's file list */
-        list_add_tail(&cfd->node, &child->files);
+        list_add_tail(&cfd->node, &child->files->list);
+    }
     }
     
     /* Duplicate memory: VMAs (metadata) */
@@ -394,10 +418,6 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     if (!(flags & CLONE_VM) || !(flags & CLONE_THREAD) ||
         !(flags & CLONE_SIGHAND))
         return -EINVAL;
-    if (flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
-                 CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET))
-        return -EINVAL;
-
     if (parent->rlimit_cur[RLIMIT_NPROC] != RLIM_INFINITY) {
         unsigned long n = 0;
         list_head_t *tl = task_list_head(), *lp;
@@ -423,9 +443,21 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     child->tgid = parent->tgid ? parent->tgid : parent->pid;
     child->ppid = parent->ppid;
     strncpy(child->name, parent->name, sizeof(child->name));
-    strncpy(child->cwd, parent->cwd, sizeof(child->cwd));
-    strncpy(child->root, parent->root, sizeof(child->root));
-    child->next_fd = parent->next_fd;
+    if ((flags & CLONE_FS) && !(flags & CLONE_NEWNS)) {
+        kfree(child->fs);
+        child->fs = parent->fs;
+        child->fs->refcount++;
+    } else {
+        memcpy(child->fs, parent->fs, sizeof(fs_struct_t));
+        child->fs->refcount = 1;
+    }
+    child->ns = parent->ns;
+    child->ns->refcount++;
+    if (flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
+                 CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET |
+                 CLONE_NEWCGROUP))
+        ns_unshare_task(child, 1);
+    child->files->next_fd = parent->files->next_fd;
     child->pgid = parent->pgid;
     child->sid  = parent->sid;
     child->uid  = parent->uid;
@@ -438,7 +470,6 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     child->fsgid = parent->fsgid;
     child->ngroups = parent->ngroups;
     memcpy(child->groups, parent->groups, sizeof(child->groups));
-    child->umask = parent->umask;
     child->personality = parent->personality;
     child->no_new_privs = parent->no_new_privs;
     child->dumpable = parent->dumpable;
@@ -475,10 +506,16 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     child->ptimer_remaining = child->ptimer_interval = 0;
     child->uticks = child->sticks = 0;
 
-    memcpy(child->sig_handlers, parent->sig_handlers, sizeof(child->sig_handlers));
-    memcpy(child->sig_hmask,    parent->sig_hmask,    sizeof(child->sig_hmask));
-    memcpy(child->sig_hflags,   parent->sig_hflags,   sizeof(child->sig_hflags));
-    memcpy(child->sig_restorer, parent->sig_restorer, sizeof(child->sig_restorer));
+    if (flags & CLONE_SIGHAND) {
+        kfree(child->sighand);
+        child->sighand = parent->sighand;
+        child->sighand->refcount++;
+    } else {
+        memcpy(child->sighand->handlers, parent->sighand->handlers, sizeof(child->sighand->handlers));
+        memcpy(child->sighand->hmask,    parent->sighand->hmask,    sizeof(child->sighand->hmask));
+        memcpy(child->sighand->hflags,   parent->sighand->hflags,   sizeof(child->sighand->hflags));
+        memcpy(child->sighand->restorer, parent->sighand->restorer, sizeof(child->sighand->restorer));
+    }
     child->altstack_sp = parent->altstack_sp;
     child->altstack_size = parent->altstack_size;
     child->pending = 0;
@@ -488,11 +525,17 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     child->stop_reported = 0;
     child->continued = 0;
 
-    /* Each thread starts with a private fd-entry list sharing the same open
-     * file descriptions.  Reading/writing and file offsets are therefore
-     * shared; closing in one thread only removes that thread's reference. */
+    /* CLONE_FILES threads share one fd table; otherwise copy the fd entries
+     * (and share open-file descriptions, as fork does). */
+    if (flags & CLONE_FILES) {
+        kfree(child->files);
+        child->files = parent->files;
+        child->files->refcount++;
+        list_head_t *pos = NULL;
+        (void)pos;
+    } else {
     list_head_t *pos;
-    list_for_each(pos, &parent->files) {
+    list_for_each(pos, &parent->files->list) {
         fd_entry_t *pfd = list_entry(pos, fd_entry_t, node);
         fd_entry_t *cfd = (fd_entry_t *)kalloc(sizeof(fd_entry_t));
         if (!cfd) {
@@ -505,7 +548,8 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
         INIT_LIST_HEAD(&cfd->node);
         if (cfd->file)
             cfd->file->refcount++;
-        list_add_tail(&cfd->node, &child->files);
+        list_add_tail(&cfd->node, &child->files->list);
+    }
     }
 
     if (child_stack) {
@@ -532,7 +576,7 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
 
 int sys_fork(registers_t *regs)
 {
-    return fork_common(regs, 0);
+    return fork_common(regs, 0, 0);
 }
 
 /* i386 clone ABI: flags, child_stack, parent_tidptr, user_desc *tls,
@@ -548,12 +592,68 @@ int sys_clone(registers_t *regs, uint32_t flags, uint32_t child_stack,
         return thread_clone_common(regs, flags, child_stack, ptid,
                                    tls_arg, ctid);
     }
-    return fork_common(regs, child_stack);
+    return fork_common(regs, child_stack, flags);
+}
+
+struct clone3_args_user {
+    uint64_t flags;
+    uint64_t pidfd;
+    uint64_t child_tid;
+    uint64_t parent_tid;
+    uint64_t exit_signal;
+    uint64_t stack;
+    uint64_t stack_size;
+    uint64_t tls;
+    uint64_t set_tid;
+    uint64_t set_tid_size;
+    uint64_t cgroup;
+};
+
+/* clone3(2): the modern extensible clone ABI.  The supported flags are the
+ * same as sys_clone; set_tid/pidfd/cgroup extensions are rejected rather than
+ * silently ignored, while namespace flags are handled like legacy clone. */
+int sys_clone3(registers_t *regs, void *uargs, uint32_t size)
+{
+    struct clone3_args_user a;
+    if (!uargs || size < 64 || size > sizeof(a))
+        return -EINVAL;
+    memset(&a, 0, sizeof(a));
+    if (copy_from_user(&a, uargs, size) < 0)
+        return -EFAULT;
+    if (a.set_tid || a.set_tid_size || a.pidfd || a.cgroup)
+        return -EINVAL;
+    uint32_t flags = (uint32_t)a.flags;
+    uint32_t stack = 0;
+    if (a.stack && a.stack_size) {
+        if (a.stack + a.stack_size > 0xFFFFFFFFULL)
+            return -EINVAL;
+        stack = (uint32_t)(a.stack + a.stack_size);
+    } else if (a.stack || a.stack_size) {
+        return -EINVAL;
+    }
+    uint32_t ptid = (uint32_t)a.parent_tid;
+    uint32_t ctid = (uint32_t)a.child_tid;
+    uint32_t tls = (uint32_t)a.tls;
+    if (flags & CLONE_THREAD) {
+        if ((flags & (CLONE_VM | CLONE_SIGHAND)) !=
+            (CLONE_VM | CLONE_SIGHAND))
+            return -EINVAL;
+        if (!stack)
+            return -EINVAL;
+        return thread_clone_common(regs, flags, stack, ptid, tls, ctid);
+    }
+    int r = fork_common(regs, stack, flags);
+    if (r > 0) {
+        uint32_t tid = (uint32_t)r;
+        if ((flags & CLONE_PARENT_SETTID) && ptid)
+            (void)copy_to_user((void *)ptid, &tid, sizeof(tid));
+    }
+    return r;
 }
 
 int sys_vfork(registers_t *regs)
 {
-    return fork_common(regs, 0);
+    return fork_common(regs, 0, 0);
 }
 
 /* ============================================================================
@@ -994,6 +1094,29 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
         return -ENOEXEC;
     }
     
+    /* POSIX exec from a multithreaded process terminates every other thread
+     * in the group and leaves the caller with a private address space.  Mark
+     * siblings dead and drop their mm references before the old image is
+     * torn down; the scheduler zombie sweep frees their task/kernel stacks.
+     */
+    if (task->tgid) {
+        list_head_t *ep, *et;
+        list_for_each_safe(ep, et, task_list_head()) {
+            task_struct_t *t = list_entry(ep, task_struct_t, task_list);
+            if (t == task || t->pid == 0 || t->tgid != task->tgid)
+                continue;
+            t->state = TASK_ZOMBIE;
+            t->thread_reap = (t->pid != t->tgid);
+            mm_put_task(t);
+            wake_up(&t->wait);
+        }
+        futex_wake_all();
+        wake_up(&timer_wq);
+    }
+    if (task->pid != task->tgid)
+        task->tgid = task->pid;
+    fs_unshare_task(task);
+
     /* Switch to kernel page tables before freeing user memory */
     __asm__ volatile("mov %0, %%cr3" : : "r"(kernel_pgdir_phys()));
     
@@ -1015,12 +1138,17 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     /* exec resets signal state (POSIX): handlers back to default, no
      * pending signals, no handler in flight.  Credentials, process group
      * and session are preserved across exec. */
-    memset(task->sig_handlers, 0, sizeof(task->sig_handlers));
-    memset(task->sig_hmask,    0, sizeof(task->sig_hmask));
-    memset(task->sig_hflags,   0, sizeof(task->sig_hflags));
-    memset(task->sig_restorer, 0, sizeof(task->sig_restorer));
+    sighand_unshare_task(task);
+    memset(task->sighand->handlers, 0, sizeof(task->sighand->handlers));
+    memset(task->sighand->hmask,    0, sizeof(task->sighand->hmask));
+    memset(task->sighand->hflags,   0, sizeof(task->sighand->hflags));
+    memset(task->sighand->restorer, 0, sizeof(task->sighand->restorer));
     task->altstack_sp = 0;
     task->altstack_size = 0;
+    task->robust_list = 0;
+    task->robust_len = 0;
+    task->rseq_ptr = 0;
+    task->rseq_len = 0;
     task->pending    = 0;
     task->blocked    = 0;
     task->sigsuspend_active = 0;
@@ -1421,7 +1549,7 @@ int sys_setgid(uint32_t gid)
 int sys_umask(uint32_t mask)
 {
     task_struct_t *task = current;
-    uint32_t old = task->umask;
-    task->umask = mask & 0777;
+    uint32_t old = task->fs->umask;
+    task->fs->umask = mask & 0777;
     return (int)old;
 }

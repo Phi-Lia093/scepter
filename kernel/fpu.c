@@ -138,22 +138,32 @@ void fpu_init_task(struct task_struct *task)
     memcpy(task->fpu_state, fpu_template, sizeof(task->fpu_state));
 }
 
+/* FXSAVE/FXRSTOR requires a 16-byte-aligned memory operand.  task_struct is
+ * allocated from the general kernel allocator, which does not guarantee that
+ * alignment for every allocation size; bounce through an aligned static area
+ * instead of using task->fpu_state directly as the instruction operand. */
+static uint8_t fpu_tmp_area[512] __attribute__((aligned(16)));
+
 void fpu_save_task(struct task_struct *task)
 {
     if (!task || !fpu_ready)
         return;
-    if (cpu_has_feature(CPU_FEAT_FXSR))
-        fpu_fxsave(task->fpu_state);
-    else
-        fpu_fnsave(task->fpu_state);
+    if (cpu_has_feature(CPU_FEAT_FXSR)) {
+        fpu_fxsave(fpu_tmp_area);
+        memcpy(task->fpu_state, fpu_tmp_area, sizeof(task->fpu_state));
+    } else {
+        fpu_fnsave(fpu_tmp_area);
+        memcpy(task->fpu_state, fpu_tmp_area, sizeof(task->fpu_state));
+    }
 }
 
 void fpu_restore_task(struct task_struct *task)
 {
     if (!task || !fpu_ready)
         return;
+    memcpy(fpu_tmp_area, task->fpu_state, sizeof(task->fpu_state));
     if (cpu_has_feature(CPU_FEAT_FXSR))
-        fpu_fxrstor(task->fpu_state);
+        fpu_fxrstor(fpu_tmp_area);
     else
-        fpu_frstor(task->fpu_state);
+        fpu_frstor(fpu_tmp_area);
 }

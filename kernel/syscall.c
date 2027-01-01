@@ -1056,7 +1056,12 @@ static int sys_uname(struct utsname *user_buf)
     if (!valid_user_pointer(user_buf, sizeof(struct utsname)))
         return -EFAULT;
 
-    if (copy_to_user(user_buf, &sys_utsname, sizeof(sys_utsname)) < 0)
+    struct utsname u = sys_utsname;
+    if (current->ns) {
+        memset(u.nodename, 0, sizeof(u.nodename));
+        strncpy(u.nodename, current->ns->nodename, sizeof(u.nodename) - 1);
+    }
+    if (copy_to_user(user_buf, &u, sizeof(u)) < 0)
         return -EFAULT;
     return 0;
 }
@@ -1106,7 +1111,7 @@ static int sys_fcntl(int fd, int cmd, uint32_t arg)
         case F_GETOWN: {
             open_file_t *file = NULL;
             list_head_t *pos;
-            list_for_each(pos, &task->files) {
+            list_for_each(pos, &task->files->list) {
                 fd_entry_t *e = list_entry(pos, fd_entry_t, node);
                 if (e->fd == fd) { file = e->file; break; }
             }
@@ -1124,7 +1129,7 @@ static int sys_fcntl(int fd, int cmd, uint32_t arg)
         case F_SETOWN: {
             open_file_t *file = NULL;
             list_head_t *pos;
-            list_for_each(pos, &task->files) {
+            list_for_each(pos, &task->files->list) {
                 fd_entry_t *e = list_entry(pos, fd_entry_t, node);
                 if (e->fd == fd) { file = e->file; break; }
             }
@@ -2094,7 +2099,7 @@ static int sys_openat(int dirfd, const char *user_path, int flags, uint32_t mode
             return -EEXIST;
     }
 
-    mode &= ~current->umask;
+    mode &= ~current->fs->umask;
     int fd = fs_open(path, flags, mode);
     if (fd < 0) {
         if (fd < -1 && fd >= -4095)
@@ -2110,7 +2115,7 @@ static int sys_mkdirat(int dirfd, const char *user_path, uint32_t mode)
     int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    mode &= ~current->umask;
+    mode &= ~current->fs->umask;
     r = fs_mkdir(path, mode & 07777);
     if (r < 0)
         return r < -1 ? r : -EEXIST;
@@ -2124,7 +2129,7 @@ static int sys_mknodat(int dirfd, const char *user_path,
     int r = at_path_resolve(dirfd, user_path, path, sizeof(path));
     if (r < 0)
         return r;
-    mode &= ~current->umask;
+    mode &= ~current->fs->umask;
     r = fs_mknod(path, mode, dev);
     if (r < 0)
         return r < -1 ? r : -EPERM;
@@ -2648,7 +2653,7 @@ int sys_tkill(int tid, int sig)
     if (sig < 0 || sig >= NSIG)
         return -EINVAL;
     task_struct_t *t = find_task_by_pid((uint32_t)tid);
-    if (!t)
+    if (!t || t->state == TASK_ZOMBIE || !t->sighand)
         return -ESRCH;
     if (current->euid != 0 && current->euid != t->uid &&
         current->uid != t->uid)
@@ -2663,13 +2668,53 @@ int sys_tgkill(int tgid, int tid, int sig)
     if (tgid <= 0 || tid <= 0 || sig < 0 || sig >= NSIG)
         return -EINVAL;
     task_struct_t *t = find_task_by_pid((uint32_t)tid);
-    if (!t || (int)t->tgid != tgid)
+    if (!t || (int)t->tgid != tgid || t->state == TASK_ZOMBIE || !t->sighand)
         return -ESRCH;
     if (current->euid != 0 && current->euid != t->uid &&
         current->uid != t->uid)
         return -EPERM;
     if (sig == 0)
         return 0;
+    return send_signal((uint32_t)tid, sig) < 0 ? -ESRCH : 0;
+}
+
+int sys_rseq(void *rseq, uint32_t len, int flags, uint32_t sig)
+{
+    if (flags != 0 || sig != 0)
+        return -EINVAL;
+    if (!rseq) {
+        current->rseq_ptr = 0;
+        current->rseq_len = 0;
+        return 0;
+    }
+    if (len < 32 || ((uintptr_t)rseq & 3))
+        return -EINVAL;
+    if (!valid_user_pointer(rseq, len))
+        return -EFAULT;
+    uint32_t zero[2] = { 0, 0 };
+    if (copy_to_user(rseq, zero, sizeof(zero)) < 0)
+        return -EFAULT;
+    current->rseq_ptr = (uintptr_t)rseq;
+    current->rseq_len = len;
+    return 0;
+}
+
+int sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void *info)
+{
+    if (tgid <= 0 || tid <= 0 || sig < 0 || sig >= NSIG)
+        return -EINVAL;
+    task_struct_t *t = find_task_by_pid((uint32_t)tid);
+    if (!t || (int)t->tgid != tgid)
+        return -ESRCH;
+    if (info && !valid_user_pointer(info, 8))
+        return -EFAULT;
+    if (current->euid != 0 && current->euid != t->uid &&
+        current->uid != t->uid)
+        return -EPERM;
+    if (sig == 0)
+        return 0;
+    /* The pending signal is delivered; the siginfo payload is accepted for
+     * ABI compatibility but not queued (same policy as rt_sigqueueinfo). */
     return send_signal((uint32_t)tid, sig) < 0 ? -ESRCH : 0;
 }
 
@@ -3103,6 +3148,29 @@ static int copy_name_from_user(const char *user_name, int len,
     return 0;
 }
 
+int sys_unshare(uint32_t flags)
+{
+    uint32_t supported = CLONE_FILES | CLONE_FS | CLONE_SIGHAND |
+                         CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
+                         CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET |
+                         CLONE_NEWCGROUP;
+    if (flags & ~supported)
+        return -EINVAL;
+    if (flags & CLONE_FILES)
+        files_unshare_task(current);
+    if (flags & CLONE_FS)
+        fs_unshare_task(current);
+    if (flags & CLONE_SIGHAND)
+        sighand_unshare_task(current);
+    if (flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |
+                 CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET |
+                 CLONE_NEWCGROUP))
+        ns_unshare_task(current, 1);
+    if (flags & CLONE_NEWNS)
+        fs_unshare_task(current);
+    return 0;
+}
+
 int sys_sethostname(const char *user_name, int len)
 {
     if (current->euid != 0)
@@ -3110,8 +3178,10 @@ int sys_sethostname(const char *user_name, int len)
     char buf[65];
     int r = copy_name_from_user(user_name, len, buf, sizeof(buf));
     if (r) return r;
-    memset(sys_utsname.nodename, 0, sizeof(sys_utsname.nodename));
-    strncpy(sys_utsname.nodename, buf, sizeof(sys_utsname.nodename) - 1);
+    if (current->ns) {
+        memset(current->ns->nodename, 0, sizeof(current->ns->nodename));
+        strncpy(current->ns->nodename, buf, sizeof(current->ns->nodename) - 1);
+    }
     return 0;
 }
 
@@ -3122,10 +3192,10 @@ int sys_setdomainname(const char *user_name, int len)
     char buf[65];
     int r = copy_name_from_user(user_name, len, buf, sizeof(buf));
     if (r) return r;
-    /* Store the domain name after the machine field; uname doesn't expose
-     * a domainname field in this 5-field struct, so keep it in version. */
-    memset(sys_utsname.version, 0, sizeof(sys_utsname.version));
-    strncpy(sys_utsname.version, buf, sizeof(sys_utsname.version) - 1);
+    if (current->ns) {
+        memset(current->ns->domainname, 0, sizeof(current->ns->domainname));
+        strncpy(current->ns->domainname, buf, sizeof(current->ns->domainname) - 1);
+    }
     return 0;
 }
 
@@ -4172,6 +4242,19 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_TGKILL:
             return sys_tgkill((int)arg1, (int)arg2, (int)arg3);
 
+        case SYS_RT_TGSIGQUEUEINFO:
+            return sys_rt_tgsigqueueinfo((int)arg1, (int)arg2, (int)arg3,
+                                         (const void *)arg4);
+
+        case SYS_RSEQ:
+            return sys_rseq((void *)arg1, (uint32_t)arg2, (int)arg3,
+                            (uint32_t)arg4);
+
+        case SYS_FUTEX_WAITV:
+            return sys_futex_waitv((void *)arg1, (uint32_t)arg2,
+                                   (uint32_t)arg3, (void *)arg4,
+                                   (uint32_t)arg5);
+
         case SYS_UTIMES:
             return sys_utimes((const char *)arg1, (void *)arg2);
 
@@ -4191,6 +4274,12 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 
         case SYS_GETCPU:
             return sys_getcpu((void *)arg1, (void *)arg2, (void *)arg3);
+
+        case SYS_UNSHARE:
+            return sys_unshare((uint32_t)arg1);
+
+        case SYS_CLONE3:
+            return sys_clone3(regs, (void *)arg1, (uint32_t)arg2);
 
         case SYS_DUP3:
             return sys_dup3((int)arg1, (int)arg2, (int)arg3);

@@ -120,10 +120,10 @@ int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
         struct linux_sigaction old;
         if (!valid_user_pointer(user_old, sizeof(old)))
             return -EFAULT;
-        old.sa_handler  = task->sig_handlers[signum];
-        old.sa_flags    = task->sig_hflags[signum];
-        old.sa_restorer = task->sig_restorer[signum];
-        old.sa_mask[0]  = kernel_mask_to_linux(task->sig_hmask[signum]);
+        old.sa_handler  = task->sighand->handlers[signum];
+        old.sa_flags    = task->sighand->hflags[signum];
+        old.sa_restorer = task->sighand->restorer[signum];
+        old.sa_mask[0]  = kernel_mask_to_linux(task->sighand->hmask[signum]);
         old.sa_mask[1]  = 0;
         if (copy_to_user(user_old, &old, sizeof(old)) < 0)
             return -EFAULT;
@@ -136,10 +136,10 @@ int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
         if (copy_from_user(&n, user_new, sizeof(n)) < 0)
             return -EFAULT;
 
-        task->sig_handlers[signum] = n.sa_handler;
-        task->sig_hflags[signum]   = n.sa_flags;
-        task->sig_restorer[signum] = n.sa_restorer;
-        task->sig_hmask[signum]    = linux_mask_to_kernel(n.sa_mask[0]);
+        task->sighand->handlers[signum] = n.sa_handler;
+        task->sighand->hflags[signum]   = n.sa_flags;
+        task->sighand->restorer[signum] = n.sa_restorer;
+        task->sighand->hmask[signum]    = linux_mask_to_kernel(n.sa_mask[0]);
     }
     return 0;
 }
@@ -257,12 +257,12 @@ int send_signal(uint32_t pid, int signum)
         return -1;
 
     task_struct_t *task = find_task_by_pid(pid);
-    if (!task)
+    if (!task || task->state == TASK_ZOMBIE || !task->sighand)
         return -1;
 
     /* Discard signals that are ignored by disposition.  Still wake blocked
      * waiters so wait4() can re-scan for a zombie child. */
-    uint32_t handler = task->sig_handlers[signum];
+    uint32_t handler = task->sighand->handlers[signum];
     if (handler == SIG_IGN ||
         (handler == SIG_DFL && sig_default_ignores(signum))) {
         wake_up(&timer_wq);
@@ -378,11 +378,21 @@ int sys_kill(int pid, int signum)
 
     if (pid > 0) {
         task_struct_t *t = find_task_by_pid((uint32_t)pid);
-        if (!t)
+        if (!t || (int)t->tgid != pid)
             return -ESRCH;
         if (!kill_permitted(t, signum))
             return -EPERM;
-        return send_signal((uint32_t)pid, signum) < 0 ? -ESRCH : 0;
+        int delivered = 0;
+        list_head_t *kp, *kt = task_list_head();
+        list_for_each(kp, kt) {
+            task_struct_t *u = list_entry(kp, task_struct_t, task_list);
+            if (u->pid == 0 || u->tgid != t->tgid ||
+                u->state == TASK_ZOMBIE)
+                continue;
+            if (send_signal(u->pid, signum) >= 0)
+                delivered = 1;
+        }
+        return delivered ? 0 : -ESRCH;
     }
 
     if (pid == 0) {
@@ -897,7 +907,7 @@ void do_signal(registers_t *regs)
         /* Consume the signal now. */
         task->pending &= ~mask;
 
-        uint32_t handler = task->sig_handlers[sig];
+        uint32_t handler = task->sighand->handlers[sig];
 
         /* Ignored? */
         if (handler == SIG_IGN) {
@@ -933,16 +943,16 @@ void do_signal(registers_t *regs)
         }
 
         /* Catchable handler. */
-        if (task->sig_hflags[sig] & SA_RESETHAND)
-            task->sig_handlers[sig] = SIG_DFL;
+        if (task->sighand->hflags[sig] & SA_RESETHAND)
+            task->sighand->handlers[sig] = SIG_DFL;
 
-        uint32_t flags = task->sig_hflags[sig];
+        uint32_t flags = task->sighand->hflags[sig];
         uint32_t old_blocked = task->blocked;
         if (task->sigsuspend_active) {
             old_blocked = task->sigsuspend_saved_mask;
             task->sigsuspend_active = 0;
         }
-        uint32_t add = task->sig_hmask[sig];
+        uint32_t add = task->sighand->hmask[sig];
         if (!(flags & SA_NODEFER))
             add |= mask;
 
@@ -971,7 +981,7 @@ void do_signal(registers_t *regs)
             REGS_IP(regs) = task->syscall_eip - 2;
         }
 
-        uint32_t restorer = task->sig_restorer[sig];
+        uint32_t restorer = task->sighand->restorer[sig];
         uint32_t frame_addr, frame_size, fpu_addr = 0;
         uint32_t pinfo = 0, puc = 0;
         int have_fpu = cpu_has_feature(CPU_FEAT_FPU);

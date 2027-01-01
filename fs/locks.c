@@ -69,7 +69,7 @@ void locks_init(void)
 static int find_open_file(int fd, open_file_t **out)
 {
     list_head_t *pos;
-    list_for_each(pos, &current->files) {
+    list_for_each(pos, &current->files->list) {
         fd_entry_t *e = list_entry(pos, fd_entry_t, node);
         if (e->fd == fd) {
             *out = e->file;
@@ -118,7 +118,7 @@ static int flock_conflict(open_file_t *me, int type, uint32_t *blocker)
     list_for_each(pos, head) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         list_head_t *fp;
-        list_for_each(fp, &t->files) {
+        list_for_each(fp, &t->files->list) {
             fd_entry_t *e = list_entry(fp, fd_entry_t, node);
             open_file_t *of = e->file;
             if (!of || of == me) continue;
@@ -218,7 +218,7 @@ static flock_rec_t *rec_conflict(open_file_t *file, int type,
     list_for_each(pos, head) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         list_head_t *fp;
-        list_for_each(fp, &t->files) {
+        list_for_each(fp, &t->files->list) {
             fd_entry_t *e = list_entry(fp, fd_entry_t, node);
             open_file_t *of = e->file;
             if (!of || of == file) continue;

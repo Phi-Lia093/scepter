@@ -77,4 +77,8 @@
 #define EINPROGRESS     115
 #define ESTALE          116
 
+#define EDEADLK         35
+#define EOWNERDEAD      130
+#define ENOTRECOVERABLE 131
+
 #endif /* KERNEL_ERRNO_H */

@@ -390,3 +390,20 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
     __attribute__((cdecl));
 
 #endif /* SYSCALL_H */
+#ifndef SYS_RT_TGSIGQUEUEINFO
+#define SYS_RT_TGSIGQUEUEINFO 335
+#endif
+
+#ifndef SYS_RSEQ
+#define SYS_RSEQ 386
+#endif
+#ifndef SYS_FUTEX_WAITV
+#define SYS_FUTEX_WAITV 449
+#endif
+
+#ifndef SYS_UNSHARE
+#define SYS_UNSHARE 310
+#endif
+#ifndef SYS_CLONE3
+#define SYS_CLONE3 435
+#endif

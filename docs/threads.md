@@ -1,128 +1,178 @@
 # Threads and thread UAPI
 
-Scepter now has real shared-address-space threads for the i386 Linux ABI.
-This chapter documents the implemented model, the syscall surface, and the
-remaining compatibility gaps.  The primary implementation files are
-[kernel/sched.h](../include/kernel/sched.h),
-[kernel/process.c](../kernel/process.c),
-[kernel/sched.c](../kernel/sched.c),
-[kernel/futex.c](../kernel/futex.c), and
-[kernel/signal.c](../kernel/signal.c).
+Scepter has shared-address-space threads for the i386 Linux ABI.  This
+chapter documents the ownership model, the implemented syscall surface and the
+remaining compatibility limits.  Primary implementation files are
+[sched.h](../include/kernel/sched.h), [process.c](../kernel/process.c),
+[sched.c](../kernel/sched.c), [futex.c](../kernel/futex.c), and
+[signal.c](../kernel/signal.c).
 
-## 1. Task, thread group and address space
+## 1. Task, thread group and shared ownership
 
-Every runnable entity is still a `task_struct_t`, but it now has:
+Every runnable entity is a `task_struct_t` with:
 
-- `pid` — per-thread Linux TID;
-- `tgid` — thread-group ID (the process PID); `getpid(2)` returns `tgid`,
-  while `gettid(2)` returns `pid`;
-- `mm` — a pointer to a reference-counted `mm_struct_t`.  Normal processes own
-  one `mm`; CLONE_VM threads all point at the group leader's `mm`.  The last
-  reference frees VMAs, user pages, page tables and the `mm_struct`;
-- per-thread kernel stack, TLS descriptors, FPU state, pending and blocked
-  signal masks, interval timers and scheduler state.
+- `pid` — per-thread Linux TID, and `tgid` — thread-group ID;
+- a per-thread kernel stack, TLS descriptors, FPU state, pending/blocked signal
+  masks, interval timers, robust-list head, rseq registration and scheduler
+  state;
+- reference-counted shared objects:
+  - `mm_struct_t *mm` — page tables, VMAs, brk/mmap state (CLONE_VM);
+  - `files_struct_t *files` — fd-entry list and `next_fd` (CLONE_FILES);
+  - `fs_struct_t *fs` — cwd/root/umask (CLONE_FS);
+  - `sighand_struct_t *sighand` — signal handlers, masks, flags and restorers
+    (CLONE_SIGHAND);
+  - `nsproxy_t *ns` — namespace proxy identity (UTS nodename/domainname and
+    namespace IDs; see section 5).
 
-`fork()`/`vfork()` still create COW child processes with their own `mm` and a
-new `tgid`.  `clone()` with `CLONE_VM|CLONE_THREAD|CLONE_SIGHAND` creates a
-shared-VM thread.  The i386 clone argument order is honored:
-`flags`, `child_stack`, `parent_tidptr`, `struct user_desc *tls`,
-`child_tidptr`.  `CLONE_SETTLS` installs the supplied GDT TLS descriptor in
-the child; `CLONE_PARENT_SETTID` and `CLONE_CHILD_SETTID` write the child tid
-to user memory; `CLONE_CHILD_CLEARTID` records the pointer that is zeroed and
-futex-woken when the thread exits.
+`fork()`/`vfork()` create COW child processes with new `tgid` and copied
+files/fs/sighand/mm.  `clone()` with
+`CLONE_VM|CLONE_THREAD|CLONE_SIGHAND` creates a shared-VM thread; the i386
+argument order is honored (`flags`, `child_stack`, `parent_tidptr`,
+`struct user_desc *tls`, `child_tidptr`).  `CLONE_SETTLS`,
+`CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` are
+implemented.  `CLONE_FILES`, `CLONE_FS`, `CLONE_SIGHAND` choose true sharing;
+without those flags the child gets copied state.  `CLONE_NEWNS` forces a
+private `fs_struct` for the new task.
 
-The i386 `push` sequence used by musl's `__clone` builds a `struct user_desc`
-on the parent's stack and passes its address as the fourth clone argument;
-the kernel copies it and creates the child TLS slot exactly as
-`set_thread_area()` would.
+The refcount helpers are `files_put_task`, `fs_put_task`,
+`sighand_put_task`, `ns_put_task` and `mm_put_task`; the final reference frees
+the object.  The scheduler's thread-zombie sweep frees non-leader thread
+objects after their kernel stack is no longer in use.
 
-## 2. Exit and join model
+## 2. Exit, join and exec
 
-- `exit(2)` terminates only the calling thread.  Non-leader thread zombies are
-  removed by the scheduler's thread-zombie sweep, which drops their `mm`
-  reference and frees their task/kernel stack.  The group leader remains a
-  zombie for its parent's `wait4()`.
-- `exit_group(2)` and fatal-signal/exception teardown mark all threads in the
-  `tgid` as zombies; the calling thread performs the normal resource teardown.
-- Thread exit clears `cleartid` while the shared address space is still
-  installed and wakes futex waiters.  This is what makes musl `pthread_join`
-  return.
-- A thread is not linked into its parent's `children` list.  Only the process
-  leader is visible to `wait`/`wait4`.
+- `exit(2)` ends only the calling thread.  A non-leader thread zombie is freed
+  by the scheduler sweep; the group leader stays visible to its parent's
+  `wait4()`.
+- `exit_group(2)` and fatal-signal teardown mark every thread in the group as
+  zombie; the caller performs resource teardown.
+- Thread exit clears `cleartid` while the shared mm is installed, wakes futex
+  waiters, and walks the thread's robust list first (section 4).
+- Threads are not linked into the parent's `children` list; only the leader is
+  visible to `wait`/`wait4`.
+- `execve(2)` from a multithreaded process marks every sibling in the `tgid`
+  as a zombie and drops its `mm` reference before replacing the old image.  The
+  caller becomes/remains leader and the zombie sweep releases sibling tasks.
+  `fs` and `sighand` are unshared for the new image; rseq/robust registrations
+  and old TLS descriptors are reset.
 
-## 3. Futex, robust lists and affinity
+## 3. Shared files, filesystem state and signal dispositions
+
+- `CLONE_FILES` threads share `files_struct_t`: closing, `dup2`, `fcntl` and
+  descriptor flags made in one thread are immediately visible to the others;
+  open-file descriptions and offsets remain shared as usual.
+- `CLONE_FS` threads share `fs_struct_t`: `chdir`, `chroot`, `fchdir` and
+  `umask` from one thread affect every thread sharing the object.
+- `CLONE_SIGHAND` threads share `sighand_struct_t`: a later `rt_sigaction`
+  changes the handler/flags/restorer seen by all siblings.  Each thread still
+  has its own pending/blocked masks and alternate stack.
+
+Thread signal frames are placed on the thread's mmap stack; the main-stack
+lower-bound check used by single-threaded signals is relaxed for `pid !=
+tgid`.
+
+## 4. Robust lists, futexes and rseq
+
+`set_robust_list(task, head, len)` stores the user list head and
+`get_robust_list` returns it.  On thread exit `robust_list_walk` reads
+`struct robust_list_head` (`list`, `futex_offset`, `list_op_pending`), walks
+the chain until the head address, adds `FUTEX_OWNER_DIED` to each owned futex
+word at `entry + futex_offset`, handles `list_op_pending`, and wakes waiters.
+The list walk is bounded by a large guard against cyclic user input.
 
 `futex(2)` implements:
 
-- `FUTEX_WAIT` and `FUTEX_WAIT_BITSET` with the private/realtime flag bits;
-- `FUTEX_WAKE` and `FUTEX_WAKE_BITSET`;
-- relative `FUTEX_WAIT` timeouts (converted to kernel ticks), `-EAGAIN` on
-  value mismatch, `-EINTR` on a pending signal and `-ETIMEDOUT` expiry.
+- address-aware `FUTEX_WAIT`/`FUTEX_WAIT_BITSET` and
+  `FUTEX_WAKE`/`FUTEX_WAKE_BITSET`;
+- private/realtime flag bits and relative WAIT timeout;
+- `FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE` and `FUTEX_CMP_REQUEUE_PI` by retargeting
+  matching waiter task address records from `uaddr` to `uaddr2` and then
+  waking the shared queue (waiters recheck the new word with their original
+  expected value);
+- `FUTEX_LOCK_PI`, `FUTEX_TRYLOCK_PI`, `FUTEX_UNLOCK_PI` and
+  `FUTEX_WAIT_REQUEUE_PI` with owner-TID tracking, `FUTEX_WAITERS`/
+  `FUTEX_OWNER_DIED` bits and EDEADLK handling;
+- `FUTEX_WAKE_OP` comparison and arithmetic/bit operation on `uaddr2`;
+- `futex_waitv(2)` over a 32-bit-layout waiter array with a shared wait queue;
+- `FUTEX_OWNER_DIED` marking in the robust walk.
 
-Waiters sleep on a single kernel futex wait queue and recheck the user word
-after every wake.  This covers musl pthread mutexes, condition variables and
-join/wake operations, but is not Linux's per-address hash-bucket design.
-PI futexes, `FUTEX_REQUEUE`, `FUTEX_WAKE_OP`, `FUTEX_WAITV` and robust-list
-kernel walking are not implemented.
+The single-queue implementation rechecks the user word after wake and may
+produce spurious wakeups; PI futexes track ownership but do not boost the
+owner's scheduler priority, and futex_waitv timeout handling is basic.
 
-`set_tid_address` stores the clear-tid pointer.  `set_robust_list` and
-`get_robust_list` store and return a per-thread head/length (no kernel list
-walk).  `sched_setaffinity` accepts a nonzero mask and `sched_getaffinity`
-reports CPU 0; the scheduler is single-CPU and does not use the mask.
+`rseq(2)` (386) validates the 32-byte registration area and writes
+`cpu_id_start = cpu_id = 0` (single CPU).  It stores the registration per task
+and supports clearing with `rseq(NULL, 0, 0, 0)`.  Preemption/abort and
+`rseq_cs` critical-section restart are not implemented.
 
-## 4. Signals and thread groups
+## 5. Namespaces and clone3
 
-Each thread has its own `pending` and `blocked` masks; handlers, flags and
-restorer are copied from the parent at clone.  `tkill(tid, sig)` targets the
-exact tid and `tgkill(tgid, tid, sig)` additionally validates the group ID.
-A delivered signal uses the thread's mmap stack as its signal frame; the old
-main-stack lower-bound check is relaxed for `pid != tgid` because musl thread
-stacks live in the mmap region rather than just below `USER_STACK_TOP`.
+`nsproxy_t` is a reference-counted per-task namespace proxy holding UTS
+`nodename`/`domainname` and namespace IDs.  `uname` reports the current
+namespace's nodename; `sethostname`/`setdomainname` update the current proxy,
+so `unshare(CLONE_NEWUTS)` gives a task a private hostname that is inherited
+by later forks.  `CLONE_NEWNS` gives a private `fs_struct` (cwd/root/umask).
+The remaining namespace flags (`CLONE_NEWIPC`, `CLONE_NEWNET`, `CLONE_NEWPID`,
+`CLONE_NEWUSER`, `CLONE_NEWCGROUP`) allocate a distinct namespace proxy ID in
+`clone`/`clone3`/`unshare`, but do not yet isolate the corresponding kernel
+subsystem (there is no per-net interface stack, PID translation, mount table,
+IPC namespace, user namespace mapping or cgroup hierarchy).  `setns` is not
+implemented.
 
-`kill(2)` still targets the group leader for a positive PID rather than
-choosing an arbitrary unblocked thread; full process-wide signal fanout,
-`rt_sigqueueinfo`/`rt_tgsigqueueinfo` and signalfd remain unimplemented.
-`sigaction` handler changes are per-thread copied state (CLONE_SIGHAND does
-not broadcast changes to sibling threads), and CLONE_FILES/CLONE_FS are
-accepted but currently copy fd/cwd tables.  These are the main compatibility
-limits outside basic pthread create/join/mutex/signal use.
+`clone3(2)` (435) accepts the Linux i386 `struct clone_args` layout (up to the
+11-u64-vector size), shared/COW creation, `stack`/`stack_size`
+(`child_stack = stack + stack_size`), TLS, parent/child tid pointers and the
+same namespace flags.  `set_tid`, `set_tid_size`, `pidfd` and `cgroup` are
+rejected with `-EINVAL`; `exit_signal` is not separately stored.  Without
+`CLONE_THREAD`, clone3 uses the COW fork path.
 
-## 5. Syscall summary
+## 6. Signals and thread groups
 
-Newly/effectively supported thread-related i386 calls:
+- `tkill(tid, sig)` targets the exact TID and `tgkill(tgid, tid, sig)` checks
+  the group ID.
+- `kill(pid, sig)` validates the process ID and fans the signal out to every
+  non-zombie thread in the `tgid`.
+- `rt_tgsigqueueinfo(tgid, tid, sig, info)` validates the target and
+  user-siginfo pointer, accepts the payload, and queues the signal on the
+  target thread (the siginfo payload is not stored in pending state).
+- `getpid()` returns `tgid`; `gettid()` returns `pid`.  `kill(0,...)` and
+  process-group kill iterate all tasks as before.
+- `rt_sigqueueinfo`178, signalfd, full queued real-time siginfo delivery and
+  setns remain outside the implemented surface.
 
-| Nr | Call | Notes |
-| --- | --- | --- |
-| 1 / 252 | `exit` / `exit_group` | thread-only / group exit |
-| 120 | `clone` | shared-VM CLONE_THREAD path, TLS, tid pointers |
-| 224 | `gettid` | returns per-thread `pid` |
-| 20 / 64 | `getpid` / `getppid` | `getpid` returns `tgid` |
-| 238 / 270 | `tkill` / `tgkill` | per-thread signal delivery |
-| 240 | `futex` | WAIT/WAKE and bitset forms, timeout on WAIT |
-| 241 / 242 | `sched_setaffinity` / `sched_getaffinity` | single-CPU mask 0/1 |
-| 258 | `set_tid_address` | exit clear-tid + futex wake |
-| 311 / 312 | `set_robust_list` / `get_robust_list` | registration only |
+## 7. Syscall summary
 
-Other Linux thread UAPI (`clone3`, `rseq`, `futex_waitv`, PI futexes,
-`rt_tgsigqueueinfo`, `gettid`-adjacent `/proc` task files, namespaces and
-exec-kills-siblings semantics) is not implemented; see
-[linux-cap.md](linux-cap.md) and [syscalls.md](syscalls.md) for the full audit
-against the vendored Linux 3.2 baseline.
+Effective thread-related calls: `exit`1/`exit_group`252, `clone`120,
+`clone3`435, `unshare`310, `gettid`224, `getpid`20/`getppid`64, `tkill`238,
+`tgkill`270, `rt_tgsigqueueinfo`335, `futex`240 (WAIT/WAKE/REQUEUE/PI/WAKE_OP),
+`futex_waitv`449, `sched_setaffinity`241/`sched_getaffinity`242,
+`set_tid_address`258, `set_robust_list`311/`get_robust_list`312, `rseq`386.
+`set_robust_list` registration length is capped at 4096 bytes; affinity is a
+single-CPU CPU-0 mask stub.
 
-## 6. Validation
+## 8. Validation
 
-A temporary dynamically linked musl program (`threadtest`, not shipped in the
-final image) ran in QEMU with the normal userland and reported
-`THREAD RESULT OK` after:
+Two temporary dynamically linked musl programs (not shipped in the final
+image) were run in QEMU with the normal userland:
 
-- two `pthread_create` workers with distinct `gettid()` values (4, 5 vs main
-  tgid 3), each taking a mutex and incrementing a shared counter 200 times;
-- a futex wait in worker 0 and `FUTEX_WAKE` from the main thread;
-- `pthread_join` returning the worker return values and `counter=400`;
-- a third thread waiting for `pthread_kill(SIGUSR1)`, with the handler
-  delivered on its mmap stack and `sig_seen=1`;
-- `pthread_join` returning the signal thread's result.
+- `threadtest` reported `THREAD RESULT OK`: two pthread workers with distinct
+  `gettid()` values, shared mutex/counter `counter=400`, futex WAIT/WAKE,
+  `pthread_join` return values 42/43, and `pthread_kill(SIGUSR1)` delivered on
+  the worker's mmap stack.
+- `advtest` reported `ADV RESULT OK` and covered:
+  - CLONE_FILES shared close, CLONE_FS shared `chdir`/`umask`, and
+    CLONE_SIGHAND handler replacement from another thread;
+  - `rt_tgsigqueueinfo` targeting one TID;
+  - `kill(getpid(), SIGUSR2)` fanout (`fanout_seen == 2`);
+  - robust-list exit walk setting `FUTEX_OWNER_DIED`;
+  - `FUTEX_LOCK_PI`/`FUTEX_UNLOCK_PI`, `futex_waitv`, `FUTEX_CMP_REQUEUE`;
+  - `rseq(386)` register/unregister;
+  - clone3 CLONE_THREAD creation with a prepared return stack;
+  - `unshare(CLONE_NEWUTS)` hostname isolation and `CLONE_NEWNET` creation;
+  - `execve` from a forked multithreaded child killing its busy sibling and
+    executing `/bin/echo` successfully.
 
-The existing networking/QEMU tests and the CPU model matrix are run before
-commit; the temporary test binary and temporary initramfs inclusion are
-removed before the final image is rebuilt.
+The standard networking/QEMU smoke suite and the CPU model matrix are run
+again before the final commit.  Namespace isolation for net/IPC/PID/user/
+mount/cgroup and PI priority inheritance are the main remaining behavioral
+gaps despite the syscall and object-model implementations above.
