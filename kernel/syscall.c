@@ -5660,6 +5660,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_ACCT: return sys_acct_legacy((const char *)arg1);
         case SYS_SYSLOG: return sys_syslog_legacy((int)arg1, (void *)arg2, (int)arg3);
         case SYS_ADJTIMEX: return sys_adjtimex_legacy((void *)arg1);
+        case SYS_PERF_EVENT_OPEN: return sys_perf_event_open_legacy((void *)arg1, (int)arg2, (int)arg3, (int)arg4, (unsigned long)arg5);
         case SYS_PSELECT6: return sys_pselect6_legacy((int)arg1, (void *)arg2, (void *)arg3, (void *)arg4, (void *)arg5, (void *)arg6);
         case SYS_PPOLL: return sys_ppoll_legacy((struct pollfd *)arg1, (int)arg2, (void *)arg3, (void *)arg4, (size_t)arg5);
         case SYS_PROCESS_VM_READV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 0);
@@ -5671,7 +5672,6 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_PUTPMSG: case SYS_PIVOT_ROOT:
         case SYS_VSERVER:
         case SYS_KEXEC_LOAD:
-        case SYS_PERF_EVENT_OPEN:
         case SYS_CLOCK_ADJTIME:
             return sys_phase3_unavailable();
 

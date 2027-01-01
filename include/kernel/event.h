@@ -11,6 +11,7 @@
 #define EVENT_TYPE_MQ 5
 #define EVENT_TYPE_INOTIFY 6
 #define EVENT_TYPE_FANOTIFY 7
+#define EVENT_TYPE_PERF 8
 
 int event_read(void *obj, int type, void *buf, size_t count, int nonblock);
 int event_write(void *obj, int type, const void *buf, size_t count, int nonblock);
@@ -30,5 +31,6 @@ int sys_timerfd_settime(int fd, int flags, void *new_value, void *old_value);
 int sys_timerfd_gettime(int fd, void *value);
 int sys_signalfd(int fd, void *mask, size_t sigsetsize);
 int sys_signalfd4(int fd, void *mask, int flags, size_t sigsetsize);
+int sys_perf_event_open_legacy(void *attr, int pid, int cpu, int group_fd, unsigned long flags);
 
 #endif

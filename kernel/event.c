@@ -89,6 +89,8 @@ int sys_eventfd(unsigned int initval, int flags)
 
 #define U64MAX 0xFFFFFFFFFFFFFFFFULL
 
+typedef struct perf_obj { int config; uint32_t target_pid; int flags; } perf_obj_t;
+
 int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
 {
     if (type == EVENT_TYPE_EVENTFD) {
@@ -104,6 +106,16 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
         e->count -= v;
         memcpy(buf, &v, 8);
         wake_up(&select_wq);
+        return 8;
+    }
+    if (type == EVENT_TYPE_PERF) {
+        perf_obj_t *pf = (perf_obj_t *)obj;
+        if (count < 8) return -EINVAL;
+        task_struct_t *t = (pf->target_pid == 0) ? current : find_task_by_pid(pf->target_pid);
+        uint64_t val = 0;
+        if (t && (pf->config == 0 || pf->config == 1))
+            val = ((uint64_t)t->uticks + t->sticks) * 10000000ULL;
+        memcpy(buf, &val, 8);
         return 8;
     }
     if (type == EVENT_TYPE_SIGNALFD) {
@@ -219,6 +231,7 @@ int event_poll_obj(void *obj, int type, int flags)
         signalfd_obj_t *sf = (signalfd_obj_t *)obj;
         return (current->pending & sf->mask) ? POLLIN : 0;
     }
+    if (type == EVENT_TYPE_PERF) return POLLIN | POLLOUT;
     if (type == EVENT_TYPE_INOTIFY || type == EVENT_TYPE_FANOTIFY) return inotify_poll_obj(obj);
     if (type == EVENT_TYPE_EPOLL) return 0;
     return 0;
@@ -234,7 +247,8 @@ void event_close_obj(void *obj, int type)
     if (type == EVENT_TYPE_MQ) {
         posix_mq_close_handle(obj);
     } else if (type == EVENT_TYPE_EVENTFD || type == EVENT_TYPE_TIMERFD ||
-        type == EVENT_TYPE_SIGNALFD || type == EVENT_TYPE_EPOLL) {
+        type == EVENT_TYPE_SIGNALFD || type == EVENT_TYPE_EPOLL ||
+        type == EVENT_TYPE_PERF) {
         if (type == EVENT_TYPE_EPOLL) {
             epoll_obj_t *e = (epoll_obj_t *)obj;
             list_head_t *p, *n;
@@ -457,4 +471,32 @@ int sys_signalfd4(int fd, void *umask, int flags, size_t sigsetsize)
 int sys_signalfd(int fd, void *umask, size_t sigsetsize)
 {
     return sys_signalfd4(fd, umask, 0, sigsetsize);
+}
+
+int sys_perf_event_open_legacy(void *attr, int pid, int cpu, int group_fd, unsigned long flags)
+{
+    if (!attr || !valid_user_pointer(attr, 64)) return -EFAULT;
+    if (flags & ~0x08UL) return -EINVAL;
+    unsigned char raw[64]; memset(raw, 0, sizeof(raw));
+    if (copy_from_user(raw, attr, sizeof(raw)) < 0) return -EFAULT;
+    uint32_t type, sz; uint64_t config;
+    memcpy(&type, raw, 4); memcpy(&sz, raw + 4, 4); memcpy(&config, raw + 8, 8);
+    (void)sz;
+    if (type != 1 || config > 9) return -EINVAL; /* PERF_TYPE_SOFTWARE */
+    if (pid < -1 || cpu < -1 || cpu > 0) return -EINVAL;
+    if (pid > 0) {
+        task_struct_t *t = find_task_by_pid((uint32_t)pid);
+        if (!t) return -ESRCH;
+        if (t != current && current->euid != 0 && current->euid != t->uid) return -EPERM;
+    }
+    if (group_fd != -1) return -EINVAL;
+    perf_obj_t *o = (perf_obj_t *)kalloc(sizeof(*o));
+    if (!o) return -ENOMEM;
+    memset(o, 0, sizeof(*o));
+    o->config = (int)config;
+    o->target_pid = (pid > 0) ? (uint32_t)pid : 0;
+    o->flags = (int)(flags & 0x08UL);
+    int fd = fs_alloc_event_fd(o, EVENT_TYPE_PERF, O_RDONLY | (flags ? O_NONBLOCK : 0), flags & 0x08UL);
+    if (fd < 0) { kfree(o); return fd; }
+    return fd;
 }
