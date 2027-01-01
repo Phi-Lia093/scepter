@@ -2723,6 +2723,7 @@ int sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void *uinfo)
     struct linux_siginfo info;
     memset(&info, 0, sizeof(info));
     if (uinfo && copy_from_user(&info, uinfo, sizeof(info)) < 0) return -EFAULT;
+    if (info.si_code > 0) return -EPERM;
     info.si_signo = sig;
     return send_signal_info((uint32_t)tid, sig, &info);
 }
@@ -4315,11 +4316,14 @@ static int sys_rt_sigqueueinfo_legacy(int pid, int sig, void *uinfo)
     if (pid <= 0 || sig < 0 || sig >= NSIG) return -EINVAL;
     if (uinfo && (!valid_user_pointer(uinfo, sizeof(struct linux_siginfo)))) return -EFAULT;
     task_struct_t *t = find_task_by_pid((uint32_t)pid);
-    if (!t || t->state == TASK_ZOMBIE) return -ESRCH;
+    if (!t || t->state == TASK_ZOMBIE || !t->sighand) return -ESRCH;
+    if (current->euid != 0 && current->euid != t->uid && current->uid != t->uid)
+        return -EPERM;
     if (sig == 0) return 0;
     struct linux_siginfo info;
     memset(&info, 0, sizeof(info));
     if (uinfo && copy_from_user(&info, uinfo, sizeof(info)) < 0) return -EFAULT;
+    if (info.si_code > 0) return -EPERM;
     info.si_signo = sig;
     return send_signal_info((uint32_t)pid, sig, &info);
 }

@@ -290,11 +290,17 @@ static int signal_queue_info(task_struct_t *task, int sig,
         def.si_code = 0;
         info = &def;
     }
-    int queued = 0;
-    list_head_t *qp;
-    list_for_each(qp, &task->sigqueue) queued++;
+    uint32_t queued = 0;
+    extern list_head_t *task_list_head(void);
+    list_head_t *tl = task_list_head(), *tp;
+    list_for_each(tp, tl) {
+        task_struct_t *t = list_entry(tp, task_struct_t, task_list);
+        if (t->pid == 0 || t->uid != task->uid) continue;
+        list_head_t *qp;
+        list_for_each(qp, &t->sigqueue) queued++;
+    }
     uint32_t lim = task->rlimit_cur[RLIMIT_SIGPENDING];
-    if (lim != RLIM_INFINITY && (uint32_t)queued >= lim)
+    if (lim != RLIM_INFINITY && queued >= lim)
         return -EAGAIN;
     sigqueue_node_t *n = (sigqueue_node_t *)kalloc(sizeof(*n));
     if (!n) return -ENOMEM;

@@ -108,4 +108,4 @@ script; commit and push.
 
 ## Area progress
 
-- **Signals (in progress):** queued siginfo payload support added for `rt_sigqueueinfo`/`rt_tgsigqueueinfo`; do_signal/sigtimedwait/signalfd consume the queued record. NSIG=65/64-signal numbers and 64-bit masks are now implemented; multiple queued real-time instances now work (bounded per-task queue); per-task RLIMIT_SIGPENDING queue limit is now enforced; per-user accounting and remaining signalfd/signal edge semantics are still pending.
+- **Signals (in progress):** queued siginfo payload support added for `rt_sigqueueinfo`/`rt_tgsigqueueinfo`; do_signal/sigtimedwait/signalfd consume the queued record. NSIG=65/64-signal numbers and 64-bit masks are now implemented; multiple queued real-time instances now work (bounded per-task queue); per-UID RLIMIT_SIGPENDING queue accounting is enforced and sigqueueinfo validates ownership/si_code; remaining signalfd/signal edge semantics are still pending.
