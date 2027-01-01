@@ -3,6 +3,7 @@
  * ============================================================================ */
 
 #include "mm/pagefault.h"
+#include "kernel/cgroup.h"
 #include "mm/swap.h"
 #include "mm/vma.h"
 #include "paging.h"
@@ -83,9 +84,14 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
         return 0;
     }
 
+    /* cgroup memory controller charge. */
+    if (cgroup_mem_charge(task) < 0)
+        return -1;
+
     /* Allocate a user page, preferring highmem. */
     uint64_t page_phys = page_alloc_user_page();
     if (!page_phys) {
+        cgroup_mem_uncharge(task);
         printk("[PAGEFAULT] Failed to allocate physical page\n");
         return -1;
     }
@@ -97,6 +103,7 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
         void *scratch = page_alloc(PAGE_SIZE);
         if (!scratch) {
             page_free_phys(page_phys);
+            cgroup_mem_uncharge(task);
             return -1;
         }
         memset(scratch, 0, PAGE_SIZE);
@@ -111,6 +118,7 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
         if (!map) {
             page_free(scratch);
             page_free_phys(page_phys);
+            cgroup_mem_uncharge(task);
             return -1;
         }
         memcpy(map, scratch, PAGE_SIZE);
@@ -120,6 +128,7 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
         void *map = kmap_page(page_phys);
         if (!map) {
             page_free_phys(page_phys);
+            cgroup_mem_uncharge(task);
             return -1;
         }
         memset(map, 0, PAGE_SIZE);
@@ -132,6 +141,7 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
     if (mmu_map_user(task, vaddr, page_phys, pte_flags) < 0) {
         printk("[PAGEFAULT] Failed to map page\n");
         page_free_phys(page_phys);
+        cgroup_mem_uncharge(task);
         return -1;
     }
 

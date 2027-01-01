@@ -255,6 +255,11 @@ void panic_isr(regs_t *r)
                 }
             }
         }
+        /* User faults may allocate pages and, on failure, terminate the
+         * task.  Exit cleanup writes user memory (clear_child_tid etc.), so
+         * handle user faults with the task's user page directory active. */
+        if (r->err_code & 0x4)
+            write_cr3(r->cr3_saved);
         page_fault_handler(r->err_code, fault_addr);
         /* If we get here, the page fault was handled successfully */
         return;

@@ -11,5 +11,7 @@ uint32_t cgroup_root_id(void);
 uint32_t cgroup_ns_root_id(void);
 uint32_t cgroup_ns_create(uint32_t parent_ns, uint32_t root_cg);
 uint32_t cgroup_ns_root(uint32_t cgns_id);
+int cgroup_mem_charge(struct task_struct *t);
+void cgroup_mem_uncharge(struct task_struct *t);
 
 #endif

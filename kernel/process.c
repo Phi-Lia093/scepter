@@ -62,6 +62,7 @@ static void do_exit_common(int status, int group)
         task->exit_code = (status & 0xff) << 8;
 
     if (is_leader && task->pid != 0) acct_process_exit(task);
+    cgroup_mem_uncharge(task);
 
     /* PTRACE_EVENT_EXIT: stop the tracee before it is torn down. */
     if (task->pid != 0)

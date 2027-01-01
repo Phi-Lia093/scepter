@@ -160,6 +160,7 @@ typedef struct task_struct {
     uint32_t      tgid;          /* thread-group ID (process PID)   */
     uint32_t      ppid;
     uint32_t      cgroup_id;     /* cgroup node membership                */
+    uint32_t      cg_mem_pages;  /* pages charged to cgroup memory limit  */
     uint32_t      pid_ns;        /* own PID namespace id                  */
     uint8_t       pid_ns_depth;
     uint32_t      pid_ns_ids[8]; /* own .. root PID namespace ids          */

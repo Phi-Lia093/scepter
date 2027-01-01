@@ -26,6 +26,7 @@ typedef struct {
     char release_agent[128];
     uint32_t cpu_shares;
     uint64_t memory_limit;
+    uint64_t mem_charged_pages;
 } cg_node_t;
 
 typedef struct {
@@ -279,9 +280,35 @@ static int cg_generate(cg_node_t *n, int ftype, cgbuf_t *b)
     case CG_FILE_MEM_LIMIT:
         cg_putu(b, n->memory_limit); cg_puts(b, "\n"); return 0;
     case CG_FILE_MEM_USAGE:
-        cg_puts(b, "0\n"); return 0;
+        cg_putu(b, n->mem_charged_pages * 4096ULL); cg_puts(b, "\n"); return 0;
     }
     return -1;
+}
+
+int cgroup_mem_charge(task_struct_t *t)
+{
+    if (!t) return 0;
+    cg_node_t *n = cg_find_base(t->cgroup_id ? t->cgroup_id : 1);
+    if (!n) return 0;
+    if (n->memory_limit != 0x7FFFFFFFFFFFFFFFULL &&
+        (n->mem_charged_pages + 1) * 4096ULL > n->memory_limit)
+        return -ENOMEM;
+    n->mem_charged_pages++;
+    t->cg_mem_pages++;
+    return 0;
+}
+
+void cgroup_mem_uncharge(task_struct_t *t)
+{
+    if (!t || !t->cg_mem_pages) return;
+    cg_node_t *n = cg_find_base(t->cgroup_id ? t->cgroup_id : 1);
+    if (n) {
+        if (n->mem_charged_pages >= t->cg_mem_pages)
+            n->mem_charged_pages -= t->cg_mem_pages;
+        else
+            n->mem_charged_pages = 0;
+    }
+    t->cg_mem_pages = 0;
 }
 
 static int cgfs_mount(int dev_id, int part_id, void **fs_private)
