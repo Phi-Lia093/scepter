@@ -116,4 +116,4 @@ script; commit and push.
 
 - **Files, directories and metadata (in progress):** tee/vmsplice basic pipe semantics added; inotify overflow coalescing, directory child names, rename move cookies and IN_IGNORED on rm_watch added; xattr getxattr copy/ERANGE and rename/unlink lifecycle hooks fixed; remaining splice zero-copy/offset, inode-backed xattr, full inotify/fanotify semantics, file-handle/quotactl/etc. are pending.
 
-- **IPC, synchronization and event notification (in progress):** POSIX mq SIGEV_SIGNAL notification and atomic blocking SysV semop/GETALL/SETALL added; SysV shared memory, SEM_UNDO edge semantics, async AIO, keyctl and futex/notification edge cases remain pending.
+- **IPC, synchronization and event notification (in progress):** POSIX mq SIGEV_SIGNAL notification and atomic blocking SysV semop/GETALL/SETALL added; AIO deferred/asynchronous submission and pending cancellation added; SysV shared memory, SEM_UNDO edge semantics, keyctl and futex/notification edge cases remain pending.
