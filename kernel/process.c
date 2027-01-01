@@ -3,6 +3,7 @@
  * ============================================================================ */
 
 #include "kernel/process.h"
+#include "kernel/sysvipc.h"
 #include "kernel/syscall.h"
 #include "kernel/sched.h"
 #include "kernel/exec.h"
@@ -43,6 +44,7 @@ static void do_exit_common(int status, int group)
 {
     task_struct_t *task = current;
     int is_leader = (task->pid == task->tgid);
+    if (is_leader && task->pid != 0) sysvipc_sem_exit(task);
     
     /* Encode the wait status (POSIX layout):
      *   - normal exit(code)          -> (code & 0xff) << 8

@@ -11,4 +11,6 @@ int sys_semget(int key, int nsems, int flag);
 int sys_semop(int id, void *sops, unsigned nsops);
 int sys_semctl(int id, int semnum, int cmd, unsigned long arg);
 int sys_shmget(int key, size_t size, int flag);
+struct task_struct;
+void sysvipc_sem_exit(struct task_struct *task);
 #endif

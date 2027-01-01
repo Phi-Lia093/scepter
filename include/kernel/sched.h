@@ -136,6 +136,12 @@ typedef struct files_struct {
  * Task Structure
  * ========================================================================= */
 
+typedef struct sem_undo_entry {
+    int used;
+    int semid;
+    int16_t adj[16];
+} sem_undo_entry_t;
+
 typedef struct task_struct {
     /* ---- Process Identity ---- */
     uint32_t      pid;           /* Linux TID (per-thread)          */
@@ -206,6 +212,7 @@ typedef struct task_struct {
     uint64_t      pending;            /* pending signal mask (bit i = signal i) */
     uint64_t      blocked;            /* blocked signal mask                    */
     list_head_t   sigqueue;           /* queued siginfo for pending signals      */
+    sem_undo_entry_t sem_undo[4];     /* SysV SEM_UNDO adjustments                */
     sighand_struct_t *sighand;   /* shared signal dispositions (CLONE_SIGHAND) */
     nsproxy_t      *ns;         /* UTS/IPC/net/pid namespace identity */
     uint32_t      altstack_sp;        /* sigaltstack base (0 = disabled)        */

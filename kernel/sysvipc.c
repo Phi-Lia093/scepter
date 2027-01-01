@@ -16,6 +16,7 @@ extern wait_queue_head_t select_wq;
 #define IPC_STAT 2
 #define IPC_PRIVATE 0
 #define MSG_NOERROR 010000
+#define SEM_UNDO 0x1000
 
 #define MAXVQ 32
 typedef struct vmsg { struct vmsg *next; long type; size_t len; unsigned char *data; } vmsg_t;
@@ -82,6 +83,34 @@ int sys_semget(int key, int nsems, int flag) {
     for(int i=0;i<SEM_MAX;i++)if(!vsems[i].used){memset(&vsems[i],0,sizeof(vsems[i]));vsems[i].used=1;vsems[i].key=key;vsems[i].id=next_id++;vsems[i].nsems=nsems;return vsems[i].id;}
     return -ENOSPC;
 }
+static sem_undo_entry_t *sem_undo_for(task_struct_t *task, int semid, int create)
+{
+    for (int i=0;i<4;i++) if (task->sem_undo[i].used && task->sem_undo[i].semid==semid) return &task->sem_undo[i];
+    if (!create) return NULL;
+    for (int i=0;i<4;i++) if (!task->sem_undo[i].used) {
+        memset(&task->sem_undo[i],0,sizeof(task->sem_undo[i]));
+        task->sem_undo[i].used=1; task->sem_undo[i].semid=semid;
+        return &task->sem_undo[i];
+    }
+    return NULL;
+}
+void sysvipc_sem_exit(struct task_struct *task)
+{
+    if (!task) return;
+    for (int i=0;i<4;i++) {
+        sem_undo_entry_t *u=&task->sem_undo[i];
+        if (!u->used) continue;
+        vsem_t *s=find_sem(u->semid);
+        if (s) for (int j=0;j<s->nsems && j<16;j++) s->val[j]+=u->adj[j];
+        memset(u,0,sizeof(*u));
+    }
+    wake_up(&select_wq);
+}
+static void sem_undo_record(task_struct_t *task, int semid, int num, int op)
+{
+    sem_undo_entry_t *u=sem_undo_for(task,semid,1);
+    if (u && num>=0 && num<16) u->adj[num]-=(int16_t)op;
+}
 struct sembuf_x { uint16_t num, op, flg; };
 int sys_semop(int id, void *usops, unsigned nsops) {
     vsem_t *s=find_sem(id); if(!s)return -EINVAL;
@@ -109,6 +138,7 @@ int sys_semop(int id, void *usops, unsigned nsops) {
         for(unsigned i=0;i<nsops;i++){
             int op=(int16_t)ops[i].op;
             s->val[ops[i].num]+=op;
+            if(ops[i].flg & SEM_UNDO) sem_undo_record(current, s->id, ops[i].num, op);
         }
         wake_up(&select_wq);
         return 0;
