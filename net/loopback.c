@@ -25,6 +25,7 @@ void loopback_init(void)
     g_lo.flags   = NET_IF_UP | NET_IF_LOOPBACK;
     g_lo.mtu     = NET_MTU_LOOPBACK;
     g_lo.ip[0]   = 127; g_lo.ip[1] = 0; g_lo.ip[2] = 0; g_lo.ip[3] = 1;
+    g_lo.ip6[15] = 1;                    /* ::1 */
     g_lo.netmask[0] = 255; g_lo.netmask[1] = 0; g_lo.netmask[2] = 0; g_lo.netmask[3] = 0;
     g_lo.transmit = lo_transmit;
 

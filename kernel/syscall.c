@@ -3649,7 +3649,8 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_SOCKET:
             return sock_sys_socket((int)arg1, (int)arg2, (int)arg3);
         case SYS_SOCKETPAIR:
-            return -EOPNOTSUPP;
+            return sock_sys_socketpair((int)arg1, (int)arg2, (int)arg3,
+                                       (int *)arg4);
         case SYS_BIND:
             return sock_sys_bind((int)arg1, (const void *)arg2, arg3);
         case SYS_CONNECT:
@@ -3686,8 +3687,12 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
             return sock_sys_getsockopt((int)arg1, (int)arg2, (int)arg3,
                                        (void *)arg4, (uint32_t *)arg5);
         case SYS_RECVMMSG:
+            return sock_sys_recvmmsg((int)arg1, (void *)arg2,
+                                     (unsigned int)arg3, (unsigned int)arg4,
+                                     (void *)arg5);
         case SYS_SENDMMSG:
-            return -ENOSYS;
+            return sock_sys_sendmmsg((int)arg1, (void *)arg2,
+                                     (unsigned int)arg3, (unsigned int)arg4);
 
         case SYS_FCNTL:
         case SYS_FCNTL64:

@@ -17,11 +17,14 @@
 #define AF_UNIX         1
 #define AF_INET         2
 #define AF_INET6        10
+#define AF_NETLINK      16
 #define AF_PACKET       17
 #define PF_UNIX         AF_UNIX
 #define PF_INET         AF_INET
 #define PF_INET6        AF_INET6
+#define PF_NETLINK      AF_NETLINK
 #define PF_PACKET       AF_PACKET
+#define NETLINK_ROUTE   0
 
 #define SOCK_STREAM     1
 #define SOCK_DGRAM      2
@@ -33,6 +36,8 @@
 #define IPPROTO_ICMP    1
 #define IPPROTO_TCP     6
 #define IPPROTO_UDP     17
+#define IPPROTO_IPV6    41
+#define IPPROTO_ICMPV6  58
 #define IPPROTO_RAW     255
 
 #define SOL_SOCKET      1
@@ -117,6 +122,8 @@
 #define SIOCGIFMTU      0x8921
 #define SIOCSIFMTU      0x8922
 #define SIOCGIFHWADDR   0x8927
+#define SIOCGIFTXQLEN   0x8942
+#define SIOCSIFTXQLEN   0x8943
 #define SIOCGIFINDEX    0x8933
 #define SIOCADDRT       0x890B
 #define SIOCDELRT       0x890C
@@ -136,6 +143,19 @@ struct sockaddr_in {
     struct in_addr sin_addr;
     uint8_t  sin_zero[8];
 };
+
+struct in6_addr {
+    uint8_t s6_addr[16];
+};
+
+struct sockaddr_in6 {
+    uint16_t       sin6_family;
+    uint16_t       sin6_port;
+    uint32_t       sin6_flowinfo;
+    struct in6_addr sin6_addr;
+    uint32_t       sin6_scope_id;
+};
+
 
 struct sockaddr_storage {
     uint16_t ss_family;
@@ -189,6 +209,125 @@ struct ifconf {
     } ifc_ifcu;
 };
 
+/* ---- Linux netlink / rtnetlink ABI subset ---- */
+#define NLMSG_NOOP      1
+#define NLMSG_ERROR     2
+#define NLMSG_DONE      3
+#define NLMSG_OVERRUN   4
+
+#define NLM_F_REQUEST   0x0001
+#define NLM_F_MULTI     0x0002
+#define NLM_F_ACK       0x0004
+#define NLM_F_ECHO      0x0008
+#define NLM_F_ROOT      0x0100
+#define NLM_F_MATCH     0x0200
+#define NLM_F_ATOMIC    0x0400
+#define NLM_F_DUMP      (NLM_F_ROOT | NLM_F_MATCH)
+#define NLM_F_REPLACE   0x0100
+#define NLM_F_EXCL      0x0200
+#define NLM_F_CREATE    0x0400
+#define NLM_F_APPEND    0x0800
+
+#define RTM_NEWLINK     16
+#define RTM_DELLINK     17
+#define RTM_GETLINK     18
+#define RTM_SETLINK     19
+#define RTM_NEWADDR     20
+#define RTM_DELADDR     21
+#define RTM_GETADDR     22
+#define RTM_NEWROUTE    24
+#define RTM_DELROUTE    25
+#define RTM_GETROUTE    26
+#define RTM_NEWNEIGH    28
+#define RTM_DELNEIGH    29
+#define RTM_GETNEIGH    30
+
+#define IFLA_ADDRESS    1
+#define IFLA_BROADCAST  2
+#define IFLA_IFNAME     3
+#define IFLA_MTU        4
+#define IFLA_QDISC      6
+#define IFLA_TXQLEN     13
+#define IFLA_OPERSTATE  16
+#define IFLA_LINKMODE   17
+#define IFLA_STATS64    23
+
+#define IFA_ADDRESS     1
+#define IFA_LOCAL       2
+#define IFA_LABEL       3
+#define IFA_BROADCAST   4
+
+#define RTA_DST         1
+#define RTA_SRC         2
+#define RTA_IIF         3
+#define RTA_OIF         4
+#define RTA_GATEWAY     5
+#define RTA_PRIORITY    6
+#define RTA_PREFSRC     7
+#define RTA_METRICS     8
+
+#define RT_TABLE_MAIN   254
+#define RT_SCOPE_UNIVERSE 0
+#define RT_SCOPE_LINK   253
+#define RT_SCOPE_HOST   254
+#define RTPROT_BOOT     3
+#define RTPROT_KERNEL   2
+#define RTN_UNICAST     1
+
+struct sockaddr_nl {
+    uint16_t nl_family;
+    uint16_t nl_pad;
+    uint32_t nl_pid;
+    uint32_t nl_groups;
+};
+
+struct nlmsghdr {
+    uint32_t nlmsg_len;
+    uint16_t nlmsg_type;
+    uint16_t nlmsg_flags;
+    uint32_t nlmsg_seq;
+    uint32_t nlmsg_pid;
+};
+
+struct nlmsgerr {
+    int32_t           error;
+    struct nlmsghdr   msg;
+};
+
+struct ifinfomsg {
+    uint8_t  ifi_family;
+    uint8_t  __ifi_pad;
+    uint16_t ifi_type;
+    int32_t  ifi_index;
+    uint32_t ifi_flags;
+    uint32_t ifi_change;
+};
+
+struct ifaddrmsg {
+    uint8_t  ifa_family;
+    uint8_t  ifa_prefixlen;
+    uint8_t  ifa_flags;
+    uint8_t  ifa_scope;
+    uint32_t ifa_index;
+};
+
+struct rtmsg {
+    uint8_t  rtm_family;
+    uint8_t  rtm_dst_len;
+    uint8_t  rtm_src_len;
+    uint8_t  rtm_tos;
+    uint8_t  rtm_table;
+    uint8_t  rtm_protocol;
+    uint8_t  rtm_scope;
+    uint8_t  rtm_type;
+    uint32_t rtm_flags;
+};
+
+struct rtattr {
+    uint16_t rta_len;
+    uint16_t rta_type;
+};
+
 /* socketcall numbers from the Linux i386 ABI */
 #define SC_SOCKET       1
 #define SC_BIND         2
@@ -230,6 +369,10 @@ typedef enum {
     SOCK_KIND_UDP,
     SOCK_KIND_TCP,
     SOCK_KIND_RAW_ICMP,
+    SOCK_KIND_RAW_IP,
+    SOCK_KIND_UNIX,
+    SOCK_KIND_PACKET,
+    SOCK_KIND_NETLINK,
 } sock_kind_t;
 
 typedef enum {
@@ -248,8 +391,15 @@ typedef enum {
 
 typedef struct sock_dgram {
     uint8_t  src_ip[4];
+    uint8_t  src_ip6[16];
+    uint8_t  family;
     uint16_t src_port;
     uint16_t len;
+    uint8_t  src_mac[6];
+    uint16_t ifindex;
+    uint16_t protocol;        /* EtherType in host order */
+    uint8_t  pkttype;
+    uint8_t  reserved;
     uint8_t  data[SOCK_DGRAM_MAX];
 } sock_dgram_t;
 
@@ -290,6 +440,11 @@ typedef struct socket {
     int          accept_tail;
     int          accept_count;
     struct socket *parent;
+    struct socket *peer;          /* AF_UNIX socketpair peer */
+    int          ifindex;         /* AF_PACKET bound ifindex (0 = all) */
+    uint16_t     packet_proto;    /* AF_PACKET sll_protocol (network order) */
+    uint32_t     nl_pid;          /* AF_NETLINK local port id */
+    uint32_t     nl_groups;       /* AF_NETLINK multicast groups */
 
     uint8_t     *rx_buf;
     uint8_t     *tx_buf;
@@ -312,6 +467,21 @@ typedef struct socket {
     uint32_t     retrans_at;
     int          retrans_count;
     uint32_t     timewait_at;
+
+    /* Advanced TCP state: congestion control, options, out-of-order buffer. */
+    uint32_t     snd_cwnd;
+    uint32_t     snd_ssthresh;
+    uint16_t     mss_peer;
+    uint8_t      snd_wscale;
+    uint8_t      rcv_wscale;
+    uint8_t      sack_ok;
+    uint16_t     dup_acks;
+    uint8_t     *ooo_buf;
+    uint8_t     *ooo_valid;
+
+    /* IPv6 endpoint addresses (AF_INET6 sockets). */
+    uint8_t      local_ip6[16];
+    uint8_t      remote_ip6[16];
 } socket_t;
 
 /* ---- socket layer, implemented in net/socket.c ---- */
@@ -338,6 +508,17 @@ int  sock_udp_sendto(socket_t *s, const void *data, uint32_t len,
 int  sock_udp_local_port(socket_t *s);
 
 /* Called by protocol receive paths. */
+void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len);
+int sock_netlink_handle(socket_t *s, const uint8_t *data, uint32_t len);
+int sock_udp6_sendto(socket_t *s, const void *data, uint32_t len,
+                     const uint8_t dst_ip6[16], uint16_t dst_port,
+                     int flags, net_iface_t *force_iface);
+void sock_udp6_deliver(net_iface_t *iface, const uint8_t src[16],
+                       uint16_t src_port, const uint8_t dst[16],
+                       uint16_t dst_port, const uint8_t *data, uint32_t len);
+void sock_raw6_deliver(net_iface_t *iface, const uint8_t src[16],
+                       const uint8_t dst[16], const uint8_t *payload,
+                       uint32_t len);
 void sock_udp_deliver(net_iface_t *iface, const uint8_t src_ip[4],
                       uint16_t src_port, const uint8_t dst_ip[4],
                       uint16_t dst_port, const uint8_t *data, uint32_t len);
@@ -365,5 +546,8 @@ int sock_sys_getsockopt(int fd, int level, int optname,
                         void *optval, uint32_t *optlen);
 int sock_sys_shutdown(int fd, int how);
 int sock_sys_socketcall(int call, uint32_t *user_args);
+int sock_sys_socketpair(int domain, int type, int protocol, int *user_sv);
+int sock_sys_sendmmsg(int fd, void *msgvec, unsigned int vlen, unsigned int flags);
+int sock_sys_recvmmsg(int fd, void *msgvec, unsigned int vlen, unsigned int flags, void *timeout);
 
 #endif /* NET_SOCKET_H */

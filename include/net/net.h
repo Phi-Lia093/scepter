@@ -57,6 +57,7 @@ typedef struct net_iface {
     uint8_t         netmask[4];
     uint8_t         gw[4];
     uint8_t         dns[4];
+    uint8_t         ip6[16];      /* IPv6 link-local address (EUI-64 / ::1) */
     uint32_t        mtu;
     uint32_t        type;
     uint32_t        flags;
@@ -113,6 +114,8 @@ void net_timer_tick(void);
 uint16_t net_checksum(const void *data, uint32_t len);
 uint16_t net_checksum_pseudo(const uint8_t src[4], const uint8_t dst[4],
                              uint8_t proto, const void *data, uint32_t len);
+uint16_t net_checksum_pseudo6(const uint8_t src[16], const uint8_t dst[16],
+                              uint8_t proto, const void *data, uint32_t len);
 
 static inline uint16_t net_rd16(const uint8_t *p)
 {
@@ -144,6 +147,12 @@ int net_ipv4_send_on(net_iface_t *iface, const uint8_t src[4],
 int net_ipv4_send(const uint8_t src[4], const uint8_t dst[4],
                   uint8_t proto, const void *payload, uint32_t len);
 
+/* ---- IPv6 routing / transmit (net/ipv6.c) ---- */
+int net_route6(const uint8_t dst[16], net_iface_t **out);
+int net_ipv6_send_on(net_iface_t *iface, const uint8_t src[16],
+                     const uint8_t dst[16], uint8_t nexthdr,
+                     const void *payload, uint32_t len);
+
 /* ---- protocol receive hooks ---- */
 int net_proto_rx(net_iface_t *iface, const uint8_t *data, uint32_t len);
 void net_arp_rx(net_iface_t *iface, const uint8_t *frame, uint32_t len);
@@ -156,6 +165,13 @@ void net_udp_rx(net_iface_t *iface, const uint8_t src_ip[4],
                 const uint8_t dst_ip[4], const uint8_t *data, uint32_t len);
 void net_tcp_rx(net_iface_t *iface, const uint8_t src_ip[4],
                 const uint8_t dst_ip[4], const uint8_t *data, uint32_t len);
+void net_ipv6_rx(net_iface_t *iface, const uint8_t *ip, uint32_t len);
+void net_icmp6_rx(net_iface_t *iface, const uint8_t src[16],
+                  const uint8_t dst[16], const uint8_t *data, uint32_t len);
+void net_udp6_rx(net_iface_t *iface, const uint8_t src[16],
+                 const uint8_t dst[16], const uint8_t *data, uint32_t len);
+void net_tcp6_rx(net_iface_t *iface, const uint8_t src[16],
+                 const uint8_t dst[16], const uint8_t *data, uint32_t len);
 void net_dhcp_rx(net_iface_t *iface, const uint8_t *data, uint32_t len);
 void net_dhcp_start(net_iface_t *iface);
 void net_dhcp_timer_tick(void);

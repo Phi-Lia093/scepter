@@ -69,10 +69,11 @@ Torito/installer/rescue media and floppy/CD boot remain deferred.
 
 ## Next actions
 
-1. Extend the implemented phase 5.3 networking layer (IPv4 TCP/UDP/raw ICMP,
-   kernel DHCP, libc DNS) with AF_PACKET/netlink, IPv6 and TCP SACK/congestion
-   control/fragmentation; remaining 5.2 boot-media and installer work stays
-   deferred unless prioritized.
+1. Extend the phase 5.3 networking layer now that IPv4 fragmentation,
+   forwarding, AF_PACKET, read-only rtnetlink, IPv6 loopback, socketpair,
+   sendmmsg/recvmmsg and TLS are present: add Ethernet IPv6/NDP/SLAAC, write
+   rtnetlink operations, packet-mmap/fanout and fuller TCP recovery; remaining
+   5.2 boot-media and installer work stays deferred unless prioritized.
 2. Triage the libc-test math failures (x87 excess precision in the test
    vendor build) and the `strptime` musl 1.2.6/test-suite version mismatch.
 3. Add the Open POSIX Test Suite and LTP subsets to the test matrix.

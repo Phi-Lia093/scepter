@@ -110,10 +110,12 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
 See [linux-cap.md](linux-cap.md) for the x86 UAPI support audit (what the
 vendored Linux headers promise versus what this kernel implements).
 
-`AF_INET` sockets for TCP, UDP and raw ICMP are implemented through both
-`socketcall` and the direct 359-373 calls; see [net.md](net.md).
-`socketpair`, `sendmmsg`, `recvmmsg`, `AF_INET6`, `AF_PACKET` and
-netlink/rtnetlink are not implemented. No `futex`, System V IPC, POSIX
+`AF_INET`/`AF_INET6` TCP, UDP and raw sockets, `AF_PACKET`,
+`AF_NETLINK/NETLINK_ROUTE` dumps and `AF_UNIX` `socketpair` are implemented
+through both `socketcall` and direct syscalls; `sendmmsg`/`recvmmsg` are
+implemented for `mmsghdr` arrays.  IPv6 transport is loopback-only, netlink is
+read-only, and AF_UNIX supports socketpair only; see [net.md](net.md). No
+`futex`, System V IPC, POSIX
 message queues, AIO, `epoll`/`eventfd`/`timerfd`/`signalfd`,
 `inotify`/`fanotify`, `openat2`, `seccomp`, `bpf`, `keyctl`, `arch_prctl`,
 or full thread-group support is implemented. Unknown syscall numbers return
@@ -291,14 +293,14 @@ shown without the `SYS_` prefix.
 | 320 | `UTIMENSAT` | `sys_utimensat` |
 | 330 | `DUP3` | `sys_dup3` |
 | 331 | `PIPE2` | `sys_pipe2` |
-| 337 | `RECVMMSG` | `ENOSYS (unsupported)` |
-| 345 | `SENDMMSG` | `ENOSYS (unsupported)` |
+| 337 | `RECVMMSG` | `sock_sys_recvmmsg` |
+| 345 | `SENDMMSG` | `sock_sys_sendmmsg` |
 | 340 | `PRLIMIT64` | `sys_prlimit64` |
 | 344 | `SYNCFS` | `sys_syncfs` |
 | 353 | `RENAMEAT2` | `sys_renameat2` |
 | 355 | `GETRANDOM` | `sys_getrandom` |
 | 359 | `SOCKET` | `sock_sys_socket` |
-| 360 | `SOCKETPAIR` | `-EOPNOTSUPP` |
+| 360 | `SOCKETPAIR` | `sock_sys_socketpair` |
 | 361 | `BIND` | `sock_sys_bind` |
 | 362 | `CONNECT` | `sock_sys_connect` |
 | 363 | `LISTEN` | `sock_sys_listen` |

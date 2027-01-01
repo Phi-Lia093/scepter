@@ -104,6 +104,10 @@ void net_rx(net_iface_t *iface, const uint8_t *data, uint32_t len)
     iface->stats.rx_packets++;
     iface->stats.rx_bytes += len;
 
+    /* AF_PACKET taps see every Ethernet frame before protocol demux. */
+    if (iface->type == NET_IFACE_ETHERNET)
+        sock_packet_deliver(iface, data, len);
+
     /* ARP/IPv4/UDP/TCP/ICMP/DHCP are consumed by the stack.  Other frames
      * stay in the legacy raw queue for diagnostics. */
     if (net_proto_rx(iface, data, len))

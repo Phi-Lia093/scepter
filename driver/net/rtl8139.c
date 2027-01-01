@@ -223,6 +223,18 @@ static void rtl8139_init_device(pci_device_t *dev)
     for (int i = 0; i < 6; i++)
         g_iface.mac[i] = rtl_inb(RTL_REG_IDR0 + i);
 
+    /* RFC 4291 modified EUI-64 link-local address: fe80:: + flip U/L bit. */
+    g_iface.ip6[0] = 0xfe;
+    g_iface.ip6[1] = 0x80;
+    g_iface.ip6[8] = (uint8_t)(g_iface.mac[0] ^ 0x02);
+    g_iface.ip6[9] = g_iface.mac[1];
+    g_iface.ip6[10] = g_iface.mac[2];
+    g_iface.ip6[11] = 0xff;
+    g_iface.ip6[12] = 0xfe;
+    g_iface.ip6[13] = g_iface.mac[3];
+    g_iface.ip6[14] = g_iface.mac[4];
+    g_iface.ip6[15] = g_iface.mac[5];
+
     if (!(g_iface.mac[0] | g_iface.mac[1] | g_iface.mac[2] |
           g_iface.mac[3] | g_iface.mac[4] | g_iface.mac[5])) {
         printk("[RTL8139] zero MAC; device not registered\n");

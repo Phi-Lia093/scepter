@@ -119,6 +119,10 @@ required during the build.
 On Clang 22 the copied BusyBox build tree is patched to use
 `XZALLOC_CONST_PTR` for applets that initialize large globals with
 `SET_PTR_TO_GLOBALS(xzalloc(...))`; the submodule itself stays pristine.
+BusyBox uses its built-in TLS engine (`CONFIG_FEATURE_WGET_HTTPS`), with
+the external OpenSSL helper disabled; `wget https://...` works, but the
+internal TLS implementation does not validate certificates.  See
+[docs/net.md](docs/net.md) for the networking and TLS details.
 
 ```sh
 make busybox       # build/busybox-root/busybox + build/busybox.links
