@@ -24,6 +24,8 @@ typedef struct {
     int       in_use;
     unsigned long flags;   /* Linux MS_* mount flags (ro/nosuid/nodev/noexec) */
     uint32_t  ns_id;       /* mount namespace that created this mount */
+    int       is_bind;     /* bind mount alias */
+    char      bind_src[MAX_PATH_LEN]; /* resolved source for bind mount */
 } mount_point_t;
 
 typedef struct {
@@ -514,16 +516,42 @@ static mount_point_t *find_mount_point(const char *abs_path, int *match_len)
 }
 
 /* Given an absolute path, resolve its mount point and compute the
- * path relative to that mount point's root.
- * rel_path points into abs_path (no copy needed). */
+ * path relative to that mount point's root.  Bind mounts translate through
+ * their source path; translated relative paths use per-task scratch slots
+ * so two concurrent resolutions (rename) do not alias. */
 static mount_point_t *resolve_mount(const char *abs_path,
                                     const char **rel_path)
 {
+    char translated[MAX_PATH_LEN];
+    const char *cur = abs_path;
     int match_len = 0;
-    mount_point_t *mp = find_mount_point(abs_path, &match_len);
-    if (!mp) return NULL;
-
-    const char *rp = abs_path + match_len;
+    mount_point_t *mp = NULL;
+    for (int hops = 0; hops < 4; hops++) {
+        mp = find_mount_point(cur, &match_len);
+        if (!mp) return NULL;
+        if (!mp->is_bind) break;
+        const char *suffix = cur + match_len;
+        size_t sl = strlen(mp->bind_src);
+        size_t xl = strlen(suffix);
+        if (sl + xl + 1 >= sizeof(translated)) return NULL;
+        memcpy(translated, mp->bind_src, sl);
+        memcpy(translated + sl, suffix, xl + 1);
+        cur = translated;
+    }
+    const char *rp = cur + match_len;
+    if (mp && mp->is_bind && cur == translated) {
+        /* nested bind not fully resolved: locate real mount below */
+        int ml2 = 0;
+        mount_point_t *real = find_mount_point(cur, &ml2);
+        if (real && !real->is_bind) { mp = real; rp = cur + ml2; }
+    }
+    if (cur == translated) {
+        if (!current) return NULL;
+        int slot = current->path_scratch_slot++ & 7;
+        strncpy(current->path_scratch[slot], rp, 255);
+        current->path_scratch[slot][255] = 0;
+        rp = current->path_scratch[slot];
+    }
     if (*rp == '\0') rp = "/";
     *rel_path = rp;
     return mp;
@@ -941,6 +969,72 @@ int fs_mount_ex(int device_id, int partition_id,
     return 0;
 }
 
+int fs_bind_mount(const char *source, const char *target)
+{
+    char srcabs[MAX_PATH_LEN], dstabs[MAX_PATH_LEN];
+    if (!source || !target) return -EINVAL;
+    if (resolve_path(source, srcabs, sizeof(srcabs)) != 0) return -EINVAL;
+    if (resolve_path(target, dstabs, sizeof(dstabs)) != 0) return -EINVAL;
+
+    /* Target must exist and be a directory in the current mount namespace. */
+    const char *rrel = NULL;
+    mount_point_t *dmp = resolve_mount(dstabs, &rrel);
+    if (!dmp) return -ENOENT;
+    stat_t st;
+    if (fs_drivers[dmp->fs_id].ops.stat &&
+        fs_drivers[dmp->fs_id].ops.stat(dmp->fs_private, rrel, &st) != 0)
+        return -ENOENT;
+    if (st.type != DT_DIR) return -ENOTDIR;
+
+    /* Resolve the source to its real mount and canonical absolute path. */
+    const char *srel = NULL;
+    mount_point_t *smp = resolve_mount(srcabs, &srel);
+    if (!smp) return -ENOENT;
+    char realsrc[MAX_PATH_LEN];
+    {
+        size_t mpl = strlen(smp->mount_path), srl = strlen(srel);
+        if (srl == 1 && srel[0] == '/') {
+            strncpy(realsrc, smp->mount_path, sizeof(realsrc) - 1);
+            realsrc[sizeof(realsrc) - 1] = 0;
+        } else if (srel[0] == '/') {
+            if (mpl + srl + 1 > sizeof(realsrc)) return -ENAMETOOLONG;
+            memcpy(realsrc, smp->mount_path, mpl);
+            memcpy(realsrc + mpl, srel, srl + 1);
+        } else {
+            if (mpl + 1 + srl + 1 > sizeof(realsrc)) return -ENAMETOOLONG;
+            memcpy(realsrc, smp->mount_path, mpl);
+            realsrc[mpl] = '/';
+            memcpy(realsrc + mpl + 1, srel, srl + 1);
+        }
+    }
+
+    uint32_t cur_ns = current_mnt_ns();
+    mount_point_t *existing = mount_table_find(dstabs);
+    if (existing && existing->ns_id == cur_ns) return -EBUSY;
+
+    int slot = -1;
+    for (int i = 0; i < MAX_MOUNT_POINTS; i++)
+        if (!mount_table[i].in_use) { slot = i; break; }
+    if (slot < 0) return -ENOSPC;
+    mount_point_t *m = &mount_table[slot];
+    memset(m, 0, sizeof(*m));
+    strcpy(m->mount_path, dstabs);
+    strncpy(m->bind_src, realsrc, sizeof(m->bind_src) - 1);
+    m->is_bind = 1;
+    m->in_use = 1;
+    m->ns_id = cur_ns;
+    m->fs_id = smp->fs_id;
+    m->device_id = smp->device_id;
+    m->partition_id = smp->partition_id;
+    m->flags = smp->flags;
+    for (int h = 0; h < MAX_MNT_HIDES; h++)
+        if (mnt_hides[h].used && mnt_hides[h].ns_id == cur_ns &&
+            strcmp(mnt_hides[h].path, dstabs) == 0)
+            mnt_hides[h].used = 0;
+    printk("[VFS] Bind-mounted %s at %s\n", realsrc, dstabs);
+    return 0;
+}
+
 int fs_mount(int device_id, int partition_id,
              const char *fs_type, const char *mount_path)
 {
@@ -980,7 +1074,7 @@ int fs_unmount(const char *mount_path)
     uint32_t cur_ns = current_mnt_ns();
     if (mp->ns_id == cur_ns) {
         int fs_id = mp->fs_id;
-        if (fs_drivers[fs_id].ops.unmount)
+        if (!mp->is_bind && fs_drivers[fs_id].ops.unmount)
             fs_drivers[fs_id].ops.unmount(mp->fs_private);
         mp->in_use     = 0;
         mp->fs_private = NULL;

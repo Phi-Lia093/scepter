@@ -1730,6 +1730,10 @@ static int sys_mount(const char *user_source, const char *user_target,
         return -EFAULT;
     if (copy_path_from_user(user_target, target, sizeof(target)) < 0)
         return -EFAULT;
+    if (flags & 4096UL) { /* MS_BIND */
+        int br = fs_bind_mount(source, target);
+        return br < 0 ? br : 0;
+    }
     if (copy_path_from_user(user_fstype, fstype, sizeof(fstype)) < 0)
         return -EFAULT;
 

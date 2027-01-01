@@ -299,6 +299,7 @@ int fs_probe_volume(int device_id, int partition_id,
 
 int fs_mount(int device_id, int partition_id, const char *fs_type,
              const char *mount_path);
+int fs_bind_mount(const char *source, const char *target);
 /* Same, with Linux MS_* flags (ro/nosuid/nodev/noexec are enforced). */
 int fs_mount_ex(int device_id, int partition_id, const char *fs_type,
                 const char *mount_path, unsigned long flags);
