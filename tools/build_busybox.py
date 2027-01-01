@@ -70,7 +70,9 @@ def _patch_deps(src: Path) -> None:
             raise SystemExit(f"[busybox] unexpected fixdep rule in {rel}")
         new = ("tr -d '\\r' < $(depfile) > $(depfile).lf; "
                "scripts/basic/fixdep $(depfile).lf $@")
-        p.write_text(s.replace(old, new), encoding="utf-8")
+        patched = s.replace(old, new)
+        if patched != s:
+            p.write_text(patched, encoding="utf-8")
 
 
 def _write_wrapper() -> None:
@@ -102,11 +104,19 @@ def _write_wrapper() -> None:
         "",
     ]
     WRAPPER.parent.mkdir(parents=True, exist_ok=True)
-    WRAPPER.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    text = "\n".join(lines)
+    # Only touch the wrapper when its contents change: a newer mtime would
+    # make kbuild re-run commands that name it.
     try:
-        WRAPPER.chmod(0o755)
+        same = WRAPPER.read_text(encoding="utf-8") == text
     except OSError:
-        pass
+        same = False
+    if not same:
+        WRAPPER.write_text(text, encoding="utf-8", newline="\n")
+        try:
+            WRAPPER.chmod(0o755)
+        except OSError:
+            pass
 
 
 def _run(cmd: list[str], cwd: Path | None = None) -> None:
@@ -176,22 +186,37 @@ def build() -> int:
     _patch_deps(SRC)
     _write_wrapper()
 
+    # Configure only when tools/busybox.config changed.  oldconfig rewrites
+    # .config in its own layout, so comparing it directly with the stored
+    # config would re-run oldconfig (and regenerate autoconf.h, forcing a
+    # full rebuild) on every invocation.  Remember the config text that was
+    # applied instead.
     cfg_text = CONFIG.read_text(encoding="utf-8")
     cfg_path = SRC / ".config"
-    if (not cfg_path.is_file() or
-            cfg_path.read_text(encoding="utf-8") != cfg_text):
-        cfg_path.write_text(cfg_text, encoding="utf-8", newline="\n")
+    applied_path = SRC / ".scepter-config-applied"
+    applied = (applied_path.is_file() and cfg_path.is_file()
+               and applied_path.read_text(encoding="utf-8") == cfg_text)
+    if not applied or not (SRC / "include" / "autoconf.h").is_file():
+        if (not cfg_path.is_file()
+                or cfg_path.read_text(encoding="utf-8") != cfg_text):
+            cfg_path.write_text(cfg_text, encoding="utf-8", newline="\n")
         _make(SRC, ["oldconfig"], pipe_input="yes ''")
-    if not (SRC / "include" / "autoconf.h").is_file():
-        _make(SRC, ["oldconfig"], pipe_input="yes ''")
+        applied_path.write_text(cfg_text, encoding="utf-8")
 
     jobs = str(max(1, min(8, os.cpu_count() or 4)))
     print("[busybox] building BusyBox 1.36.1 (static, musl libc)...")
     _make(SRC, [f"-j{jobs}", "busybox", "busybox.links"])
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(SRC / "busybox", OUT)
-    shutil.copy2(SRC / "busybox.links", LINKS)
+    for src_file, dst_file in ((SRC / "busybox", OUT),
+                               (SRC / "busybox.links", LINKS)):
+        try:
+            same = (dst_file.is_file() and
+                    dst_file.read_bytes() == src_file.read_bytes())
+        except OSError:
+            same = False
+        if not same:
+            shutil.copy2(src_file, dst_file)
     n = sum(1 for line in LINKS.read_text().splitlines() if line.strip())
     print(f"[busybox] {OUT} ({OUT.stat().st_size} bytes, {n} applet links)")
     return 0

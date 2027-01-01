@@ -286,3 +286,21 @@ still alive) and permtest reported 25 passed, 0 failed on the BusyBox image
 BusyBox applet symlinks in the ext2 root; the initramfs is 1.69 MB gzipped
 (capacity 4 MB).  Clean `python tools/scepter.py build` succeeds end to end
 (musl sysroot, BusyBox 1.36.1 static build, custom userland, mkusers, kmods).
+
+BusyBox terminal editing (2027-01-01): the VGA virtual terminal's backspace
+handler erased the cell (`vt_write_cell(..., ' ', ...)`) and then moved left.
+BusyBox ash/hush line editing relies on BS only moving the cursor, so
+LARROW/RARROW made characters disappear (and the line state looked frozen).
+`vt_putchar` now treats BS as cursor-left only.  Verified on the default VGA
+console with QEMU monitor `sendkey left/right` and `screendump`: typing
+`echo abc`, LEFT then RIGHT moves the block cursor over/off the last char
+while the char remains when the hardware cursor blinks off; inserting text
+mid-line and editing a 135-character line wrapped over two rows both work,
+and the shell stays responsive afterwards (serial-console arrow editing also
+passed).  Also fixed the "BusyBox recompiles every run" problem:
+`build_busybox.py` rewrote the Kbuild fixdep patch, compiler wrapper and
+`.config` every invocation, causing kbuild to rebuild all objects;
+they are now written only when contents change and the applied config is
+remembered in `.scepter-config-applied`.  A second `scepter.py build` only
+prints `make: 'busybox.links' is up to date.` and `build_busybox.py` output
+shrinks from compile noise to two lines.

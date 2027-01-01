@@ -671,8 +671,10 @@ static void vt_putchar(vt_t *v, char c)
         switch (c) {
         case '\n': vt_newline(v); break;
         case '\r': v->col = 0; break;
-        case '\b':
-            if (v->col > 0) { v->col--; vt_write_cell(v, v->col, v->row, ' ', v->fg, v->bg); }
+        case '\b':   /* BS: cursor left only; it must not erase the cell
+                       * (busybox lineedit uses BS to move back, then
+                       * redraws; erasing here made characters vanish) */
+            if (v->col > 0) v->col--;
             break;
         case '\t':
             {
