@@ -40,6 +40,7 @@
  * its parent via wait().  Called both from the exit() syscall and from the
  * kill-on-fault / default-signal paths.
  */
+static task_struct_t *find_subreaper_ancestor(task_struct_t *task);
 static void do_exit_common(int status, int group)
 {
     task_struct_t *task = current;
@@ -129,10 +130,12 @@ static void do_exit_common(int status, int group)
                 /* Reparent to init (PID 1): actually link the child into
                  * init's children list so it can be reaped later */
                 task_struct_t *init_task = find_task_by_pid(1);
+                task_struct_t *reaper = find_subreaper_ancestor(task);
+                if (!reaper) reaper = init_task;
                 list_del(&child->sibling);
-                if (init_task && init_task != task) {
-                    child->ppid = init_task->pid;
-                    list_add_tail(&child->sibling, &init_task->children);
+                if (reaper && reaper != task) {
+                    child->ppid = reaper->pid;
+                    list_add_tail(&child->sibling, &reaper->children);
                 } else {
                     /* No init yet (or init itself is exiting): orphan it */
                     child->ppid = 1;
@@ -683,6 +686,19 @@ static void wait_account_child(task_struct_t *parent, task_struct_t *child)
 {
     parent->child_uticks += (uint64_t)child->uticks + child->child_uticks;
     parent->child_sticks += (uint64_t)child->sticks + child->child_sticks;
+}
+
+static task_struct_t *find_subreaper_ancestor(task_struct_t *task)
+{
+    task_struct_t *cur = task;
+    for (int depth = 0; depth < 32 && cur; depth++) {
+        if (cur->ppid == 0 || cur->ppid == cur->pid) break;
+        task_struct_t *p = find_task_by_pid(cur->ppid);
+        if (!p) break;
+        if (p->child_subreaper) return p;
+        cur = p;
+    }
+    return NULL;
 }
 
 /**
