@@ -18,6 +18,7 @@
 #include "kernel/posix_mq.h"
 #include "kernel/sysvipc.h"
 #include "kernel/aio.h"
+#include "kernel/keyctl.h"
 #include "linux/fcntl.h"
 #include "linux/stat.h"
 #include "linux/mman.h"
@@ -5186,8 +5187,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_QUERY_MODULE: case SYS_NFSSERVCTL: case SYS_GETPMSG:
         case SYS_PUTPMSG: case SYS_PIVOT_ROOT:
         case SYS_VSERVER:
-        case SYS_KEXEC_LOAD: case SYS_WAITID: case SYS_ADD_KEY: case SYS_REQUEST_KEY:
-        case SYS_KEYCTL: case SYS_INOTIFY_INIT: case SYS_INOTIFY_ADD_WATCH:
+        case SYS_KEXEC_LOAD: case SYS_WAITID: case SYS_INOTIFY_INIT: case SYS_INOTIFY_ADD_WATCH:
         case SYS_INOTIFY_RM_WATCH: case SYS_INOTIFY_INIT1:
         case SYS_PERF_EVENT_OPEN: case SYS_FANOTIFY_INIT: case SYS_FANOTIFY_MARK:
         case SYS_CLOCK_ADJTIME:
@@ -5215,6 +5215,9 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_IO_SUBMIT: return sys_io_submit((unsigned long)arg1, (long)arg2, (void *)arg3);
         case SYS_IO_GETEVENTS: return sys_io_getevents((unsigned long)arg1, (long)arg2, (long)arg3, (void *)arg4, (void *)arg5);
         case SYS_IO_CANCEL: return sys_io_cancel((unsigned long)arg1, (void *)arg2, (void *)arg3);
+        case SYS_ADD_KEY: return sys_add_key((const char *)arg1, (const char *)arg2, (const void *)arg3, (size_t)arg4, (int)arg5);
+        case SYS_REQUEST_KEY: return sys_request_key((const char *)arg1, (const char *)arg2, (const char *)arg3, (int)arg4);
+        case SYS_KEYCTL: return sys_keyctl((int)arg1, arg2, arg3, arg4, arg5);
         case SYS_TIMER_CREATE: return sys_timer_create((int)arg1, (void *)arg2, (void *)arg3);
         case SYS_TIMER_SETTIME: return sys_timer_settime((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
         case SYS_TIMER_GETTIME: return sys_timer_gettime((int)arg1, (void *)arg2);

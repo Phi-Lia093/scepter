@@ -85,4 +85,9 @@
 
 #define ENOMSG          42
 
+#define ENOKEY          126
+#define EKEYEXPIRED     127
+#define EKEYREVOKED     128
+#define EKEYREJECTED    129
+
 #endif /* KERNEL_ERRNO_H */
