@@ -124,6 +124,8 @@ static void do_exit_common(int status, int group)
                 remove_task(child);
                 free_task(child);
             } else {
+                if (child->pdeathsig > 0 && child->pdeathsig < NSIG)
+                    send_signal(child->pid, child->pdeathsig);
                 /* Reparent to init (PID 1): actually link the child into
                  * init's children list so it can be reaped later */
                 task_struct_t *init_task = find_task_by_pid(1);

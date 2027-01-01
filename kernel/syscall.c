@@ -2847,6 +2847,26 @@ int sys_prctl(int option, uint32_t arg2, uint32_t arg3,
             return 0;
         case 39:  /* PR_GET_NO_NEW_PRIVS */
             return current->no_new_privs ? 1 : 0;
+        case 1:   /* PR_SET_PDEATHSIG */
+            if (arg2 >= NSIG) return -EINVAL;
+            current->pdeathsig = (int)arg2;
+            return 0;
+        case 2: { /* PR_GET_PDEATHSIG */
+            int sig = current->pdeathsig;
+            if (!valid_user_pointer((void *)arg2, 4)) return -EFAULT;
+            if (copy_to_user((void *)arg2, &sig, 4) < 0) return -EFAULT;
+            return 0;
+        }
+        case 36:  /* PR_SET_CHILD_SUBREAPER */
+            if (arg2 > 1) return -EINVAL;
+            current->child_subreaper = arg2 ? 1 : 0;
+            return 0;
+        case 37: { /* PR_GET_CHILD_SUBREAPER */
+            int v = current->child_subreaper ? 1 : 0;
+            if (!valid_user_pointer((void *)arg2, 4)) return -EFAULT;
+            if (copy_to_user((void *)arg2, &v, 4) < 0) return -EFAULT;
+            return 0;
+        }
         default:
             return -EINVAL;
     }
