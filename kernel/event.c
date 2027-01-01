@@ -121,10 +121,27 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
                     si.si_signo = sig;
                     si.si_code = 0;
                 }
-                unsigned char info[128];
-                memset(info, 0, sizeof(info));
-                memcpy(info, &si, 12);
-                memcpy(buf, info, 128);
+                struct signalfd_siginfo_x {
+                    uint32_t ssi_signo, ssi_errno, ssi_code, ssi_pid, ssi_uid;
+                    uint32_t ssi_fd, ssi_tid, ssi_band, ssi_overrun;
+                    uint32_t ssi_trapno; int32_t ssi_status, ssi_int;
+                    uint64_t ssi_ptr, ssi_utime, ssi_stime, ssi_addr;
+                    uint8_t pad[48];
+                } __attribute__((packed));
+                struct signalfd_siginfo_x sf;
+                memset(&sf, 0, sizeof(sf));
+                sf.ssi_signo = (uint32_t)si.si_signo;
+                sf.ssi_errno = (uint32_t)si.si_errno;
+                sf.ssi_code = (uint32_t)si.si_code;
+                const uint32_t *fx = (const uint32_t *)si._sifields;
+                /* The first three union words are RT pid/uid/sigval for
+                 * SI_QUEUE/SI_TIMER/SI_MESGQ and pid/uid for SI_USER/SI_TKILL. */
+                sf.ssi_pid = fx[0]; sf.ssi_uid = fx[1];
+                if (si.si_code == -1 || si.si_code == -2 || si.si_code == -3) {
+                    sf.ssi_int = (int32_t)fx[2];
+                    sf.ssi_ptr = (uint32_t)fx[2];
+                }
+                memcpy(buf, &sf, sizeof(sf));
                 return 128;
             }
             if (nonblock) return -EAGAIN;
