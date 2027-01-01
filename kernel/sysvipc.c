@@ -132,14 +132,16 @@ int sys_msgctl(int id, int cmd, void *buf) {
 
 #define SEM_MAX 32
 #define SEM_NSEM 16
-typedef struct vsem { int used, key, id, nsems; int val[SEM_NSEM]; } vsem_t;
+typedef struct vsem { int used, key, id, nsems; int val[SEM_NSEM]; uint32_t uid,gid,cuid,cgid,mode,cpid,otime,ctime; } vsem_t;
 static vsem_t vsems[SEM_MAX];
 static vsem_t *find_sem(int id){for(int i=0;i<SEM_MAX;i++)if(vsems[i].used&&vsems[i].id==id)return &vsems[i];return NULL;}
 int sys_semget(int key, int nsems, int flag) {
     if(nsems<=0||nsems>SEM_NSEM)return -EINVAL;
     for(int i=0;i<SEM_MAX;i++)if(vsems[i].used&&vsems[i].key==key){ if((flag&IPC_CREAT)&&(flag&IPC_EXCL))return -EEXIST; return vsems[i].id; }
     if(key!=IPC_PRIVATE && !(flag&IPC_CREAT)) return -ENOENT;
-    for(int i=0;i<SEM_MAX;i++)if(!vsems[i].used){memset(&vsems[i],0,sizeof(vsems[i]));vsems[i].used=1;vsems[i].key=key;vsems[i].id=next_id++;vsems[i].nsems=nsems;return vsems[i].id;}
+    for(int i=0;i<SEM_MAX;i++)if(!vsems[i].used){memset(&vsems[i],0,sizeof(vsems[i]));vsems[i].used=1;vsems[i].key=key;vsems[i].id=next_id++;vsems[i].nsems=nsems;
+        vsems[i].uid=current->uid;vsems[i].gid=current->gid;vsems[i].cuid=current->uid;vsems[i].cgid=current->gid;
+        vsems[i].mode=(uint32_t)(flag&0777);vsems[i].cpid=current->pid;vsems[i].ctime=sysv_now();return vsems[i].id;}
     return -ENOSPC;
 }
 static sem_undo_entry_t *sem_undo_for(task_struct_t *task, int semid, int create)
@@ -170,9 +172,20 @@ static void sem_undo_record(task_struct_t *task, int semid, int num, int op)
     sem_undo_entry_t *u=sem_undo_for(task,semid,1);
     if (u && num>=0 && num<16) u->adj[num]-=(int16_t)op;
 }
+static int vsem_perm(vsem_t *s, int want)
+{
+    if (current->euid == 0) return 1;
+    uint32_t bits;
+    if (current->euid == s->uid) bits = (s->mode >> 6) & 7;
+    else if (current->egid == s->gid) bits = (s->mode >> 3) & 7;
+    else bits = s->mode & 7;
+    return (bits & want) == want;
+}
+
 struct sembuf_x { uint16_t num, op, flg; };
 int sys_semop(int id, void *usops, unsigned nsops) {
     vsem_t *s=find_sem(id); if(!s)return -EINVAL;
+    if(!vsem_perm(s,2))return -EACCES;
     if(nsops==0 || nsops>64) return nsops==0 ? -EINVAL : -E2BIG;
     if(!usops||!valid_user_pointer(usops,nsops*6))return -EFAULT;
     struct sembuf_x ops[64];
@@ -199,28 +212,32 @@ int sys_semop(int id, void *usops, unsigned nsops) {
             s->val[ops[i].num]+=op;
             if(ops[i].flg & SEM_UNDO) sem_undo_record(current, s->id, ops[i].num, op);
         }
+        s->otime=sysv_now();
         wake_up(&select_wq);
         return 0;
     }
 }
 int sys_semctl(int id, int semnum, int cmd, unsigned long arg) {
+    int c = cmd & ~0x100;
     vsem_t *s=find_sem(id); if(!s)return -EINVAL;
-    if(cmd==IPC_RMID){memset(s,0,sizeof(*s));wake_up(&select_wq);return 0;}
-    if(cmd==11){ if(semnum<0||semnum>=s->nsems)return -EINVAL; return current->pid; }
-    if(cmd==12){if(semnum<0||semnum>=s->nsems)return -EINVAL;return s->val[semnum];}
-    if(cmd==13){ /* GETALL */
+    if(c==IPC_RMID){ if(current->euid!=0&&current->uid!=(uint32_t)s->uid&&current->euid!=(uint32_t)s->uid)return -EPERM; memset(s,0,sizeof(*s));wake_up(&select_wq);return 0; }
+    if(c==12 || c==11 || c==13 || c==14 || c==15){ if(!vsem_perm(s,4))return -EACCES; }
+    if(c==16 || c==17){ if(!vsem_perm(s,2))return -EACCES; }
+    if(c==11){ if(semnum<0||semnum>=s->nsems)return -EINVAL; return current->pid; }
+    if(c==12){if(semnum<0||semnum>=s->nsems)return -EINVAL;return s->val[semnum];}
+    if(c==13){
         if(semnum!=0) return -EINVAL;
         if(!arg||!valid_user_pointer((void*)arg,s->nsems*sizeof(int)))return -EFAULT;
         for(int i=0;i<s->nsems;i++) if(copy_to_user((int*)arg+i,&s->val[i],sizeof(int))<0)return -EFAULT;
         return 0;
     }
-    if(cmd==14||cmd==15) return 0; /* GETNCNT / GETZCNT not tracked */
-    if(cmd==16){if(semnum<0||semnum>=s->nsems)return -EINVAL;s->val[semnum]=(int)arg;wake_up(&select_wq);return 0;}
-    if(cmd==17){ /* SETALL */
+    if(c==14||c==15) return 0;
+    if(c==16){if(semnum<0||semnum>=s->nsems)return -EINVAL;s->val[semnum]=(int)arg;s->otime=sysv_now();wake_up(&select_wq);return 0;}
+    if(c==17){
         if(semnum!=0) return -EINVAL;
         if(!arg||!valid_user_pointer((void*)arg,s->nsems*sizeof(int)))return -EFAULT;
         for(int i=0;i<s->nsems;i++){ int v; if(copy_from_user(&v,(int*)arg+i,sizeof(int))<0)return -EFAULT; s->val[i]=v; }
-        wake_up(&select_wq); return 0;
+        s->otime=sysv_now();wake_up(&select_wq); return 0;
     }
     return 0;
 }
