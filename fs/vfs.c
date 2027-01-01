@@ -1875,6 +1875,15 @@ int fs_fd_valid(int fd)
     return find_fd_entry(fd) != NULL;
 }
 
+int fs_get_path(int fd, char *out, size_t max)
+{
+    fd_entry_t *fde = find_fd_entry(fd);
+    if (!fde || !fde->file || !out || max == 0) return -1;
+    strncpy(out, fde->file->path, max - 1);
+    out[max - 1] = 0;
+    return 0;
+}
+
 /* Set the per-fd close-on-exec flag (pipe2 with O_CLOEXEC). */
 int fs_fd_set_cloexec(int fd)
 {

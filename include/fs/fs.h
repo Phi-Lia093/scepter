@@ -421,6 +421,7 @@ int fs_poll(int fd);
 
 /** 1 if fd is a valid, open file descriptor. */
 int fs_fd_valid(int fd);
+int fs_get_path(int fd, char *out, size_t max);
 
 /* Set the per-fd close-on-exec flag (pipe2 O_CLOEXEC). */
 int fs_fd_set_cloexec(int fd);

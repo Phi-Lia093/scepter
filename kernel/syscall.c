@@ -4173,15 +4173,54 @@ static int sys_splice_legacy(int in_fd, void *uoff_in, int out_fd,
     return (int)total;
 }
 
-static int sys_xattr_legacy(int dirfd, const char *path, const char *name,
-                            void *value, size_t size, int flags_or_size,
-                            int op)
-{
-    (void)dirfd; (void)path; (void)name; (void)value; (void)size;
-    (void)flags_or_size; (void)op;
-    /* The current VFS has no per-inode xattr storage; Linux filesystems
-     * without xattr support return EOPNOTSUPP, which is the ABI answer here. */
-    return -EOPNOTSUPP;
+struct legacy_xattr { int used; char path[128], name[64]; unsigned char val[256]; size_t len; };
+static struct legacy_xattr xattr_table[32];
+static int copy_kstr(const char *u, char *out, size_t n) {
+    if (!u || !valid_user_pointer(u, 1)) return -EFAULT;
+    for (size_t i = 0; i < n; i++) { if (copy_from_user(out + i, u + i, 1) < 0) return -EFAULT; if (!out[i]) return 0; }
+    out[n - 1] = 0; return -ENAMETOOLONG;
+}
+static struct legacy_xattr *xattr_find(const char *path, const char *name) {
+    for (int i = 0; i < 32; i++) if (xattr_table[i].used && !strcmp(xattr_table[i].path, path) && !strcmp(xattr_table[i].name, name)) return &xattr_table[i];
+    return NULL;
+}
+static int sys_xattr_legacy(int dirfd, const char *path, const char *name, void *value, size_t size, int flags_or_size, int op) {
+    char kp[128], kn[64];
+    int is_fd = (op == 2 || op == 5 || op == 8 || op == 11);
+    if (is_fd) { if (fs_get_path(dirfd, kp, sizeof(kp)) < 0) return -EBADF; }
+    else { int r = copy_path_from_user_errno(path, kp, sizeof(kp)); if (r < 0) return r; }
+    int getop = (op == 3 || op == 4 || op == 5);
+    int listop = (op == 6 || op == 7 || op == 8);
+    int removeop = (op == 9 || op == 10 || op == 11);
+    if (listop) {
+        size_t total = 0;
+        for (int i = 0; i < 32; i++) if (xattr_table[i].used && !strcmp(xattr_table[i].path, kp)) {
+            size_t nl = strlen(xattr_table[i].name) + 1;
+            if (value && total + nl <= size) { memcpy((char *)value + total, xattr_table[i].name, nl); }
+            total += nl;
+        }
+        if (value && total <= size && total) memcpy((char *)value + total - 1, "", 1);
+        return (int)total;
+    }
+    int nr = copy_kstr(name, kn, sizeof(kn)); if (nr < 0) return nr;
+    struct legacy_xattr *x = xattr_find(kp, kn);
+    if (getop) {
+        if (!x) return -ENODATA;
+        if (!value || flags_or_size == 0) return (int)x->len;
+        if ((size_t)flags_or_size < x->len) return -ERANGE;
+        if (copy_to_user(value, x->val, x->len) < 0) return -EFAULT;
+        return (int)x->len;
+    }
+    if (removeop) { if (!x) return -ENODATA; x->used = 0; return 0; }
+    if (size > 256) return -E2BIG;
+    if (!x) {
+        if (flags_or_size & 2) return -ENODATA;
+        for (int i = 0; i < 32; i++) if (!xattr_table[i].used) { x = &xattr_table[i]; break; }
+        if (!x) return -ENOSPC;
+        memset(x, 0, sizeof(*x)); x->used = 1; strncpy(x->path, kp, 127); strncpy(x->name, kn, 63);
+    } else if (flags_or_size & 1) return -EEXIST;
+    if (size && (!value || copy_from_user(x->val, value, size) < 0)) return -EFAULT;
+    x->len = size; return 0;
 }
 
 static int sys_remap_file_pages_legacy(uint32_t addr, uint32_t size,

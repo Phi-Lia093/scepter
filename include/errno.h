@@ -90,4 +90,6 @@
 #define EKEYREVOKED     128
 #define EKEYREJECTED    129
 
+#define ENODATA         61
+
 #endif /* KERNEL_ERRNO_H */
