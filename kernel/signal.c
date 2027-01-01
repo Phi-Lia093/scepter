@@ -31,6 +31,7 @@
 #include "lib/printk.h"
 #include "errno.h"
 #include "lib/string.h"
+#include "mm/slab.h"
 
 /* ============================================================================
  * Default action tables
@@ -247,11 +248,41 @@ int sys_rt_sigsuspend(void *user_mask, uint32_t sigsetsize)
     return sigsuspend_mask(linux_mask_to_kernel((uint32_t)mask64));
 }
 
+/* Queued siginfo support.  Standard signals (1..31) do not queue multiple
+ * instances; every queued record is consumed by do_signal/sigtimedwait. */
+int signal_dequeue_siginfo(task_struct_t *task, int sig, struct linux_siginfo *out)
+{
+    list_head_t *pos, *tmp;
+    list_for_each_safe(pos, tmp, &task->sigqueue) {
+        sigqueue_node_t *n = list_entry(pos, sigqueue_node_t, node);
+        if (n->info.si_signo == sig) {
+            if (out) *out = n->info;
+            list_del(&n->node);
+            kfree(n);
+            return 1;
+        }
+    }
+    return 0;
+}
+static void signal_queue_info(task_struct_t *task, int sig,
+                              const struct linux_siginfo *info)
+{
+    if (!info || (task->pending & (1u << sig)))
+        return;
+    sigqueue_node_t *n = (sigqueue_node_t *)kalloc(sizeof(*n));
+    if (!n) return;
+    memset(n, 0, sizeof(*n));
+    n->info = *info;
+    n->info.si_signo = sig;
+    INIT_LIST_HEAD(&n->node);
+    list_add_tail(&n->node, &task->sigqueue);
+}
+
 /**
  * send_signal - Set the pending bit on a task (no delivery here).
  * Safe from interrupt context: only touches task fields + wake_up().
  */
-int send_signal(uint32_t pid, int signum)
+int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
 {
     if (signum < 1 || signum >= NSIG)
         return -1;
@@ -271,6 +302,7 @@ int send_signal(uint32_t pid, int signum)
         return 0;
     }
 
+    signal_queue_info(task, signum, info);
     task->pending |= (1u << signum);
     wake_up(&timer_wq);
 
@@ -303,6 +335,11 @@ int send_signal(uint32_t pid, int signum)
         wake_up(&task->wait);
 
     return 0;
+}
+
+int send_signal(uint32_t pid, int signum)
+{
+    return send_signal_info(pid, signum, NULL);
 }
 
 /**
@@ -678,7 +715,8 @@ static int sigtimedwait_common(uint32_t waitmask, struct linux_siginfo *info,
         if (set) {
             int sig = __builtin_ctz(set);
             task->pending &= ~(1u << sig);
-            fill_siginfo(info, sig);
+            if (!signal_dequeue_siginfo(task, sig, info))
+                fill_siginfo(info, sig);
             return sig;
         }
         if (have_timeout) {
@@ -904,8 +942,11 @@ void do_signal(registers_t *regs)
         if (task->blocked & mask)
             continue;
 
-        /* Consume the signal now. */
+        /* Consume the signal now and take any queued siginfo payload. */
         task->pending &= ~mask;
+        struct linux_siginfo sig_info;
+        if (!signal_dequeue_siginfo(task, sig, &sig_info))
+            fill_siginfo(&sig_info, sig);
 
         uint32_t handler = task->sighand->handlers[sig];
 
@@ -1014,7 +1055,7 @@ void do_signal(registers_t *regs)
                        offsetof(struct linux_rt_sigframe, info);
             rf.puc = frame_addr +
                      offsetof(struct linux_rt_sigframe, uc);
-            fill_siginfo(&rf.info, sig);
+            rf.info = sig_info;
             fill_ucontext(&rf.uc, regs, old_blocked, task);
             if (have_fpu)
                 rf.uc.uc_mcontext.fpstate = fpu_addr;

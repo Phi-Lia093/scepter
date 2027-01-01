@@ -115,11 +115,15 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
                 int sig = 1;
                 while (sig < NSIG && !(avail & (1u << sig))) sig++;
                 current->pending &= ~(1u << sig);
+                struct linux_siginfo si;
+                memset(&si, 0, sizeof(si));
+                if (!signal_dequeue_siginfo(current, sig, &si)) {
+                    si.si_signo = sig;
+                    si.si_code = 0;
+                }
                 unsigned char info[128];
                 memset(info, 0, sizeof(info));
-                uint32_t signo = (uint32_t)sig;
-                memcpy(info, &signo, sizeof(signo));
-                if (count > 128) memcpy((char *)buf + 128, &info[0], 0);
+                memcpy(info, &si, 12);
                 memcpy(buf, info, 128);
                 return 128;
             }

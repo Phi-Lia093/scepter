@@ -6,6 +6,7 @@
 #include "lib/list.h"
 #include "fs/fs.h"
 #include "kernel/signal.h"
+#include "linux/signal.h"
 #include "abi.h"
 
 /* Linux i386 gives each thread three GDT TLS slots. */
@@ -17,6 +18,11 @@ typedef struct tls_entry {
     uint32_t gran;
     bool     valid;
 } tls_entry_t;
+
+typedef struct sigqueue_node {
+    list_head_t node;
+    struct linux_siginfo info;
+} sigqueue_node_t;
 
 /* =========================================================================
  * Process States
@@ -194,6 +200,7 @@ typedef struct task_struct {
     /* ---- Signals ---- */
     uint32_t      pending;            /* pending signal mask (bit i = signal i) */
     uint32_t      blocked;            /* blocked signal mask                    */
+    list_head_t   sigqueue;           /* queued siginfo for pending signals      */
     sighand_struct_t *sighand;   /* shared signal dispositions (CLONE_SIGHAND) */
     nsproxy_t      *ns;         /* UTS/IPC/net/pid namespace identity */
     uint32_t      altstack_sp;        /* sigaltstack base (0 = disabled)        */

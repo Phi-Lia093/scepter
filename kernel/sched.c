@@ -308,6 +308,7 @@ task_struct_t *alloc_task(void)
     INIT_LIST_HEAD(&task->task_list);
     INIT_LIST_HEAD(&task->children);
     INIT_LIST_HEAD(&task->sibling);
+    INIT_LIST_HEAD(&task->sigqueue);
     task->files = files_struct_alloc();
     if (!task->files) {
         kfree(task);
@@ -777,6 +778,7 @@ void sched_init(void)
     INIT_LIST_HEAD(&kernel_task.task_list);
     INIT_LIST_HEAD(&kernel_task.children);
     INIT_LIST_HEAD(&kernel_task.sibling);
+    INIT_LIST_HEAD(&kernel_task.sigqueue);
     kernel_task.files = files_struct_alloc();
     kernel_task.fs = fs_struct_alloc();
     kernel_task.sighand = sighand_alloc();

@@ -2706,23 +2706,25 @@ int sys_rseq(void *rseq, uint32_t len, int flags, uint32_t sig)
     return 0;
 }
 
-int sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void *info)
+int sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void *uinfo)
 {
     if (tgid <= 0 || tid <= 0 || sig < 0 || sig >= NSIG)
         return -EINVAL;
     task_struct_t *t = find_task_by_pid((uint32_t)tid);
-    if (!t || (int)t->tgid != tgid)
+    if (!t || (int)t->tgid != tgid || t->state == TASK_ZOMBIE || !t->sighand)
         return -ESRCH;
-    if (info && !valid_user_pointer(info, 8))
+    if (uinfo && !valid_user_pointer(uinfo, sizeof(struct linux_siginfo)))
         return -EFAULT;
     if (current->euid != 0 && current->euid != t->uid &&
         current->uid != t->uid)
         return -EPERM;
     if (sig == 0)
         return 0;
-    /* The pending signal is delivered; the siginfo payload is accepted for
-     * ABI compatibility but not queued (same policy as rt_sigqueueinfo). */
-    return send_signal((uint32_t)tid, sig) < 0 ? -ESRCH : 0;
+    struct linux_siginfo info;
+    memset(&info, 0, sizeof(info));
+    if (uinfo && copy_from_user(&info, uinfo, sizeof(info)) < 0) return -EFAULT;
+    info.si_signo = sig;
+    return send_signal_info((uint32_t)tid, sig, &info) < 0 ? -ESRCH : 0;
 }
 
 int sys_set_tid_address(void *cleartid_ptr)
@@ -4311,13 +4313,15 @@ static int sys_clock_settime_legacy(int clockid, void *uts)
 static int sys_rt_sigqueueinfo_legacy(int pid, int sig, void *uinfo)
 {
     if (pid <= 0 || sig < 0 || sig >= NSIG) return -EINVAL;
-    if (uinfo && (!valid_user_pointer(uinfo, 8))) return -EFAULT;
-    if (pid > 0) {
-        task_struct_t *t = find_task_by_pid((uint32_t)pid);
-        if (!t || t->state == TASK_ZOMBIE) return -ESRCH;
-    }
+    if (uinfo && (!valid_user_pointer(uinfo, sizeof(struct linux_siginfo)))) return -EFAULT;
+    task_struct_t *t = find_task_by_pid((uint32_t)pid);
+    if (!t || t->state == TASK_ZOMBIE) return -ESRCH;
     if (sig == 0) return 0;
-    return send_signal((uint32_t)pid, sig) < 0 ? -ESRCH : 0;
+    struct linux_siginfo info;
+    memset(&info, 0, sizeof(info));
+    if (uinfo && copy_from_user(&info, uinfo, sizeof(info)) < 0) return -EFAULT;
+    info.si_signo = sig;
+    return send_signal_info((uint32_t)pid, sig, &info) < 0 ? -ESRCH : 0;
 }
 
 static int sys_sched_setscheduler_legacy(int pid, int policy, void *uparam)
