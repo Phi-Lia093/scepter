@@ -121,3 +121,5 @@ script; commit and push.
 - **Process lifecycle/threads/scheduling (in progress):** waitid implemented with exit/stop/continue siginfo and WNOHANG/WNOWAIT; wait4 rusage, RUSAGE_CHILDREN accounting, PR_SET_PDEATHSIG delivery, child-subreaper ancestor reparenting and corrected getrusage who mapping and self-only process_vm_readv/writev support added; ptrace, acct, full namespace isolation and remaining process/wait edge semantics are pending.
 
 - **Modules/admin/security/namespaces (in progress):** basic process accounting (acct v2 records) and syslog kmsg ring read/clear/size actions added; ptrace, syslog, quota, full capabilities/namespaces, seccomp/BPF and other admin/security surfaces remain pending.
+
+- **Scheduling/limits (in progress):** sched_setscheduler/getscheduler policy and RT priority parameter semantics, sched_get/setparam policy validation, priority min/max and non-root nice-lowering behavior added; real-time scheduler queues, ioprio, ulimit and remaining accounting details are pending.

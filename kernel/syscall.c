@@ -2521,63 +2521,59 @@ static int task_of_pid(int pid, task_struct_t **out)
     return 0;
 }
 
+static int sched_policy_valid(int policy)
+{
+    return policy == 0 || policy == 1 || policy == 2 || policy == 3 || policy == 5;
+}
 int sys_sched_getparam(int pid, void *user_param)
 {
     task_struct_t *task;
     int r = task_of_pid(pid, &task);
     if (r) return r;
-
     if (!valid_user_pointer(user_param, sizeof(struct sched_param)))
         return -EFAULT;
     struct sched_param p;
-    p.sched_priority = task->priority;   /* our "nice"-like priority */
+    p.sched_priority = task->rt_priority;
     if (copy_to_user(user_param, &p, sizeof(p)) < 0)
         return -EFAULT;
     return 0;
 }
-
 int sys_sched_setparam(int pid, void *user_param)
 {
     task_struct_t *task;
     int r = task_of_pid(pid, &task);
     if (r) return r;
-
     if (task != current && current->euid != 0)
         return -EPERM;
     if (!valid_user_pointer(user_param, sizeof(struct sched_param)))
         return -EFAULT;
-
     struct sched_param p;
     if (copy_from_user(&p, user_param, sizeof(p)) < 0)
         return -EFAULT;
-    if (p.sched_priority < -20) p.sched_priority = -20;
-    if (p.sched_priority > 19)  p.sched_priority = 19;
-    if (current->euid != 0 && p.sched_priority < task->priority)
-        return -EPERM;      /* no CAP_SYS_NICE: cannot raise priority */
-    task->priority = p.sched_priority;
+    int maxp = (task->policy == 1 || task->policy == 2) ? 99 : 0;
+    int minp = (task->policy == 1 || task->policy == 2) ? 1 : 0;
+    if (p.sched_priority < minp || p.sched_priority > maxp)
+        return -EINVAL;
+    task->rt_priority = p.sched_priority;
     return 0;
 }
-
 int sys_sched_getscheduler(int pid)
 {
     task_struct_t *task;
     int r = task_of_pid(pid, &task);
     if (r) return r;
-    return 0;   /* SCHED_OTHER */
+    return task->policy;
 }
-
 int sys_sched_get_priority_max(int policy)
 {
-    (void)policy;
-    return 0;   /* SCHED_OTHER has a single priority */
+    if (!sched_policy_valid(policy)) return -EINVAL;
+    return (policy == 1 || policy == 2) ? 99 : 0;
 }
-
 int sys_sched_get_priority_min(int policy)
 {
-    (void)policy;
-    return 0;
+    if (!sched_policy_valid(policy)) return -EINVAL;
+    return (policy == 1 || policy == 2) ? 1 : 0;
 }
-
 int sys_sched_rr_get_interval(int pid, void *user_ts)
 {
     task_struct_t *task;
@@ -2612,11 +2608,13 @@ int sys_setpriority(int which, int who, int niceval)
 {
     if (which < 0 || which > 2)
         return -EINVAL;
-    if (current->euid != 0)
-        return -EPERM;   /* only root may renice (simple model) */
 
     if (niceval < -20) niceval = -20;
     if (niceval > 19)  niceval = 19;
+    if (current->euid != 0) {
+        int my = current->priority;
+        if (niceval < my) return -EPERM; /* cannot raise priority */
+    }
 
     switch (which) {
         case 0: {
@@ -4621,10 +4619,22 @@ static int sys_sched_setscheduler_legacy(int pid, int policy, void *uparam)
     if (pid < 0) return -EINVAL;
     task_struct_t *t = current;
     if (pid > 0 && (t = find_task_by_pid((uint32_t)pid)) == NULL) return -ESRCH;
-    int p = 0;
-    if (uparam && copy_from_user(&p, uparam, sizeof(p)) < 0) return -EFAULT;
-    (void)policy;
-    if (t == current) current->priority = -p;
+    if (!sched_policy_valid(policy)) return -EINVAL;
+    int prio = 0;
+    if (uparam) {
+        if (!valid_user_pointer(uparam, sizeof(struct sched_param))) return -EFAULT;
+        struct sched_param p;
+        if (copy_from_user(&p, uparam, sizeof(p)) < 0) return -EFAULT;
+        prio = p.sched_priority;
+    } else if (policy == 1 || policy == 2) return -EINVAL;
+    if (policy == 1 || policy == 2) {
+        if (prio < 1 || prio > 99) return -EINVAL;
+    } else {
+        if (prio != 0) return -EINVAL;
+    }
+    if (t != current && current->euid != 0) return -EPERM;
+    t->policy = policy;
+    t->rt_priority = prio;
     return 0;
 }
 

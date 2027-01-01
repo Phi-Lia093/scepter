@@ -318,6 +318,8 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
 
     /* Inherit scheduling priority */
     child->priority = parent->priority;
+    child->policy = parent->policy;
+    child->rt_priority = parent->rt_priority;
     
     /* Add child to parent's children list */
     list_add_tail(&child->sibling, &parent->children);
@@ -513,6 +515,8 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     memcpy(child->fpu_state, parent->fpu_state, sizeof(child->fpu_state));
     fpu_restore_task(parent);
     child->priority = parent->priority;
+    child->policy = parent->policy;
+    child->rt_priority = parent->rt_priority;
     child->itimer_remaining = child->itimer_interval = 0;
     child->vtimer_remaining = child->vtimer_interval = 0;
     child->ptimer_remaining = child->ptimer_interval = 0;
