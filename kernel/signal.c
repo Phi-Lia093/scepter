@@ -343,7 +343,8 @@ int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
      * waiters so wait4() can re-scan for a zombie child. */
     uint32_t handler = task->sighand->handlers[signum];
     if (handler == SIG_IGN ||
-        (handler == SIG_DFL && sig_default_ignores(signum))) {
+        (handler == SIG_DFL && sig_default_ignores(signum) &&
+         !(task->blocked & SIG_BIT(signum)))) {
         wake_up(&timer_wq);
         if (task->state == TASK_BLOCKED)
             wake_up(&task->wait);

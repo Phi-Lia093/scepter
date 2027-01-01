@@ -161,6 +161,15 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
                     sf.ssi_int = (int32_t)fx[2];
                     sf.ssi_ptr = (uint32_t)fx[2];
                 }
+                if (si.si_code == -2) { /* SI_TIMER: fx[0]=tid, fx[1]=overrun */
+                    sf.ssi_tid = fx[0];
+                    sf.ssi_overrun = fx[1];
+                }
+                if (si.si_code >= 1 && si.si_code <= 6) { /* SI_CHLD */
+                    sf.ssi_status = (int32_t)fx[2];
+                    sf.ssi_utime = (uint64_t)fx[3];
+                    sf.ssi_stime = (uint64_t)fx[4];
+                }
                 memcpy(buf, &sf, sizeof(sf));
                 return 128;
             }
