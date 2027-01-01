@@ -4033,9 +4033,21 @@ static int sys_madvise_legacy(uint32_t addr, uint32_t len, int advice)
     if ((uint64_t)addr + len > (uint64_t)USER_STACK_TOP) return -ENOMEM;
     switch (advice) {
     case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
-        /* DONTNEED is a hint; keep the mapping/pages intact in this simple
-         * implementation so subsequent mremap/user accesses remain coherent. */
-        (void)LEGACY_MADV_DONTNEED;
+        if (advice == LEGACY_MADV_DONTNEED) {
+            uint32_t end = addr + ((len + 0xFFF) & ~0xFFFu);
+            if (end < addr) return -EINVAL;
+            for (uint32_t p = addr; p < end; p += 4096) {
+                vma_t *v = vma_find(current, p);
+                if (!v) return -ENOMEM;
+                if (v->vm_shared || v->vm_file) continue; /* keep file-backed content */
+                if (!mmu_user_present(current, p)) continue;
+                uint8_t zeros[256];
+                memset(zeros, 0, sizeof(zeros));
+                for (uint32_t o = 0; o < 4096; o += sizeof(zeros))
+                    if (copy_to_user((void *)(p + o), zeros, sizeof(zeros)) < 0)
+                        return -EFAULT;
+            }
+        }
         return 0;
     default:
         return -EINVAL;

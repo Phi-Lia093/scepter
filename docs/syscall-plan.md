@@ -112,4 +112,4 @@ script; commit and push.
 
 - **Time and timers (in progress):** adjtimex query and basic ADJ_OFFSET support added; TIMER_ABSTIME/TFD_TIMER_ABSTIME support added; CLOCK_PROCESS/THREAD_CPUTIME_ID POSIX timers added; remaining NTP discipline/PLL/frequency/status controls and POSIX timer edge semantics are pending.
 
-- **Memory (in progress):** MREMAP_FIXED move/shrink support added; remaining mremap in-place/file-backed mapping, MADV_DONTNEED and file-backed shared-mmap semantics are pending.
+- **Memory (in progress):** MREMAP_FIXED move/shrink support added; MREMAP_FIXED and MADV_DONTNEED private-anonymous zero-discard added; remaining in-place/file-backed mremap and shared/file-backed mapping semantics are pending.
