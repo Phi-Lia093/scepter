@@ -269,6 +269,7 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
         child->fs->refcount = 1;
     }
     child->files->next_fd = parent->files->next_fd;
+    ns_put_task(child);
     child->ns = parent->ns;
     child->ns->refcount++;
     if (flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC |

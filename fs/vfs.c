@@ -23,7 +23,107 @@ typedef struct {
     void     *fs_private;
     int       in_use;
     unsigned long flags;   /* Linux MS_* mount flags (ro/nosuid/nodev/noexec) */
+    uint32_t  ns_id;       /* mount namespace that created this mount */
 } mount_point_t;
+
+typedef struct {
+    uint32_t id;
+    uint32_t parent;
+    int      used;
+} mnt_ns_entry_t;
+
+typedef struct {
+    uint32_t ns_id;
+    char     path[MAX_PATH_LEN];
+    int      used;
+} mnt_hide_t;
+
+#define MAX_MNT_NS 64
+#define MAX_MNT_HIDES 64
+static mount_point_t mount_table[MAX_MOUNT_POINTS];
+static mnt_ns_entry_t mnt_ns_table[MAX_MNT_NS];
+static mnt_hide_t     mnt_hides[MAX_MNT_HIDES];
+static uint32_t       next_mnt_ns_id = 0x4D000001u;
+
+uint32_t fs_mntns_create(uint32_t parent_ns)
+{
+    for (int i = 0; i < MAX_MNT_NS; i++) {
+        if (!mnt_ns_table[i].used) {
+            mnt_ns_table[i].used = 1;
+            mnt_ns_table[i].id = next_mnt_ns_id++;
+            mnt_ns_table[i].parent = parent_ns;
+            return mnt_ns_table[i].id;
+        }
+    }
+    return 0;
+}
+
+static int mnt_ns_distance(uint32_t entry_ns, uint32_t cur_ns)
+{
+    if (entry_ns == 0 || entry_ns == cur_ns)
+        return entry_ns == 0 ? 1000 : 0;
+    uint32_t ns = cur_ns;
+    for (int depth = 1; depth < 128; depth++) {
+        uint32_t parent = 0;
+        int found = 0;
+        for (int i = 0; i < MAX_MNT_NS; i++) {
+            if (mnt_ns_table[i].used && mnt_ns_table[i].id == ns) {
+                parent = mnt_ns_table[i].parent;
+                found = 1;
+                break;
+            }
+        }
+        if (!found || parent == 0 || parent == ns)
+            return -1;
+        if (parent == entry_ns)
+            return depth;
+        ns = parent;
+    }
+    return -1;
+}
+
+static int mnt_hidden_in_chain(uint32_t cur_ns, const char *path)
+{
+    uint32_t ns = cur_ns;
+    for (int depth = 0; depth < 128; depth++) {
+        for (int h = 0; h < MAX_MNT_HIDES; h++) {
+            if (mnt_hides[h].used && mnt_hides[h].ns_id == ns &&
+                strcmp(mnt_hides[h].path, path) == 0)
+                return 1;
+        }
+        uint32_t parent = 0;
+        int found = 0;
+        for (int i = 0; i < MAX_MNT_NS; i++) {
+            if (mnt_ns_table[i].used && mnt_ns_table[i].id == ns) {
+                parent = mnt_ns_table[i].parent;
+                found = 1;
+                break;
+            }
+        }
+        if (!found || parent == 0 || parent == ns)
+            break;
+        ns = parent;
+    }
+    return 0;
+}
+
+static uint32_t current_mnt_ns(void)
+{
+    return (current && current->ns) ? current->ns->mnt_ns : 0;
+}
+
+static int mnt_entry_visible(int idx, uint32_t cur_ns)
+{
+    if (idx < 0 || idx >= MAX_MOUNT_POINTS || !mount_table[idx].in_use)
+        return 0;
+    uint32_t ens = mount_table[idx].ns_id;
+    if (mnt_ns_distance(ens, cur_ns) < 0)
+        return 0;
+    if (ens != 0 && ens != cur_ns &&
+        mnt_hidden_in_chain(cur_ns, mount_table[idx].mount_path))
+        return 0;
+    return 1;
+}
 
 typedef struct {
     char     fs_name[MAX_FS_NAME];
@@ -36,7 +136,6 @@ typedef struct {
  * Global State
  * ========================================================================= */
 
-static mount_point_t mount_table[MAX_MOUNT_POINTS];
 static fs_driver_t   fs_drivers[MAX_MOUNT_POINTS];
 
 /* Wait queue for select()/poll(): any fd-state change (pipe I/O, keyboard
@@ -384,21 +483,28 @@ static mount_point_t *find_mount_point(const char *abs_path, int *match_len)
 {
     mount_point_t *best = NULL;
     int            best_len = 0;
+    int            best_dist = 100000;
+    uint32_t       cur_ns = current_mnt_ns();
 
     for (int i = 0; i < MAX_MOUNT_POINTS; i++) {
-        if (!mount_table[i].in_use) continue;
+        if (!mnt_entry_visible(i, cur_ns)) continue;
+        int dist = mnt_ns_distance(mount_table[i].ns_id, cur_ns);
 
         int mlen = strlen(mount_table[i].mount_path);
 
         /* Root "/" matches everything */
         if (mlen == 1 && mount_table[i].mount_path[0] == '/') {
-            if (mlen > best_len) { best_len = mlen; best = &mount_table[i]; }
+            if (mlen > best_len || (mlen == best_len && dist < best_dist)) {
+                best_len = mlen; best = &mount_table[i]; best_dist = dist;
+            }
             continue;
         }
 
         if (strncmp(abs_path, mount_table[i].mount_path, mlen) == 0) {
             if (abs_path[mlen] == '\0' || abs_path[mlen] == '/') {
-                if (mlen > best_len) { best_len = mlen; best = &mount_table[i]; }
+                if (mlen > best_len || (mlen == best_len && dist < best_dist)) {
+                    best_len = mlen; best = &mount_table[i]; best_dist = dist;
+                }
             }
         }
     }
@@ -750,12 +856,17 @@ int fs_probe_volume(int device_id, int partition_id,
 static mount_point_t *mount_table_find(const char *global_path)
 {
     if (!global_path) return NULL;
+    mount_point_t *best = NULL;
+    int best_dist = 100000;
+    uint32_t cur_ns = current_mnt_ns();
     for (int i = 0; i < MAX_MOUNT_POINTS; i++) {
-        if (mount_table[i].in_use &&
-            strcmp(mount_table[i].mount_path, global_path) == 0)
-            return &mount_table[i];
+        if (!mnt_entry_visible(i, cur_ns) ||
+            strcmp(mount_table[i].mount_path, global_path) != 0)
+            continue;
+        int dist = mnt_ns_distance(mount_table[i].ns_id, cur_ns);
+        if (dist < best_dist) { best = &mount_table[i]; best_dist = dist; }
     }
-    return NULL;
+    return best;
 }
 
 int fs_is_mounted(const char *mount_path)
@@ -784,8 +895,11 @@ int fs_mount_ex(int device_id, int partition_id,
     if (resolve_path(mount_path, abs, sizeof(abs)) != 0)
         return -1;
 
-    /* A filesystem is already mounted here (e.g. init respawn). */
-    if (mount_table_find(abs)) return -1;
+    /* A filesystem is already mounted here in this mount namespace.  A
+     * child namespace may shadow an ancestor namespace's mount. */
+    mount_point_t *existing = mount_table_find(abs);
+    uint32_t cur_ns = current_mnt_ns();
+    if (existing && existing->ns_id == cur_ns) return -1;
 
     int fs_id = find_fs_driver(fs_type);
     if (fs_id < 0) {
@@ -815,6 +929,12 @@ int fs_mount_ex(int device_id, int partition_id,
     mount_table[slot].fs_private   = fs_private;
     mount_table[slot].in_use       = 1;
     mount_table[slot].flags        = flags;
+    mount_table[slot].ns_id        = cur_ns;
+    for (int h = 0; h < MAX_MNT_HIDES; h++) {
+        if (mnt_hides[h].used && mnt_hides[h].ns_id == cur_ns &&
+            strcmp(mnt_hides[h].path, abs) == 0)
+            mnt_hides[h].used = 0;
+    }
 
     printk("[VFS] Mounted %s (dev %d, part %d) at %s\n",
            fs_type, device_id, partition_id, abs);
@@ -855,21 +975,33 @@ int fs_unmount(const char *mount_path)
         }
     }
 
-    for (int i = 0; i < MAX_MOUNT_POINTS; i++) {
-        if (mount_table[i].in_use &&
-            strcmp(mount_table[i].mount_path, abs) == 0)
-        {
-            int fs_id = mount_table[i].fs_id;
-            if (fs_drivers[fs_id].ops.unmount)
-                fs_drivers[fs_id].ops.unmount(mount_table[i].fs_private);
-
-            mount_table[i].in_use     = 0;
-            mount_table[i].fs_private = NULL;
-            printk("[VFS] Unmounted %s\n", abs);
-            return 0;
-        }
+    mount_point_t *mp = mount_table_find(abs);
+    if (!mp) return -1;
+    uint32_t cur_ns = current_mnt_ns();
+    if (mp->ns_id == cur_ns) {
+        int fs_id = mp->fs_id;
+        if (fs_drivers[fs_id].ops.unmount)
+            fs_drivers[fs_id].ops.unmount(mp->fs_private);
+        mp->in_use     = 0;
+        mp->fs_private = NULL;
+        printk("[VFS] Unmounted %s\n", abs);
+        return 0;
     }
-    return -1;
+    /* An ancestor namespace's mount: hide it only in this namespace. */
+    int slot = -1;
+    for (int h = 0; h < MAX_MNT_HIDES; h++) {
+        if (mnt_hides[h].used && mnt_hides[h].ns_id == cur_ns &&
+            strcmp(mnt_hides[h].path, abs) == 0)
+            return 0;
+        if (!mnt_hides[h].used && slot < 0) slot = h;
+    }
+    if (slot < 0) return -1;
+    mnt_hides[slot].used = 1;
+    mnt_hides[slot].ns_id = cur_ns;
+    strncpy(mnt_hides[slot].path, abs, MAX_PATH_LEN - 1);
+    mnt_hides[slot].path[MAX_PATH_LEN - 1] = '\0';
+    printk("[VFS] Detached %s in mount namespace\n", abs);
+    return 0;
 }
 
 /* =========================================================================
@@ -1344,8 +1476,11 @@ int vfs_get_mount(int index, vfs_mount_info_t *info)
     size_t rootlen;
     if (root[0] == '\0') root = "/";
     rootlen = strlen(root);
+    uint32_t cur_ns = current_mnt_ns();
     for (int i = 0; i < MAX_MOUNT_POINTS; i++) {
-        if (!mount_table[i].in_use)
+        if (!mnt_entry_visible(i, cur_ns))
+            continue;
+        if (mount_table_find(mount_table[i].mount_path) != &mount_table[i])
             continue;
         /* Only mounts at or below the caller's chroot root are visible. */
         if (rootlen > 1) {

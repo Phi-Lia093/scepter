@@ -1735,8 +1735,8 @@ static int sys_mount(const char *user_source, const char *user_target,
     if (st.type != DT_DIR)
         return -ENOTDIR;
 
-    if (fs_is_mounted(target))
-        return -EBUSY;
+    /* A mount namespace may shadow an ancestor namespace's mount at the
+     * same path; fs_mount_ex rejects only a duplicate owned by this ns. */
 
     /* An empty type or "auto" asks the kernel to probe the volume. */
     int auto_type = (fstype[0] == '\0' || strcmp(fstype, "auto") == 0);

@@ -38,29 +38,49 @@ static uint32_t next_pid = 1;
 
 static uint32_t next_ns_id = 1;
 
+static uint32_t root_ipc_ns, root_mnt_ns, root_pid_ns, root_net_ns;
+static uint32_t root_user_ns, root_cgroup_ns;
+static uts_namespace_t *root_uts;
+static int root_ns_ready;
+
+static void ensure_root_namespaces(void)
+{
+    if (root_ns_ready)
+        return;
+    root_mnt_ns = fs_mntns_create(0);
+    root_ipc_ns = next_ns_id++;
+    root_pid_ns = next_ns_id++;
+    root_net_ns = next_ns_id++;
+    root_user_ns = next_ns_id++;
+    root_cgroup_ns = next_ns_id++;
+    root_uts = (uts_namespace_t *)kalloc(sizeof(uts_namespace_t));
+    if (root_uts) {
+        memset(root_uts, 0, sizeof(*root_uts));
+        root_uts->refcount = 1;
+        root_uts->id = next_ns_id++;
+        strncpy(root_uts->nodename, "scepter", sizeof(root_uts->nodename) - 1);
+        strncpy(root_uts->domainname, "(none)", sizeof(root_uts->domainname) - 1);
+    }
+    root_ns_ready = 1;
+}
+
 nsproxy_t *nsproxy_alloc(void)
 {
+    ensure_root_namespaces();
     nsproxy_t *ns = (nsproxy_t *)kalloc(sizeof(nsproxy_t));
     if (!ns)
         return NULL;
     memset(ns, 0, sizeof(nsproxy_t));
     ns->refcount = 1;
     ns->id = next_ns_id++;
-    ns->ipc_ns = next_ns_id++;
-    ns->mnt_ns = next_ns_id++;
-    ns->pid_ns = next_ns_id++;
-    ns->net_ns = next_ns_id++;
-    ns->user_ns = next_ns_id++;
-    ns->cgroup_ns = next_ns_id++;
-    uts_namespace_t *u = (uts_namespace_t *)kalloc(sizeof(uts_namespace_t));
-    if (u) {
-        memset(u, 0, sizeof(*u));
-        u->refcount = 1;
-        u->id = next_ns_id++;
-        strncpy(u->nodename, "scepter", sizeof(u->nodename) - 1);
-        strncpy(u->domainname, "(none)", sizeof(u->domainname) - 1);
-    }
-    ns->uts = u;
+    ns->uts = root_uts;
+    if (ns->uts) ns->uts->refcount++;
+    ns->ipc_ns = root_ipc_ns;
+    ns->mnt_ns = root_mnt_ns;
+    ns->pid_ns = root_pid_ns;
+    ns->net_ns = root_net_ns;
+    ns->user_ns = root_user_ns;
+    ns->cgroup_ns = root_cgroup_ns;
     return ns;
 }
 
@@ -126,7 +146,7 @@ void ns_unshare_task(task_struct_t *task, uint32_t flags)
         }
     }
     if (mask & CLONE_NEWIPC) ns->ipc_ns = next_ns_id++;
-    if (mask & CLONE_NEWNS) ns->mnt_ns = next_ns_id++;
+    if (mask & CLONE_NEWNS) ns->mnt_ns = fs_mntns_create(old->mnt_ns);
     if (mask & CLONE_NEWPID) ns->pid_ns = next_ns_id++;
     if (mask & CLONE_NEWNET) ns->net_ns = next_ns_id++;
     if (mask & CLONE_NEWUSER) ns->user_ns = next_ns_id++;

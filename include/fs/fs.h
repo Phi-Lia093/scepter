@@ -308,6 +308,7 @@ int fs_unmount(const char *mount_path);
 
 /** Returns 1 if a filesystem is mounted at the given path, else 0. */
 int fs_is_mounted(const char *mount_path);
+uint32_t fs_mntns_create(uint32_t parent_ns);
 
 /* -------------------------------------------------------------------------
  * File Operations
