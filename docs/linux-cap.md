@@ -60,7 +60,7 @@ Counts against the Linux 3.2 i386 UAPI (`asm/unistd_32.h`):
   message/priority backend; SysV message queues and semaphores have basic
   in-memory backends (shmget remains ENOSYS); Linux AIO read/write/fsync/noop
   submissions complete synchronously through io_submit/io_getevents; add_key/
-  request_key/keyctl have a minimal in-memory user-key backend; inotify fd/watch queues deliver IN_MODIFY/IN_OPEN/IN_CREATE/IN_DELETE/IN_CLOSE events for VFS operations; fanotify
+  request_key/keyctl have a minimal in-memory user-key backend; inotify fd/watch queues deliver IN_MODIFY/IN_OPEN/IN_CREATE/IN_DELETE/IN_MOVED_FROM/TO/IN_CLOSE events for VFS operations; fanotify
   fd/mark management exists without filesystem event delivery.
   Xattr/file-handle calls return `EOPNOTSUPP` because the VFS has no inode
   xattr store.  See [syscall-plan.md](syscall-plan.md) and

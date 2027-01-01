@@ -8,6 +8,8 @@
 #define IN_CLOSE_WRITE 0x00000008u
 #define IN_CLOSE_NOWRITE 0x00000010u
 #define IN_OPEN 0x00000020u
+#define IN_MOVED_FROM 0x00000040u
+#define IN_MOVED_TO 0x00000080u
 #define IN_CREATE 0x00000100u
 #define IN_DELETE 0x00000200u
 int sys_inotify_init(void);

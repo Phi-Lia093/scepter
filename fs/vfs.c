@@ -1506,7 +1506,12 @@ int fs_rename(const char *old_path, const char *new_path)
         if (pr < 0)
             return pr;
     }
-    return fs_drivers[fs_id].ops.rename(mp_old->fs_private, rel_old, rel_new);
+    int rr = fs_drivers[fs_id].ops.rename(mp_old->fs_private, rel_old, rel_new);
+    if (rr == 0) {
+        inotify_notify(abs_old, IN_MOVED_FROM, NULL);
+        inotify_notify(abs_new, IN_MOVED_TO, NULL);
+    }
+    return rr;
 }
 
 int fs_stat(const char *path, stat_t *st)
