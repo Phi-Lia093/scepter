@@ -25,6 +25,9 @@ int ptrace_signal_stop(struct task_struct *task, int sig,
 /* Called for a user-mode #DB while the task is traced (single-step). */
 void ptrace_trap_stop(struct task_struct *task, registers_t *regs);
 
+/* Single-block helper: returns 1 to keep stepping, 0 when a branch stop is due. */
+int ptrace_singleblock_step(struct task_struct *task, registers_t *regs);
+
 /* Called at syscall entry/exit while PTRACE_SYSCALL mode is active. */
 void ptrace_syscall_entry(struct task_struct *task, registers_t *regs);
 void ptrace_syscall_exit(struct task_struct *task, registers_t *regs);

@@ -5799,6 +5799,13 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
     if (t->ptrace_traced)
         ptrace_syscall_entry(t, regs);
 
+    if (t->ptrace_traced && t->ptrace_syscall_trace && t->ptrace_sysemu) {
+        /* PTRACE_SYSEMU: skip the syscall entirely and report -ENOSYS; the
+         * next stop is the next syscall-entry stop. */
+        regs->eax = (uint32_t)-ENOSYS;
+        t->ptrace_syscall_phase = 0;
+        return (int)regs->eax;
+    }
     if (t->ptrace_traced && t->ptrace_syscall_trace)
         t->ptrace_syscall_phase = 1;
     else

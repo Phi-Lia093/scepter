@@ -701,6 +701,23 @@ static void reap_thread_zombies(void)
     }
 }
 
+static void debugreg_load(task_struct_t *t)
+{
+    uint32_t dr0 = t ? t->debugreg[0] : 0;
+    uint32_t dr1 = t ? t->debugreg[1] : 0;
+    uint32_t dr2 = t ? t->debugreg[2] : 0;
+    uint32_t dr3 = t ? t->debugreg[3] : 0;
+    uint32_t dr6 = t ? t->debugreg[6] : 0;
+    uint32_t dr7 = t ? t->debugreg[7] : 0;
+    __asm__ volatile("xorl %%eax, %%eax\n\tmovl %%eax, %%dr7" ::: "eax", "memory");
+    __asm__ volatile("movl %0, %%dr0" :: "r"(dr0));
+    __asm__ volatile("movl %0, %%dr1" :: "r"(dr1));
+    __asm__ volatile("movl %0, %%dr2" :: "r"(dr2));
+    __asm__ volatile("movl %0, %%dr3" :: "r"(dr3));
+    __asm__ volatile("movl %0, %%dr6" :: "r"(dr6));
+    __asm__ volatile("movl %0, %%dr7" :: "r"(dr7));
+}
+
 void schedule(void)
 {
     reap_thread_zombies();
@@ -753,6 +770,9 @@ void schedule(void)
      * safe to load the next task's state before the stack/CR3 switch. */
     fpu_save_task(prev);
     fpu_restore_task(next);
+
+    /* Per-task i386 hardware debug registers (DR0-DR3, DR6, DR7). */
+    debugreg_load(next);
 
     /* Perform context switch */
     switch_to(&prev->kernel_esp, next->kernel_esp, new_cr3);

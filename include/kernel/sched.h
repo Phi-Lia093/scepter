@@ -257,6 +257,10 @@ typedef struct task_struct {
     uint8_t       ptrace_syscall_phase;/* 0 entry, 1 exit                       */
     registers_t  *ptrace_regs;         /* stopped task's user register frame    */
     uint8_t       ptrace_siginfo[128]; /* last stop siginfo for GETSIGINFO      */
+    uint8_t       ptrace_sysemu;       /* PTRACE_SYSEMU skip-syscall mode       */
+    uint8_t       ptrace_singleblock;  /* PTRACE_SINGLEBLOCK stepping state     */
+    uint32_t      ptrace_prev_eip;     /* previous user EIP for branch detect    */
+    uint32_t      debugreg[8];         /* i386 DR0-DR7 (u_debugreg area)        */
 
     /* ---- Interval timers ---- */
     /* ITIMER_REAL    -> SIGALRM   (real elapsed time, all ticks)      */

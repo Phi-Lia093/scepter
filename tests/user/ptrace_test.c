@@ -12,7 +12,9 @@
 #define PTRACE_PEEKDATA 2
 #define PTRACE_POKEDATA 5
 #define PTRACE_PEEKUSR 3
+#define PTRACE_PEEKUSER 3
 #define PTRACE_POKEUSR 6
+#define PTRACE_POKEUSER 6
 #define PTRACE_CONT 7
 #define PTRACE_SINGLESTEP 9
 #define PTRACE_GETREGS 12
@@ -20,6 +22,9 @@
 #define PTRACE_ATTACH 16
 #define PTRACE_DETACH 17
 #define PTRACE_SYSCALL 24
+#define PTRACE_SYSEMU 31
+#define PTRACE_SYSEMU_SINGLESTEP 32
+#define PTRACE_SINGLEBLOCK 33
 #define PTRACE_SETOPTIONS 0x4200
 #define PTRACE_GETSIGINFO 0x4202
 #define PTRACE_SETSIGINFO 0x4203
@@ -37,6 +42,7 @@ struct regs32 {
 };
 
 static volatile uint32_t g_data = 0x11223344u;
+static volatile uint32_t g_dr = 0;
 
 static long ptrace_raw(int req, int pid, void *addr, void *data)
 {
@@ -372,6 +378,121 @@ static int test_exec_event(void)
     return ev && msg == (uint32_t)pid && c == 0 && w == pid && WIFEXITED(st) && WEXITSTATUS(st) == 42;
 }
 
+
+static int reach_syscall_entry(pid_t pid, long nr, struct regs32 *out)
+{
+    int st = 0;
+    for (int i = 0; i < 24; i++) {
+        pid_t w = waitpid(pid, &st, 0);
+        if (w != pid || !stopped(st, 0x85)) return 0;
+        memset(out, 0, sizeof(*out));
+        if (ptrace_raw(PTRACE_GETREGS, pid, out, 0) != 0) return 0;
+        if ((long)out->orig_eax == nr) return 1;
+        if (ptrace_raw(PTRACE_SYSCALL, pid, 0, 0) != 0) return 0;
+    }
+    return 0;
+}
+
+static int test_sysemu(int single)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        ptrace_raw(PTRACE_TRACEME, 0, 0, 0);
+        raise(SIGSTOP);
+        errno = 0;
+        long x = syscall(SYS_getpid);
+        int e = errno;
+        _exit(x == -1 && e == ENOSYS ? 0 : 7);
+    }
+    int st = 0;
+    pid_t w = waitpid(pid, &st, 0);
+    if (w != pid || !stopped(st, SIGSTOP)) { printf("T12 stop fail st=%x\n", st); return 0; }
+    ptrace_raw(PTRACE_SETOPTIONS, pid, 0, (void *)PTRACE_O_TRACESYSGOOD);
+    ptrace_raw(PTRACE_SYSCALL, pid, 0, 0);
+    struct regs32 r; memset(&r, 0, sizeof(r));
+    if (!reach_syscall_entry(pid, SYS_getpid, &r)) { printf("T12 reach fail\n"); return 0; }
+    uint32_t eip0 = r.eip;
+    int ok = 0, exit_ok = 0;
+    if (!single) {
+        long sr = ptrace_raw(PTRACE_SYSEMU, pid, 0, 0);
+        w = waitpid(pid, &st, 0);
+        struct regs32 r2; memset(&r2, 0, sizeof(r2));
+        long g = ptrace_raw(PTRACE_GETREGS, pid, &r2, 0);
+        ok = sr == 0 && stopped(st, 0x85) && g == 0 && r2.orig_eax == SYS_exit_group;
+        long c = ptrace_raw(PTRACE_CONT, pid, 0, 0);
+        w = waitpid(pid, &st, 0);
+        exit_ok = c == 0 && w == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    } else {
+        long sr = ptrace_raw(PTRACE_SYSEMU_SINGLESTEP, pid, 0, 0);
+        w = waitpid(pid, &st, 0);
+        struct regs32 r2; memset(&r2, 0, sizeof(r2));
+        long g = ptrace_raw(PTRACE_GETREGS, pid, &r2, 0);
+        ok = sr == 0 && stopped(st, SIGTRAP) && g == 0 &&
+             r2.eax == (uint32_t)-ENOSYS && r2.eip != eip0;
+        long c = ptrace_raw(PTRACE_CONT, pid, 0, 0);
+        w = waitpid(pid, &st, 0);
+        exit_ok = c == 0 && w == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    }
+    printf("T%d sysemu=%d exit=%d st=%x\n", single ? 13 : 12, ok, exit_ok, st);
+    return ok && exit_ok;
+}
+
+static int test_singleblock(void)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        ptrace_raw(PTRACE_TRACEME, 0, 0, 0);
+        raise(SIGSTOP);
+        __asm__ volatile("nop\n\tnop\n\tnop\n\tnop\n\tcall 1f\n\tjmp 2f\n"
+                         "1:\tnop\n\tret\n2:\n" ::: "memory");
+        _exit(0);
+    }
+    int st = 0;
+    pid_t w = waitpid(pid, &st, 0);
+    if (w != pid || !stopped(st, SIGSTOP)) { printf("T14 stop fail st=%x\n", st); return 0; }
+    struct regs32 r0, r1; memset(&r0, 0, sizeof(r0)); memset(&r1, 0, sizeof(r1));
+    long g0 = ptrace_raw(PTRACE_GETREGS, pid, &r0, 0);
+    long sb = ptrace_raw(PTRACE_SINGLEBLOCK, pid, 0, 0);
+    w = waitpid(pid, &st, 0);
+    int stopped_ok = stopped(st, SIGTRAP);
+    long g1 = ptrace_raw(PTRACE_GETREGS, pid, &r1, 0);
+    long c = ptrace_raw(PTRACE_CONT, pid, 0, 0);
+    w = waitpid(pid, &st, 0);
+    int exit_ok = w == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    printf("T14 g0=%ld sb=%ld stop=%d eip=%x->%x g1=%ld cont=%ld exit=%d\n",
+           g0, sb, stopped_ok, r0.eip, r1.eip, g1, c, exit_ok);
+    return g0 == 0 && sb == 0 && stopped_ok && g1 == 0 && r0.eip != r1.eip && c == 0 && exit_ok;
+}
+
+static int test_debugregs(void)
+{
+    pid_t pid = fork();
+    if (pid == 0) {
+        ptrace_raw(PTRACE_TRACEME, 0, 0, 0);
+        raise(SIGSTOP);
+        g_dr = 0x55;
+        _exit(g_dr == 0x55 ? 0 : 1);
+    }
+    int st = 0;
+    pid_t w = waitpid(pid, &st, 0);
+    if (w != pid || !stopped(st, SIGSTOP)) { printf("T15 stop fail st=%x\n", st); return 0; }
+    long p0 = ptrace_raw(PTRACE_POKEUSER, pid, (void *)252, (void *)&g_dr);
+    long p7 = ptrace_raw(PTRACE_POKEUSER, pid, (void *)280, (void *)0x00010001u);
+    long c = ptrace_raw(PTRACE_CONT, pid, 0, 0);
+    w = waitpid(pid, &st, 0);
+    int hit = stopped(st, SIGTRAP);
+    long dr6 = hit ? ptrace_raw(PTRACE_PEEKUSER, pid, (void *)276, 0) : -1;
+    long clr6 = hit ? ptrace_raw(PTRACE_POKEUSER, pid, (void *)276, 0) : -1;
+    long clr7 = hit ? ptrace_raw(PTRACE_POKEUSER, pid, (void *)280, 0) : -1;
+    long c2 = hit ? ptrace_raw(PTRACE_CONT, pid, 0, 0) : -1;
+    w = waitpid(pid, &st, 0);
+    int exit_ok = w == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    printf("T15 dr0=%ld dr7=%ld cont=%ld hit=%d dr6=%lx clr=%ld/%ld/%ld exit=%d\n",
+           p0, p7, c, hit, dr6, clr6, clr7, c2, exit_ok);
+    return p0 == 0 && p7 == 0 && c == 0 && hit && (dr6 & 1) && clr6 == 0 &&
+           clr7 == 0 && c2 == 0 && exit_ok;
+}
+
 int main(int argc, char **argv)
 {
     setbuf(stdout, NULL);
@@ -391,7 +512,11 @@ int main(int argc, char **argv)
     ok += test_tracefork();
     ok += test_traceexit();
     ok += test_exec_event();
-    printf("PTRACE PASS %d/11\n", ok);
-    printf(ok == 11 ? "PTRACE TESTS OK\n" : "PTRACE TESTS FAIL\n");
-    return ok == 11 ? 0 : 1;
+    ok += test_sysemu(0);
+    ok += test_sysemu(1);
+    ok += test_singleblock();
+    ok += test_debugregs();
+    printf("PTRACE PASS %d/15\n", ok);
+    printf(ok == 15 ? "PTRACE TESTS OK\n" : "PTRACE TESTS FAIL\n");
+    return ok == 15 ? 0 : 1;
 }

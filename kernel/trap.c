@@ -288,9 +288,17 @@ void panic_isr(regs_t *r)
      * Clear TF in the saved frame so resuming does not re-trap. */
     if (from_userspace && r->int_no == 1 && current && current->ptrace_traced) {
         registers_t f;
+        uint32_t dr6;
+        __asm__ volatile("movl %%dr6, %0" : "=r"(dr6));
+        current->debugreg[6] = dr6;
+        __asm__ volatile("xorl %%eax, %%eax\n\tmovl %%eax, %%dr6" ::: "eax");
         exception_to_registers(r, &f);
         f.eflags &= ~0x100u;
         r->eflags &= ~0x100u;
+        if (current->ptrace_singleblock && ptrace_singleblock_step(current, &f)) {
+            registers_to_exception(r, &f);
+            return;
+        }
         ptrace_trap_stop(current, &f);
         registers_to_exception(r, &f);
         return;

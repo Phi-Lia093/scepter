@@ -38,6 +38,9 @@
 #define PTRACE_SETFPXREGS 19
 #define PTRACE_OLDSETOPTIONS 21
 #define PTRACE_SYSCALL 24
+#define PTRACE_SYSEMU 31
+#define PTRACE_SYSEMU_SINGLESTEP 32
+#define PTRACE_SINGLEBLOCK 33
 #define PTRACE_GET_THREAD_AREA 25
 #define PTRACE_SET_THREAD_AREA 26
 #define PTRACE_SETOPTIONS 0x4200
@@ -190,6 +193,7 @@ static void ptrace_stop_common(task_struct_t *t, int sig, int kind,
                                const struct linux_siginfo *info, registers_t *regs)
 {
     t->ptrace_stopped = 1;
+    t->ptrace_singleblock = 0;
     t->ptrace_stop_kind = kind;
     t->ptrace_stop_sig = sig;
     t->ptrace_eventmsg = eventmsg;
@@ -235,6 +239,45 @@ int ptrace_signal_stop(task_struct_t *task, int sig,
     if (rs < 0 || rs >= NSIG)
         rs = 0;
     return rs;
+}
+
+static int ptrace_is_branch(const uint8_t *b, int n)
+{
+    if (n < 1) return 0;
+    uint8_t op = b[0];
+    if ((op >= 0x70 && op <= 0x7F) || op == 0xE8 || op == 0xE9 ||
+        op == 0xEB || op == 0xEA || op == 0x9A || op == 0xC3 ||
+        op == 0xC2 || op == 0xCB || op == 0xCA || op == 0xCF ||
+        (op >= 0xE0 && op <= 0xE3) || op == 0xCC || op == 0xCD ||
+        op == 0xCE || op == 0xFF)
+        return 1;
+    if (op == 0x0F && n >= 2) {
+        uint8_t op2 = b[1];
+        if (op2 >= 0x80 && op2 <= 0x8F) return 1;
+        if (op2 == 0x34 || op2 == 0x05 || op2 == 0x0B) return 1;
+    }
+    return 0;
+}
+
+int ptrace_singleblock_step(task_struct_t *task, registers_t *regs)
+{
+    if (!task->ptrace_singleblock)
+        return 0;
+    uint8_t b[8];
+    int n = -1;
+    for (int len = 6; len >= 1; len--) {
+        if (ptrace_mem_read(task, task->ptrace_prev_eip, b, (size_t)len) == 0) {
+            n = len;
+            break;
+        }
+    }
+    if (n > 0 && !ptrace_is_branch(b, n)) {
+        task->ptrace_prev_eip = regs->eip;
+        regs->eflags |= 0x100u;
+        return 1;
+    }
+    task->ptrace_singleblock = 0;
+    return 0;
 }
 
 void ptrace_trap_stop(task_struct_t *task, registers_t *regs)
@@ -334,6 +377,7 @@ void ptrace_tracer_exit(task_struct_t *tracer, task_struct_t *tracee)
     tracee->ptrace_syscall_trace = 0;
     tracee->ptrace_syscall_phase = 0;
     tracee->ptrace_saved_ppid = 0;
+    memset(tracee->debugreg, 0, sizeof(tracee->debugreg));
     if (tracee->state == TASK_STOPPED && tracee->ptrace_stopped) {
         tracee->ptrace_stopped = 0;
         tracee->ptrace_regs = NULL;
@@ -355,18 +399,30 @@ static int ptrace_resume(task_struct_t *t, int request, uint32_t data)
         return -EINVAL;
 
     t->ptrace_resume_sig = data;
-    if (request == PTRACE_SYSCALL) {
+    if (request == PTRACE_SYSCALL || request == PTRACE_SYSEMU ||
+        request == PTRACE_SYSEMU_SINGLESTEP) {
         t->ptrace_syscall_trace = 1;
         t->ptrace_syscall_phase = 0;
+        t->ptrace_sysemu = (request != PTRACE_SYSCALL);
     } else {
         t->ptrace_syscall_trace = 0;
         t->ptrace_syscall_phase = 0;
+        t->ptrace_sysemu = 0;
     }
     if (t->ptrace_regs) {
-        if (request == PTRACE_SINGLESTEP)
+        if (request == PTRACE_SINGLESTEP || request == PTRACE_SYSEMU_SINGLESTEP)
             t->ptrace_regs->eflags |= 0x100u;
         else
             t->ptrace_regs->eflags &= ~0x100u;
+        if (request == PTRACE_SINGLEBLOCK) {
+            t->ptrace_singleblock = 1;
+            t->ptrace_prev_eip = t->ptrace_regs->eip;
+            t->ptrace_regs->eflags |= 0x100u;
+        } else {
+            t->ptrace_singleblock = 0;
+        }
+    } else {
+        t->ptrace_singleblock = 0;
     }
     t->ptrace_stopped = 0;
     t->stop_reported = 0;
@@ -476,7 +532,10 @@ int sys_ptrace(int request, int pid, void *addr, void *data)
             if (r < 0) return r;
             return -ESRCH;
         }
-        int e; uint32_t *w = user_area_word(t, (uint32_t)(uintptr_t)addr, &e);
+        uint32_t off = (uint32_t)(uintptr_t)addr;
+        if (off >= 252 && off < 284 && ((off - 252) & 3) == 0)
+            return (int)t->debugreg[(off - 252) / 4];
+        int e; uint32_t *w = user_area_word(t, off, &e);
         if (!w) return e;
         return (int)*w;
     }
@@ -489,10 +548,16 @@ int sys_ptrace(int request, int pid, void *addr, void *data)
             if (r < 0) return r;
             return -ESRCH;
         }
-        int e; uint32_t *w = user_area_word(t, (uint32_t)(uintptr_t)addr, &e);
-        if (!w) return e;
-        uint32_t val = (uint32_t)(uintptr_t)data;
         uint32_t off = (uint32_t)(uintptr_t)addr;
+        uint32_t val = (uint32_t)(uintptr_t)data;
+        if (off >= 252 && off < 284 && ((off - 252) & 3) == 0) {
+            int di = (int)((off - 252) / 4);
+            if (di < 4 && val >= USER_STACK_TOP) return -EIO;
+            t->debugreg[di] = val;
+            return 0;
+        }
+        int e; uint32_t *w = user_area_word(t, off, &e);
+        if (!w) return e;
         *w = val;
         if (off == 11 * 4 || (off == 6 * 4 && t->ptrace_stop_kind == PTRACE_STOP_SYSCALL &&
                               t->ptrace_syscall_phase == 0))
@@ -679,6 +744,9 @@ int sys_ptrace(int request, int pid, void *addr, void *data)
     case PTRACE_CONT:
     case PTRACE_SYSCALL:
     case PTRACE_SINGLESTEP:
+    case PTRACE_SYSEMU:
+    case PTRACE_SYSEMU_SINGLESTEP:
+    case PTRACE_SINGLEBLOCK:
         if (pid <= 0) return -ESRCH;
         t = find_task_by_pid((uint32_t)pid);
         return ptrace_resume(t, request, (uint32_t)(uintptr_t)data);
@@ -690,6 +758,7 @@ int sys_ptrace(int request, int pid, void *addr, void *data)
             return -ESRCH;
         if (t->ptrace_stopped) {
             t->ptrace_resume_sig = SIGKILL;
+            memset(t->debugreg, 0, sizeof(t->debugreg));
             t->ptrace_syscall_trace = 0;
             t->ptrace_syscall_phase = 0;
             t->ptrace_traced = 0;
@@ -720,6 +789,7 @@ int sys_ptrace(int request, int pid, void *addr, void *data)
         t->ptrace_traced = 0;
         t->ptracer_pid = 0;
         t->ptrace_options = 0;
+        memset(t->debugreg, 0, sizeof(t->debugreg));
         t->ptrace_stopped = 0;
         t->ptrace_regs = NULL;
         t->stop_reported = 0;
