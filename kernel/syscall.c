@@ -3077,8 +3077,18 @@ int sys_umount2(const char *user_target, int flags)
 
 int sys_fadvise64(int fd, uint32_t offset, uint32_t len, int advice)
 {
-    (void)fd; (void)offset; (void)len; (void)advice;
-    return 0;   /* POSIX_FADV_NORMAL: single disk, no cache policy */
+    (void)offset; (void)len;
+    if (!fs_fd_valid(fd)) return -EBADF;
+    if (advice < 0 || advice > 5) return -EINVAL; /* NORMAL..DONTNEED */
+    return 0;   /* single disk; no page-cache policy */
+}
+static int sys_fadvise64_64_legacy(int fd, uint32_t off_lo, uint32_t off_hi,
+                                   uint32_t len_lo, uint32_t len_hi, int advice)
+{
+    (void)off_lo; (void)off_hi; (void)len_lo; (void)len_hi;
+    if (!fs_fd_valid(fd)) return -EBADF;
+    if (advice < 0 || advice > 5) return -EINVAL;
+    return 0;
 }
 
 /* ============================================================================
@@ -4262,8 +4272,8 @@ static int sys_sync_file_range_legacy(int fd, uint32_t off_lo, uint32_t off_hi,
 {
     (void)off_lo; (void)off_hi; (void)len_lo; (void)len_hi;
     if (!fs_fd_valid(fd)) return -EBADF;
-    if (flags & ~0x0F) return -EINVAL;
-    return 0;
+    if (flags & ~0x07u) return -EINVAL; /* WAIT_BEFORE|WRITE|WAIT_AFTER */
+    return sys_fsync(fd);
 }
 
 static int sys_fallocate_legacy(int fd, int mode, uint32_t off_lo,
@@ -5515,7 +5525,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
         case SYS_CHOWN: return sys_chown((const char *)arg1, arg2, arg3);
         case SYS_LCHOWN: return sys_lchown((const char *)arg1, arg2, arg3);
         case SYS_SENDFILE64: return sys_sendfile64_legacy((int)arg1, (int)arg2, (void *)arg3, (size_t)arg4);
-        case SYS_FADVISE64_64: return 0;
+        case SYS_FADVISE64_64: return sys_fadvise64_64_legacy((int)arg1, arg2, arg3, arg4, arg5, (int)arg6);
 
 
         /* ---- Phase 2 memory / VFS / xattr ---- */
