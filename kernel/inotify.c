@@ -46,7 +46,19 @@ static int copy_in_path(const char *u, char *out, size_t n) {
 }
 static int enqueue_event(inotify_obj_t *o, int wd, uint32_t mask, const char *name) {
     ievent_queue_t *q=(ievent_queue_t*)o;
-    if(q->count>=IN_MAX_EVENT)return -EAGAIN;
+    if(q->count>=IN_MAX_EVENT){
+        int last=(q->head+q->count-1)%IN_MAX_EVENT;
+        if(q->ev[last].mask==IN_Q_OVERFLOW)return 0;
+        /* Drop the oldest event and append one coalesced overflow record. */
+        q->head=(q->head+1)%IN_MAX_EVENT;
+        q->count--;
+        int p=(q->head+q->count)%IN_MAX_EVENT;
+        memset(&q->ev[p],0,sizeof(q->ev[p]));
+        q->ev[p].wd=-1; q->ev[p].mask=IN_Q_OVERFLOW;
+        q->count++;
+        wake_up(&select_wq);
+        return 0;
+    }
     int pos=(q->head+q->count)%IN_MAX_EVENT;
     memset(&q->ev[pos],0,sizeof(q->ev[pos]));
     q->ev[pos].wd=wd; q->ev[pos].mask=mask;
