@@ -377,6 +377,8 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
     list_for_each(pos, &parent->mm->vma_list) {
         vma_t *pvma = list_entry(pos, vma_t, list);
         
+        /* MADV_DONTFORK mappings are not inherited. */
+        if (pvma->vm_flags & VM_DONTCOPY) continue;
         /* Create matching VMA in child */
         vma_t *cvma = vma_create(pvma->vm_start, pvma->vm_end,
                                  pvma->vm_flags & ~VM_LOCKED, pvma->vm_type);

@@ -4177,6 +4177,20 @@ static int sys_madvise_legacy(uint32_t addr, uint32_t len, int advice)
     if (!len) return 0;
     if ((uint64_t)addr + len > (uint64_t)USER_STACK_TOP) return -ENOMEM;
     switch (advice) {
+    case 9: return -EINVAL; /* MADV_REMOVE unsupported on this VFS */
+    case 12: case 13: return 0; /* hugepage hints */
+    case 10: case 11: {
+        uint32_t a = addr, end = (uint32_t)(((uint64_t)addr + len + 0xFFF) & ~0xFFFULL);
+        list_head_t *pos;
+        uint32_t flag = (advice == 10) ? VM_DONTCOPY : 0;
+        for (pos = current->mm->vma_list.next; pos != &current->mm->vma_list; pos = pos->next) {
+            vma_t *v = list_entry(pos, vma_t, list);
+            if (v->vm_end <= a || v->vm_start >= end) continue;
+            if (advice == 10) v->vm_flags |= flag;
+            else v->vm_flags &= ~VM_DONTCOPY;
+        }
+        return 0;
+    }
     case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
         if (advice == LEGACY_MADV_DONTNEED) {
             uint32_t end = addr + ((len + 0xFFF) & ~0xFFFu);

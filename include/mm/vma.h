@@ -22,6 +22,7 @@
 #define VM_GROWSDOWN 0x10  /* Stack-like segment */
 #define VM_IO        0x20  /* Device memory (framebuffer/MMIO) mapping */
 #define VM_LOCKED    0x40  /* mlock()ed: pages must stay resident */
+#define VM_DONTCOPY  0x80  /* MADV_DONTFORK: excluded from fork */
 
 /* VMA structure */
 typedef struct vma {

@@ -858,6 +858,8 @@ int mmu_copy_user(struct task_struct *parent, struct task_struct *child)
         vma_t *vma;
 
         vma = vma_find(parent, vaddr);
+        if (vma && (vma->vm_flags & VM_DONTCOPY))
+            continue;
         if (!mmu_user_lookup(parent, vaddr, &phys, &flags)) {
             if (vma && vma->vm_shared && !(vma->vm_flags & VM_IO)) {
                 /* Populate untouched shared pages (anonymous or file-backed)
