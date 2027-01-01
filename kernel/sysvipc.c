@@ -85,21 +85,57 @@ int sys_semget(int key, int nsems, int flag) {
 struct sembuf_x { uint16_t num, op, flg; };
 int sys_semop(int id, void *usops, unsigned nsops) {
     vsem_t *s=find_sem(id); if(!s)return -EINVAL;
+    if(nsops==0 || nsops>64) return nsops==0 ? -EINVAL : -E2BIG;
     if(!usops||!valid_user_pointer(usops,nsops*6))return -EFAULT;
-    for(unsigned i=0;i<nsops;i++){ struct sembuf_x sb; if(copy_from_user(&sb,(char*)usops+i*6,6)<0)return -EFAULT; if(sb.num>=s->nsems)return -EFBIG;
-        int v=s->val[sb.num]; int op=(int16_t)sb.op;
-        if(op<0 && v+op<0){ if(sb.flg & IPC_NOWAIT) return -EAGAIN; return -EAGAIN; }
-        s->val[sb.num]=v+op;
+    struct sembuf_x ops[64];
+    for(unsigned i=0;i<nsops;i++){
+        if(copy_from_user(&ops[i],(char*)usops+i*6,6)<0)return -EFAULT;
+        if(ops[i].num>=s->nsems)return -EFBIG;
     }
-    return 0;
+    for(;;){
+        int blocked=0;
+        for(unsigned i=0;i<nsops;i++){
+            int v=s->val[ops[i].num]; int op=(int16_t)ops[i].op;
+            if(op<0 && v+op<0){blocked=1;break;}
+        }
+        if(blocked){
+            int nowait=0;
+            for(unsigned i=0;i<nsops;i++) if(ops[i].flg & IPC_NOWAIT) nowait=1;
+            if(nowait)return -EAGAIN;
+            if(current->pending)return -EINTR;
+            sleep_on(&select_wq);
+            continue;
+        }
+        for(unsigned i=0;i<nsops;i++){
+            int op=(int16_t)ops[i].op;
+            s->val[ops[i].num]+=op;
+        }
+        wake_up(&select_wq);
+        return 0;
+    }
 }
 int sys_semctl(int id, int semnum, int cmd, unsigned long arg) {
     vsem_t *s=find_sem(id); if(!s)return -EINVAL;
-    if(cmd==IPC_RMID){memset(s,0,sizeof(*s));return 0;}
+    if(cmd==IPC_RMID){memset(s,0,sizeof(*s));wake_up(&select_wq);return 0;}
+    if(cmd==11){ if(semnum<0||semnum>=s->nsems)return -EINVAL; return current->pid; }
     if(cmd==12){if(semnum<0||semnum>=s->nsems)return -EINVAL;return s->val[semnum];}
-    if(cmd==16){if(semnum<0||semnum>=s->nsems)return -EINVAL;s->val[semnum]=(int)arg;return 0;}
+    if(cmd==13){ /* GETALL */
+        if(semnum!=0) return -EINVAL;
+        if(!arg||!valid_user_pointer((void*)arg,s->nsems*sizeof(int)))return -EFAULT;
+        for(int i=0;i<s->nsems;i++) if(copy_to_user((int*)arg+i,&s->val[i],sizeof(int))<0)return -EFAULT;
+        return 0;
+    }
+    if(cmd==14||cmd==15) return 0; /* GETNCNT / GETZCNT not tracked */
+    if(cmd==16){if(semnum<0||semnum>=s->nsems)return -EINVAL;s->val[semnum]=(int)arg;wake_up(&select_wq);return 0;}
+    if(cmd==17){ /* SETALL */
+        if(semnum!=0) return -EINVAL;
+        if(!arg||!valid_user_pointer((void*)arg,s->nsems*sizeof(int)))return -EFAULT;
+        for(int i=0;i<s->nsems;i++){ int v; if(copy_from_user(&v,(int*)arg+i,sizeof(int))<0)return -EFAULT; s->val[i]=v; }
+        wake_up(&select_wq); return 0;
+    }
     return 0;
 }
+
 int sys_shmget(int key, size_t size, int flag) { (void)key;(void)size;(void)flag; return -ENOSYS; }
 
 int sys_ipc_call(int call, int first, int second, int third, void *ptr, long fifth)
@@ -112,7 +148,7 @@ int sys_ipc_call(int call, int first, int second, int third, void *ptr, long fif
     case 14: return sys_msgctl(first, second, ptr);
     case 2: return sys_semget(first, second, third);
     case 1: return sys_semop(first, ptr, (unsigned)second);
-    case 3: return sys_semctl(first, second, third, (unsigned long)fifth);
+    case 3: return sys_semctl(first, second, third, (unsigned long)ptr);
     case 23: return sys_shmget(first, (size_t)second, third);
     default: return -ENOSYS;
     }
