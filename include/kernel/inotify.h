@@ -16,6 +16,7 @@
 #define IN_DONT_FOLLOW 0x02000000u
 #define IN_EXCL_UNLINK 0x04000000u
 #define IN_MASK_ADD 0x20000000u
+#define IN_ONESHOT 0x80000000u
 #define IN_Q_OVERFLOW 0x00004000u
 #define IN_IGNORED 0x00008000u
 int sys_inotify_init(void);

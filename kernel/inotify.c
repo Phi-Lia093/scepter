@@ -23,6 +23,7 @@ typedef struct iwatch {
     inotify_obj_t *owner;
     char path[IN_PATH_MAX];
     uint32_t mask;
+    uint32_t addflags;
 } iwatch_t;
 typedef struct ievent {
     int wd;
@@ -96,8 +97,10 @@ static void inotify_notify_cookie(const char *path, uint32_t mask,
                 if (sl != path) evname = sl;
             }
         }
-        if (match)
+        if (match) {
             (void)enqueue_event(watches[i].owner, watches[i].wd, mask, evname, cookie);
+            if (watches[i].addflags & IN_ONESHOT) watches[i].used = 0;
+        }
     }
 }
 void inotify_notify(const char *path, uint32_t mask, const char *name) {
@@ -141,17 +144,18 @@ int sys_inotify_add_watch(int fd,const char *path,uint32_t mask) {
     int type=0; inotify_obj_t *o=(inotify_obj_t*)fs_get_event_object(fd,&type);
     if(!o||type!=EVENT_TYPE_INOTIFY)return -EINVAL;
     char kp[IN_PATH_MAX]; int r=copy_in_path(path,kp,sizeof(kp)); if(r<0)return r;
-    uint32_t addflags=mask & (IN_ONLYDIR|IN_DONT_FOLLOW|IN_EXCL_UNLINK|IN_MASK_ADD);
+    uint32_t addflags=mask & (IN_ONLYDIR|IN_DONT_FOLLOW|IN_EXCL_UNLINK|IN_MASK_ADD|IN_ONESHOT);
     uint32_t evmask=mask & ~addflags;
     stat_t st;
     if(fs_stat(kp,&st)<0)return -ENOENT;
     if((addflags & IN_ONLYDIR) && st.type != DT_DIR)return -ENOTDIR;
     for(int i=0;i<IN_MAX_WATCH;i++) if(watches[i].used&&watches[i].owner==o&&!strcmp(watches[i].path,kp)){
         if(addflags & IN_MASK_ADD) watches[i].mask |= evmask; else watches[i].mask = evmask;
+        watches[i].addflags = addflags;
         return watches[i].wd;
     }
     for(int i=0;i<IN_MAX_WATCH;i++) if(!watches[i].used){
-        watches[i].used=1; watches[i].owner=o; watches[i].wd=o->next_wd++; watches[i].mask=evmask;
+        watches[i].used=1; watches[i].owner=o; watches[i].wd=o->next_wd++; watches[i].mask=evmask; watches[i].addflags=addflags;
         strncpy(watches[i].path,kp,IN_PATH_MAX-1); return watches[i].wd;
     }
     return -ENOSPC;
