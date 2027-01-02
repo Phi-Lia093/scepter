@@ -653,6 +653,7 @@ typedef struct socket {
     uint32_t     packet_tx_packets;
     struct sock_filter *filter_insns;
     uint16_t     filter_len;
+    void        *bpf_prog;        /* SO_ATTACH_BPF loaded program */
     void        *ring_mem;
     uint32_t     ring_phys;
     uint32_t     ring_len;

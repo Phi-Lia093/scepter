@@ -75,14 +75,5 @@ Completed work is intentionally omitted.
 
 ## Admin, security and miscellaneous
 
-- `syslog` console-level actions are no-ops; `ioperm`/`iopl` and `vhangup`
-  are privileged no-op stubs; many obsolete admin calls are placeholders.
-- `perf_event_open` supports only basic software clock events: no sampling,
-  hardware events, grouping or full read_format.
-- `bpf`, `seccomp`, keyring extensions and other newer admin calls are absent.
-- Capability enforcement remains incomplete: file DAC/ownership checks still
-  use fsuid/root, and user-namespace capabilities are not fully scoped to
-  namespace ownership.
-- `modify_ldt` supports only a zeroed read path; VM86 is unusable.
-- `getcpu` reports CPU/node 0; no full procfs/sysfs/debugfs/tracefs.
-- Seccomp/LSM are absent.
+- `VM86`, `VM86OLD` and `modify_ldt` are intentionally unsupported: they
+  return `-ENOSYS` and are marked unsupported in [syscalls.md](syscalls.md).

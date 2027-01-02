@@ -282,6 +282,10 @@
 /* ---- getrandom (355) ---- */
 #define SYS_GETRANDOM 355   /* getrandom(buf, buflen, flags) */
 
+/* ---- seccomp (354) / bpf (357) extensions ---- */
+#define SYS_SECCOMP   354
+#define SYS_BPF       357
+
 /* ---- dup3 / pipe2 (330..331) ---- */
 #define SYS_DUP3     330    /* dup2 with O_CLOEXEC support */
 #define SYS_PIPE2    331    /* pipe with flags */

@@ -199,6 +199,7 @@ void cpu_init(void);
  * @param esp0  Top of the kernel stack
  */
 void set_kernel_stack(uintptr_t esp0);
+void io_bitmap_load(struct task_struct *task);
 
 /* =========================================================================
  * Context switching (implemented in kernel/context.s)

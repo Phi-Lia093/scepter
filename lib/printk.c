@@ -44,17 +44,16 @@ extern void serial_write_char(char c);
 
 static void put_char(char c)
 {
-    /* Output to both VGA and serial port (kernel console).  Once userspace
-     * takes over the screen, VGA output stops and only serial remains. */
-    extern void vga_putchar(char);
-    extern int kernel_vga_enabled;
-    if (kernel_vga_enabled)
-        vga_putchar(c);
-    
-    /* Also send to serial for logging */
-    serial_write_char(c);
-
-    /* Capture in the kernel log ring buffer (/dev/kmsg for dmesg). */
+    /* Console output honors the syslog console level; normal printk messages
+     * are treated as level 4.  The ring buffer always receives every byte. */
+    extern int kmsg_console_level;
+    if (kmsg_console_level >= 4) {
+        extern void vga_putchar(char);
+        extern int kernel_vga_enabled;
+        if (kernel_vga_enabled)
+            vga_putchar(c);
+        serial_write_char(c);
+    }
     extern void kmsg_putchar(char);
     kmsg_putchar(c);
 }

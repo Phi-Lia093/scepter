@@ -13,6 +13,7 @@
 #include "kernel/sched.h"
 #include "kernel/exec.h"
 #include "kernel/tls.h"
+#include "kernel/seccomp.h"
 #include "kernel/fpu.h"
 #include "cpu.h"
 #include "gdt.h"
@@ -324,6 +325,12 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
     memcpy(child->rlimit_max, parent->rlimit_max, sizeof(child->rlimit_max));
     child->cleartid = 0;
     memcpy(child->tls, parent->tls, sizeof(child->tls));
+    child->iopl_level = parent->iopl_level;
+    if (parent->io_bitmap) {
+        child->io_bitmap = (uint8_t *)kalloc(8193);
+        if (child->io_bitmap) memcpy(child->io_bitmap, parent->io_bitmap, 8193);
+    }
+    seccomp_fork(child, parent);
 
     /* A child inherits the parent's live x87/FXSR state.  FNSAVE resets the
      * hardware state, so snapshot the parent, copy it, and restore it. */
@@ -559,6 +566,12 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     memcpy(child->rlimit_cur, parent->rlimit_cur, sizeof(child->rlimit_cur));
     memcpy(child->rlimit_max, parent->rlimit_max, sizeof(child->rlimit_max));
     memcpy(child->tls, parent->tls, sizeof(child->tls));
+    child->iopl_level = parent->iopl_level;
+    if (parent->io_bitmap) {
+        child->io_bitmap = (uint8_t *)kalloc(8193);
+        if (child->io_bitmap) memcpy(child->io_bitmap, parent->io_bitmap, 8193);
+    }
+    seccomp_fork(child, parent);
     child->cleartid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
 
     /* CLONE_SETTLS on i386 supplies a user_desc, not a raw base. */
@@ -1414,6 +1427,11 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     }
     task->suid = task->euid;
     task->sgid = task->egid;
+    /* Exec resets the I/O permission bitmap and IOPL; capability sets are
+     * recomputed from the new credentials/executable (no file caps here). */
+    if (task->io_bitmap) { kfree(task->io_bitmap); task->io_bitmap = NULL; }
+    task->iopl_level = 0;
+    task->caps_set = 0;
 
     /* Build the argc/argv/envp block into a temporary contiguous buffer. */
     uintptr_t user_esp;

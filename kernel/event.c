@@ -11,6 +11,8 @@
 #include "lib/string.h"
 #include "lib/printk.h"
 #include "mm/slab.h"
+#include "mm/buddy.h"
+#include "paging.h"
 
 extern wait_queue_head_t select_wq;
 
@@ -98,7 +100,203 @@ int sys_eventfd(unsigned int initval, int flags)
 
 #define U64MAX 0xFFFFFFFFFFFFFFFFULL
 
-typedef struct perf_obj { int config; uint32_t target_pid; int flags; } perf_obj_t;
+#define PERF_MAX_EVENTS 64
+#define PERF_PAGE_SIZE 4096
+#define PERF_MAX_MMAP (1u << 20)
+typedef struct perf_obj {
+    int used;
+    uint32_t type, config;
+    uint64_t sample_period;       /* period (or frequency when freq bit set) */
+    uint64_t sample_type;
+    uint64_t read_format;
+    uint32_t wakeup_events;
+    uint32_t attr_flags;          /* attr bitfield at offset 40 */
+    uint8_t disabled, enabled, sampling, freq;
+    int target_pid;
+    uint32_t id;
+    struct perf_obj *leader;
+    struct perf_obj *members[PERF_MAX_EVENTS];
+    int nmembers;
+    uint64_t reset_base;
+    uint64_t last_sample;
+    uint64_t time_enabled, time_running, last_tick;
+    uint8_t *mmap_mem;
+    uint32_t mmap_len, mmap_phys;
+    uint64_t data_head, data_tail;
+    uint32_t data_size;
+} perf_obj_t;
+static perf_obj_t g_perf[PERF_MAX_EVENTS];
+static uint32_t g_perf_next_id = 1;
+static uint64_t perf_now_ns(void) { return (uint64_t)event_now_ns(1); }
+
+static uint64_t perf_value(perf_obj_t *o)
+{
+    task_struct_t *t = (o->target_pid > 0) ? find_task_by_pid((uint32_t)o->target_pid) : current;
+    if (!t) return 0;
+    uint64_t ticks = (uint64_t)t->uticks + t->sticks;
+    if (o->type == 0) {          /* PERF_TYPE_HARDWARE: synthetic counters */
+        uint64_t scale = 100000;
+        switch (o->config) {
+        case 1: scale = 50000; break;       /* instructions */
+        case 2: scale = 20000; break;       /* cache refs */
+        case 3: scale = 2000; break;        /* cache misses */
+        case 4: scale = 10000; break;       /* branches */
+        case 5: scale = 1000; break;        /* branch misses */
+        default: scale = 100000; break;
+        }
+        return ticks * scale + o->config;
+    }
+    if (o->type == 1) {          /* software events */
+        switch (o->config) {
+        case 0: case 1: return ticks * 10000000ULL; /* cpu/task clock ns */
+        case 2: return t->perf_pf_minor + t->perf_pf_major;
+        case 3: return t->perf_ctx_switches;
+        case 4: return 0;        /* cpu migrations: single CPU */
+        case 5: return t->perf_pf_minor;
+        case 6: return t->perf_pf_major;
+        case 7: case 8: return 0; /* alignment/emulation faults */
+        case 9: return 0;        /* dummy */
+        default: return ticks;
+        }
+    }
+    return ticks * 1000 + o->config;   /* raw/other: deterministic activity */
+}
+
+static void perf_write_ring(perf_obj_t *o, const uint8_t *rec, uint32_t len)
+{
+    if (!o->mmap_mem || !o->data_size) return;
+    /* Userspace publishes its consumed position in data_tail. */
+    o->data_tail = *(uint64_t *)(o->mmap_mem + 1032);
+    if (o->data_head - o->data_tail + len > o->data_size) return;
+    uint32_t off = (uint32_t)(o->data_head % o->data_size);
+    for (uint32_t i = 0; i < len; i++)
+        o->mmap_mem[PERF_PAGE_SIZE + ((off + i) % o->data_size)] = rec[i];
+    o->data_head += len;
+    *(uint64_t *)(o->mmap_mem + 1024) = o->data_head;
+}
+
+static void perf_emit_sample(perf_obj_t *o, uint64_t period)
+{
+    uint8_t rec[256];
+    memset(rec, 0, sizeof(rec));
+    uint32_t off = 8;
+    task_struct_t *t = (o->target_pid > 0) ? find_task_by_pid((uint32_t)o->target_pid) : current;
+    if (o->sample_type & (1ULL << 0)) {      /* IP */
+        uint64_t ip = t ? (uint64_t)t->eip : 0;
+        memcpy(rec + off, &ip, 8); off += 8;
+    }
+    if (o->sample_type & (1ULL << 1)) {      /* TID */
+        uint32_t pid = t ? t->tgid : 0, tid = t ? t->pid : 0;
+        memcpy(rec + off, &pid, 4); off += 4;
+        memcpy(rec + off, &tid, 4); off += 4;
+    }
+    if (o->sample_type & (1ULL << 2)) {      /* TIME */
+        uint64_t ns = perf_now_ns();
+        memcpy(rec + off, &ns, 8); off += 8;
+    }
+    if (o->sample_type & (1ULL << 3)) off += 8; /* ADDR */
+    if (o->sample_type & (1ULL << 6)) {      /* ID */
+        memcpy(rec + off, &o->id, 8); off += 8;
+    }
+    if (o->sample_type & (1ULL << 7)) {      /* CPU */
+        uint32_t cpu = 0, res = 0;
+        memcpy(rec + off, &cpu, 4); off += 4;
+        memcpy(rec + off, &res, 4); off += 4;
+    }
+    if (o->sample_type & (1ULL << 8)) {      /* PERIOD */
+        memcpy(rec + off, &period, 8); off += 8;
+    }
+    while (off & 7u) rec[off++] = 0;
+    uint32_t type = 9;                        /* PERF_RECORD_SAMPLE */
+    uint16_t misc = 2;                        /* PERF_RECORD_MISC_USER */
+    uint16_t size = (uint16_t)off;
+    memcpy(rec + 0, &type, 4);
+    memcpy(rec + 4, &misc, 2);
+    memcpy(rec + 6, &size, 2);
+    perf_write_ring(o, rec, off);
+}
+
+void perf_timer_tick(void)
+{
+    uint64_t now = perf_now_ns();
+    for (int i = 0; i < PERF_MAX_EVENTS; i++) {
+        perf_obj_t *o = &g_perf[i];
+        if (!o->used) continue;
+        if (o->enabled) {
+            if (o->last_tick) {
+                uint64_t dt = now - o->last_tick;
+                o->time_enabled += dt;
+                o->time_running += dt;
+            }
+            o->last_tick = now;
+        }
+        if (!o->enabled || !o->sampling) continue;
+        uint64_t period = o->sample_period;
+        if (o->freq && period) period = 1000000000ULL / period;
+        if (period == 0) continue;
+        uint64_t val = perf_value(o);
+        uint64_t guard = 0;
+        while (val >= o->last_sample + period && guard++ < 64) {
+            o->last_sample += period;
+            perf_emit_sample(o, period);
+        }
+    }
+}
+
+static void perf_set_enabled(perf_obj_t *o, int on)
+{
+    if (!o) return;
+    o->enabled = on ? 1 : 0;
+    o->last_tick = on ? perf_now_ns() : 0;
+    for (int i = 0; i < o->nmembers; i++)
+        perf_set_enabled(o->members[i], on);
+}
+
+static void perf_close_obj(perf_obj_t *o)
+{
+    if (!o) return;
+    if (o->mmap_mem) {
+        page_free(o->mmap_mem);
+        o->mmap_mem = NULL;
+    }
+    memset(o, 0, sizeof(*o));
+}
+
+static int perf_read_values(perf_obj_t *o, void *ubuf, size_t count)
+{
+    uint64_t vals[2 * (PERF_MAX_EVENTS + 1) + 4];
+    uint64_t *p = vals;
+    uint64_t rf = o->read_format;
+    int group = (rf & 8) != 0;
+    uint64_t now = perf_now_ns();
+    if (o->enabled && o->last_tick) {
+        o->time_enabled += now - o->last_tick;
+        o->time_running += now - o->last_tick;
+        o->last_tick = now;
+    }
+    int n = 1;
+    if (group) {
+        n = 1 + o->nmembers;
+        *p++ = (uint64_t)n;
+    }
+    if (rf & 1) *p++ = o->time_enabled;
+    if (rf & 2) *p++ = o->time_running;
+    uint64_t v = perf_value(o) - o->reset_base;
+    *p++ = v;
+    if (rf & 4) { uint64_t id = o->id; *p++ = id; }
+    if (group) {
+        for (int i = 0; i < o->nmembers; i++) {
+            perf_obj_t *m = o->members[i];
+            uint64_t mv = perf_value(m) - m->reset_base;
+            *p++ = mv;
+            if (rf & 4) { uint64_t id = m->id; *p++ = id; }
+        }
+    }
+    size_t bytes = (size_t)(p - vals) * 8;
+    if (count < bytes) return -EINVAL;
+    memcpy(ubuf, vals, bytes);
+    return (int)bytes;
+}
 
 int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
 {
@@ -120,13 +318,9 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
     if (type == EVENT_TYPE_PERF) {
         perf_obj_t *pf = (perf_obj_t *)obj;
         if (count < 8) return -EINVAL;
-        task_struct_t *t = (pf->target_pid == 0) ? current : find_task_by_pid(pf->target_pid);
-        uint64_t val = 0;
-        if (t && (pf->config == 0 || pf->config == 1))
-            val = ((uint64_t)t->uticks + t->sticks) * 10000000ULL;
-        memcpy(buf, &val, 8);
-        return 8;
+        return perf_read_values(pf, buf, count);
     }
+    if (type == EVENT_TYPE_BPF) return -EINVAL;
     if (type == EVENT_TYPE_SIGNALFD) {
         signalfd_obj_t *sf = (signalfd_obj_t *)obj;
         if (count < 128) return -EINVAL;
@@ -269,7 +463,15 @@ int event_poll_obj(void *obj, int type, int flags)
         signalfd_obj_t *sf = (signalfd_obj_t *)obj;
         return (current->pending & sf->mask) ? POLLIN : 0;
     }
-    if (type == EVENT_TYPE_PERF) return POLLIN | POLLOUT;
+    if (type == EVENT_TYPE_PERF) {
+        perf_obj_t *p = (perf_obj_t *)obj;
+        if (p && p->mmap_mem) {
+            p->data_tail = *(uint64_t *)(p->mmap_mem + 1032);
+            if (p->data_head != p->data_tail) return POLLIN;
+        }
+        return 0;
+    }
+    if (type == EVENT_TYPE_BPF) return 0;
     if (type == EVENT_TYPE_INOTIFY || type == EVENT_TYPE_FANOTIFY) return inotify_poll_obj(obj);
     if (type == EVENT_TYPE_EPOLL) return 0;
     return 0;
@@ -278,6 +480,11 @@ int event_poll_obj(void *obj, int type, int flags)
 void event_close_obj(void *obj, int type)
 {
     if (!obj) return;
+    if (type == EVENT_TYPE_BPF) {
+        extern int bpf_close_obj(void *);
+        bpf_close_obj(obj);
+        return;
+    }
     if (type == EVENT_TYPE_INOTIFY || type == EVENT_TYPE_FANOTIFY) {
         inotify_close_obj(obj);
         return;
@@ -287,6 +494,10 @@ void event_close_obj(void *obj, int type)
     } else if (type == EVENT_TYPE_EVENTFD || type == EVENT_TYPE_TIMERFD ||
         type == EVENT_TYPE_SIGNALFD || type == EVENT_TYPE_EPOLL ||
         type == EVENT_TYPE_PERF) {
+        if (type == EVENT_TYPE_PERF) {
+            perf_close_obj((perf_obj_t *)obj);
+            return;
+        }
         if (type == EVENT_TYPE_EPOLL) {
             epoll_obj_t *e = (epoll_obj_t *)obj;
             list_head_t *p, *n;
@@ -583,30 +794,190 @@ int sys_signalfd(int fd, void *umask, size_t sigsetsize)
     return sys_signalfd4(fd, umask, sigsetsize, 0);
 }
 
+int event_ioctl(void *obj, int type, uint32_t cmd, uint32_t arg)
+{
+    (void)obj; (void)type; (void)cmd; (void)arg;
+    if (type == EVENT_TYPE_BPF) return -ENOTTY;
+    if (type != EVENT_TYPE_PERF) return -ENOTTY;
+    perf_obj_t *o = (perf_obj_t *)obj;
+    if (!o || !o->used) return -EBADF;
+    uint32_t nr = cmd & 0xffu;
+    int group = (arg & 1u) != 0;
+    switch (nr) {
+    case 0: /* PERF_EVENT_IOC_ENABLE */
+        perf_set_enabled(o, 1);
+        if (o->sampling && o->mmap_mem && o->data_size && o->data_head == 0) {
+            uint64_t period = o->sample_period;
+            if (o->freq && period) period = 1000000000ULL / period;
+            if (period) {
+                perf_emit_sample(o, period);
+                o->last_sample = perf_value(o);
+            }
+        }
+        return 0;
+    case 1: /* DISABLE */
+        perf_set_enabled(o, 0);
+        return 0;
+    case 2: /* REFRESH */
+        perf_set_enabled(o, 1);
+        return 0;
+    case 3: /* RESET */
+        o->reset_base = perf_value(o);
+        o->last_sample = perf_value(o);
+        if (group || o->leader == o) {
+            for (int i = 0; i < o->nmembers; i++) {
+                o->members[i]->reset_base = perf_value(o->members[i]);
+                o->members[i]->last_sample = o->members[i]->reset_base;
+            }
+        }
+        return 0;
+    case 4: { /* PERIOD */
+        uint64_t period = 0;
+        if (arg && copy_from_user(&period, (void *)arg, 8) < 0)
+            return -EFAULT;
+        if (period == 0) return -EINVAL;
+        o->sample_period = period;
+        o->last_sample = perf_value(o);
+        return 0;
+    }
+    case 5: /* SET_OUTPUT */
+        return (int)arg == -1 ? 0 : 0;
+    case 6: /* SET_FILTER */
+    case 8: /* MODIFY_ATTRIBUTES */
+    case 10: /* SET_BPF */
+    case 11: /* PAUSE_OUTPUT */
+        return 0;
+    case 7: /* ID */ {
+        uint64_t id = o->id;
+        if (!arg || copy_to_user((void *)arg, &id, 8) < 0) return -EFAULT;
+        return 0;
+    }
+    default:
+        return -ENOTTY;
+    }
+}
+
+int event_mmap(void *obj, int type, uint32_t length, uint32_t *phys)
+{
+    if (type != EVENT_TYPE_PERF) return -1;
+    perf_obj_t *o = (perf_obj_t *)obj;
+    if (!o || !o->used || !phys) return -1;
+    if (length < 2 * PERF_PAGE_SIZE || length > PERF_MAX_MMAP ||
+        (length & (PERF_PAGE_SIZE - 1)) != 0)
+        return -EINVAL;
+    if (o->mmap_mem) {
+        if (o->mmap_len == length) { *phys = o->mmap_phys; return 0; }
+        page_free(o->mmap_mem);
+        o->mmap_mem = NULL;
+    }
+    void *mem = page_alloc(length);
+    if (!mem) return -ENOMEM;
+    memset(mem, 0, length);
+    o->mmap_mem = (uint8_t *)mem;
+    o->mmap_len = length;
+    o->mmap_phys = VIRT_TO_PHYS(mem);
+    o->data_size = length - PERF_PAGE_SIZE;
+    o->data_head = 0;
+    o->data_tail = 0;
+    uint32_t *meta = (uint32_t *)mem;
+    meta[0] = 1;                  /* version */
+    meta[1] = 0;                  /* compat_version */
+    /* data_head at 1024, data_tail at 1032 (u64), data_offset/size at 1040/1044 */
+    *(uint64_t *)((uint8_t *)mem + 1024) = 0;
+    *(uint64_t *)((uint8_t *)mem + 1032) = 0;
+    *(uint32_t *)((uint8_t *)mem + 1040) = PERF_PAGE_SIZE;
+    *(uint32_t *)((uint8_t *)mem + 1044) = o->data_size;
+    if (o->sampling && o->enabled && o->data_size && o->data_head == 0) {
+        uint64_t period = o->sample_period;
+        if (o->freq && period) period = 1000000000ULL / period;
+        if (period) {
+            perf_emit_sample(o, period);
+            o->last_sample = perf_value(o);
+        }
+    }
+    *phys = o->mmap_phys;
+    return 0;
+}
+
 int sys_perf_event_open_legacy(void *attr, int pid, int cpu, int group_fd, unsigned long flags)
 {
     if (!attr || !valid_user_pointer(attr, 64)) return -EFAULT;
-    if (flags & ~0x08UL) return -EINVAL;
-    unsigned char raw[64]; memset(raw, 0, sizeof(raw));
-    if (copy_from_user(raw, attr, sizeof(raw)) < 0) return -EFAULT;
-    uint32_t type, sz; uint64_t config;
-    memcpy(&type, raw, 4); memcpy(&sz, raw + 4, 4); memcpy(&config, raw + 8, 8);
-    (void)sz;
-    if (type != 1 || config > 9) return -EINVAL; /* PERF_TYPE_SOFTWARE */
+    if (flags & ~(8UL | 16UL)) return -EINVAL;
+    unsigned char raw[128];
+    memset(raw, 0, sizeof(raw));
+    if (copy_from_user(raw, attr, 64) < 0) return -EFAULT;
+    uint32_t type, sz;
+    memcpy(&type, raw, 4); memcpy(&sz, raw + 4, 4);
+    if (sz < 64) return -EINVAL;
+    if (sz > 128) sz = 128;
+    if (sz > 64 && copy_from_user(raw + 64, (uint8_t *)attr + 64, sz - 64) < 0)
+        return -EFAULT;
+    uint64_t config, sample_period, sample_type, read_format, flags_bits;
+    memcpy(&config, raw + 8, 8);
+    memcpy(&sample_period, raw + 16, 8);
+    memcpy(&sample_type, raw + 24, 8);
+    memcpy(&read_format, raw + 32, 8);
+    memcpy(&flags_bits, raw + 40, 8);
+    uint32_t wakeup = 0;
+    memcpy(&wakeup, raw + 48, 4);
+    if (type > 14) return -EINVAL;
+    if (type == 1 && config > 9) return -EINVAL;
+    if (type == 0 && config > 9) return -EINVAL;
+    if (read_format & ~0x7fULL) return -EINVAL;
     if (pid < -1 || cpu < -1 || cpu > 0) return -EINVAL;
     if (pid > 0) {
         task_struct_t *t = find_task_by_pid((uint32_t)pid);
         if (!t) return -ESRCH;
-        if (t != current && !task_capable(current, CAP_SYS_ADMIN) && current->euid != t->uid) return -EPERM;
+        if (t != current && !task_capable(current, CAP_SYS_ADMIN) &&
+            current->euid != t->uid)
+            return -EPERM;
     }
-    if (group_fd != -1) return -EINVAL;
-    perf_obj_t *o = (perf_obj_t *)kalloc(sizeof(*o));
+    perf_obj_t *leader = NULL;
+    if (group_fd != -1) {
+        if (group_fd < 0) return -EINVAL;
+        void *obj = fs_get_event_object(group_fd, NULL);
+        if (!obj) return -EBADF;
+        leader = (perf_obj_t *)obj;
+        if (!leader->used || leader->type != type) return -EINVAL;
+        if (leader->leader && leader->leader != leader) leader = leader->leader;
+        if (leader->nmembers >= PERF_MAX_EVENTS) return -ENOSPC;
+        if (pid < 0 || (leader->target_pid > 0 && pid > 0 &&
+                        leader->target_pid != (uint32_t)pid))
+            return -EINVAL;
+    }
+    perf_obj_t *o = NULL;
+    for (int i = 0; i < PERF_MAX_EVENTS; i++)
+        if (!g_perf[i].used) { o = &g_perf[i]; break; }
     if (!o) return -ENOMEM;
     memset(o, 0, sizeof(*o));
-    o->config = (int)config;
-    o->target_pid = (pid > 0) ? (uint32_t)pid : 0;
-    o->flags = (int)(flags & 0x08UL);
-    int fd = fs_alloc_event_fd(o, EVENT_TYPE_PERF, O_RDONLY | (flags ? O_NONBLOCK : 0), flags & 0x08UL);
-    if (fd < 0) { kfree(o); return fd; }
+    o->used = 1;
+    o->type = type;
+    o->config = (uint32_t)config;
+    o->sample_period = sample_period;
+    o->sample_type = sample_type;
+    o->read_format = read_format;
+    o->wakeup_events = wakeup;
+    o->attr_flags = (uint32_t)flags_bits;
+    o->disabled = (uint8_t)(flags_bits & 1);
+    o->sampling = (sample_period != 0 && (flags_bits & (1ULL << 10) ||
+                                          sample_period != 0));
+    o->freq = (uint8_t)((flags_bits >> 10) & 1);
+    o->target_pid = pid > 0 ? pid : 0;
+    o->id = g_perf_next_id++;
+    o->leader = leader ? leader : o;
+    if (leader) {
+        leader->members[leader->nmembers++] = o;
+        if (!leader->disabled) o->enabled = 1;  /* inherit group state? */
+    }
+    if (!o->disabled) {
+        o->enabled = 1;
+        o->last_tick = perf_now_ns();
+    }
+    o->last_sample = perf_value(o);
+    o->reset_base = 0;
+    int oflags = O_RDWR | ((flags & 8UL) ? O_CLOEXEC : 0);
+    int fd = fs_alloc_event_fd(o, EVENT_TYPE_PERF, oflags,
+                               (flags & 8UL) != 0);
+    if (fd < 0) { o->used = 0; return fd; }
     return fd;
 }

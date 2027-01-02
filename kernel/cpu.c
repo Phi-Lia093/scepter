@@ -1,4 +1,5 @@
 #include "cpu.h"
+#include "kernel/sched.h"
 #include "gdt.h"
 #include "irq.h"
 #include "paging.h"
@@ -125,9 +126,11 @@ static void tss_init(void)
     /* esp0 will be set dynamically when entering userspace */
     tss.esp0 = 0;
 
-    /* No I/O permission bitmap: iomap_base >= TSS limit means all I/O
-     * instructions at CPL3 (IOPL=0) raise #GP. */
-    tss.iomap_base = (uint16_t)sizeof(tss);
+    /* I/O permission bitmap starts immediately after the TSS header.
+     * All bits default to 1 (deny); ioperm() clears selected port bits. */
+    tss.iomap_base = (uint16_t)__builtin_offsetof(tss_entry_t, io_bitmap);
+    for (int i = 0; i < (int)sizeof(tss.io_bitmap); i++)
+        tss.io_bitmap[i] = 0xff;
     
     /* Add TSS descriptor to GDT 
      * access: 0x89 = 1000 1001 -> P=1, DPL=0, S=0 (system), Type=1001 (available 32-bit TSS)
@@ -256,6 +259,21 @@ uint32_t kernel_pgdir_phys(void)
 void set_kernel_stack(uint32_t esp0)
 {
     tss.esp0 = esp0;
+}
+
+/* Install the task's I/O permission bitmap in the shared TSS.  Runs after
+ * current has been switched so port permissions are strictly per-task. */
+void io_bitmap_load(task_struct_t *task)
+{
+    tss.iomap_base = (uint16_t)__builtin_offsetof(tss_entry_t, io_bitmap);
+    if (task && task->io_bitmap) {
+        for (int i = 0; i < 8193; i++)
+            tss.io_bitmap[i] = task->io_bitmap[i];
+    } else {
+        for (int i = 0; i < 8193; i++)
+            tss.io_bitmap[i] = 0xff;
+    }
+    tss.io_bitmap[8192] = 0xff;
 }
 
 void cpu_init(void)

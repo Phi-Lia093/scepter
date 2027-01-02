@@ -12,11 +12,17 @@
 #define EVENT_TYPE_INOTIFY 6
 #define EVENT_TYPE_FANOTIFY 7
 #define EVENT_TYPE_PERF 8
+#define EVENT_TYPE_BPF 9
+int bpf_close_obj(void *obj);
 
 int event_read(void *obj, int type, void *buf, size_t count, int nonblock);
 int event_write(void *obj, int type, const void *buf, size_t count, int nonblock);
 int event_poll_obj(void *obj, int type, int flags);
 void event_close_obj(void *obj, int type);
+int event_ioctl(void *obj, int type, uint32_t cmd, uint32_t arg);
+int event_mmap(void *obj, int type, uint32_t length, uint32_t *phys);
+void perf_timer_tick(void);
+int perf_read(void *obj, int type, void *buf, size_t count);
 
 int sys_eventfd(unsigned int initval, int flags);
 int sys_eventfd2(unsigned int initval, int flags);

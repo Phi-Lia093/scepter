@@ -27,6 +27,7 @@
 #include "kernel/kmod.h"
 #include "kernel/nsfs.h"
 #include "kernel/userns.h"
+#include "kernel/sysctl.h"
 #include "mm/buddy.h"
 #include "mm/hugepage.h"
 #include "mm/pagecache.h"
@@ -342,6 +343,7 @@ typedef struct {
     uint32_t ns_id;
     void    *uts;
     uint32_t pid;
+    char     ctl_path[128];
 } procfs_file_t;
 
 static void free_procfs_file(procfs_file_t *f)
@@ -480,6 +482,31 @@ static int procfs_open(void *fs_private, const char *path, int flags,
             memcpy(f->data, tmp, (size_t)n);
             f->data[n] = 0; f->len = (uint32_t)n;
         }
+        *file_private = f;
+        return 0;
+    }
+
+    /* /proc/sys: sysctl table exported through the procfs view. */
+    if (!strncmp(name, "sys", 3) && (name[3] == '\0' || name[3] == '/')) {
+        const char *sp = name + 3;
+        while (*sp == '/') sp++;
+        if (*sp == '\0' || sysctl_is_dir(sp)) {
+            f->special = 12;
+            strncpy(f->ctl_path, sp, sizeof(f->ctl_path) - 1);
+            *file_private = f;
+            return 0;
+        }
+        if (!sysctl_exists(sp)) { kfree(f); return -1; }
+        char tmp[512];
+        int n = sysctl_read(sp, tmp, sizeof(tmp));
+        if (n < 0) { kfree(f); return -1; }
+        f->data = (char *)kalloc((size_t)n + 1);
+        if (!f->data) { kfree(f); return -1; }
+        memcpy(f->data, tmp, (size_t)n);
+        f->data[n] = 0;
+        f->len = (uint32_t)n;
+        f->special = 11;
+        strncpy(f->ctl_path, sp, sizeof(f->ctl_path) - 1);
         *file_private = f;
         return 0;
     }
@@ -665,15 +692,27 @@ static int procfs_readdir(void *file_private, dirent_t *dirent)
         f->dir_pos++;
         return 1;
     }
+    if (f->special == 12) {
+        char nm[32]; int isdir = 0;
+        if (!sysctl_readdir(f->ctl_path, f->dir_pos, nm, &isdir)) return 0;
+        strncpy(dirent->name, nm, 255);
+        dirent->name[255] = '\0';
+        dirent->inode = 9700 + (uint32_t)f->dir_pos;
+        dirent->type = isdir ? DT_DIR : DT_REG;
+        f->dir_pos++;
+        return 1;
+    }
     int extra = f->dir_pos - PROC_NFILES;
-    if (extra < 2) {
-        strcpy(dirent->name, extra == 0 ? "self" : "thread-self");
-        dirent->inode = 9000 + (uint32_t)extra;
+    if (extra < 3) {
+        const char *dn = (extra == 0) ? "sys" : (extra == 1 ? "self" : "thread-self");
+        strcpy(dirent->name, dn);
+        dirent->inode = (extra == 0) ? (uint32_t)(PROC_NFILES + 1) :
+                        (9000 + (uint32_t)(extra - 1));
         dirent->type = DT_DIR;
         f->dir_pos++;
         return 1;
     }
-    int want = extra - 2;
+    int want = extra - 3;
     list_head_t *pos, *tl = task_list_head();
     uint32_t ns = current ? pidns_own_ns(current) : 0;
     list_for_each(pos, tl) {
@@ -754,6 +793,19 @@ static int procfs_stat(void *fs_private, const char *path, stat_t *st)
         return -1;
     }
 
+    if (!strncmp(name, "sys", 3) && (name[3] == '\0' || name[3] == '/')) {
+        const char *sp = name + 3;
+        while (*sp == '/') sp++;
+        if (*sp == '\0' || sysctl_is_dir(sp)) {
+            st->type = DT_DIR; st->inode = 9700; st->mode = 0555;
+        } else if (sysctl_exists(sp)) {
+            st->type = DT_REG; st->inode = 9701;
+            st->mode = (uint16_t)sysctl_mode(sp);
+            st->size = 0;
+        } else return -1;
+        st->uid = 0; st->gid = 0;
+        return 0;
+    }
     for (int i = 0; i < PROC_NFILES; i++) {
         if (strcmp(proc_names[i], name) == 0) {
             st->type  = DT_REG;
@@ -776,6 +828,13 @@ static int procfs_fstat(void *file_private, stat_t *st)
     if (!f) return -1;
     if (f->special == 1 || f->special == 2) {
         st->type = DT_DIR; st->size = 0; st->mode = 0555; st->inode = 9001;
+        st->uid = 0; st->gid = 0; return 0;
+    }
+    if (f->special == 11 || f->special == 12) {
+        st->type = (f->special == 12) ? DT_DIR : DT_REG;
+        st->size = (f->special == 12) ? 0 : f->len;
+        st->mode = (f->special == 12) ? 0555 : (uint16_t)sysctl_mode(f->ctl_path);
+        st->inode = 9700;
         st->uid = 0; st->gid = 0; return 0;
     }
     if (f->special == 3) {
@@ -812,6 +871,9 @@ static int procfs_write(void *file_private, const void *buf, size_t count)
 {
     procfs_file_t *f = (procfs_file_t *)file_private;
     extern int acpi_proc_sleep_write(const char *buf, size_t len);
+    if (f && f->special == 11) {
+        return sysctl_write(f->ctl_path, (const char *)buf, (int)count);
+    }
     if (f && f->special >= 4 && f->special <= 6) {
         if (f->special == 6) {
             if (count >= 4 && !strncmp((const char *)buf, "deny", 4))

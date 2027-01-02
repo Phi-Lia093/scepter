@@ -360,6 +360,10 @@ int mm_prepare_user_write(uint32_t addr)
 
 void page_fault_handler(uint32_t error_code, uint32_t fault_addr)
 {
+    if (current) {
+        if (error_code & 1) current->perf_pf_minor++;
+        else current->perf_pf_major++;
+    }
     task_struct_t *task = current;
     
     /* Check if this is a kernel fault */

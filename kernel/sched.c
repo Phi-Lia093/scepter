@@ -62,6 +62,7 @@ static void ensure_root_namespaces(void)
         memset(root_uts, 0, sizeof(*root_uts));
         root_uts->refcount = 1;
         root_uts->id = next_ns_id++;
+        root_uts->user_ns = root_user_ns;
         strncpy(root_uts->nodename, "scepter", sizeof(root_uts->nodename) - 1);
         strncpy(root_uts->domainname, "(none)", sizeof(root_uts->domainname) - 1);
     }
@@ -154,6 +155,7 @@ void ns_unshare_task(task_struct_t *task, uint32_t flags)
     if (mask & CLONE_NEWPID) ns->pid_ns = pidns_create(old->pid_ns);
     if (mask & CLONE_NEWNET) ns->net_ns = net_ns_create(old->net_ns);
     if (mask & CLONE_NEWUSER) ns->user_ns = userns_create(old->user_ns, current ? current->uid : 0, current ? current->gid : 0);
+    if ((mask & CLONE_NEWUTS) && ns->uts) ns->uts->user_ns = ns->user_ns;
     if (mask & CLONE_NEWCGROUP) ns->cgroup_ns = cgroup_ns_create(old->cgroup_ns, current ? current->cgroup_id : cgroup_root_id());
     old->refcount--;
     if (old->refcount == 0)
@@ -861,6 +863,7 @@ void schedule(void)
     }
     next->state = TASK_RUNNING;
     next->wait_ticks = 0;
+    if (prev && prev->pid != 0) prev->perf_ctx_switches++;
     
     /* Update current */
     current = next;
@@ -872,6 +875,7 @@ void schedule(void)
     if (next->pid != 0) {
         set_kernel_stack(next->kernel_stack + KERNEL_STACK_SIZE);
     }
+    io_bitmap_load(next);
 
     /* Get CR3 (physical address of page directory) */
     uint32_t new_cr3;

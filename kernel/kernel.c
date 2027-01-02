@@ -460,6 +460,7 @@ void kernel_main(boot_info_t *boot)
     iso9660_init(); /* register ISO9660 driver */
     bootvol_init(); /* register the boot volume filesystem */
     procfs_init();  /* register procfs type (init mounts it at /proc) */
+    { extern void sysfs_init(void); sysfs_init(); }
     tmpfs_init();   /* register tmpfs type (init mounts it at /tmp) */
     cgroup_init();  /* register cgroup filesystem */
     initramfs_init(); /* register gzip-cpio initramfs type */

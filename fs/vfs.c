@@ -710,17 +710,29 @@ static int vfs_stat_abs(const char *abs, stat_t *st)
 }
 
 
+/* Filesystem DAC capability helper.  Legacy root tasks (no explicit capset)
+ * derive DAC privileges from fsuid==0 so setfsuid() still confines file
+ * access; tasks that used capset() are governed by their effective caps. */
+static int vfs_has_cap(int cap)
+{
+    if (!current) return 0;
+    if (current->caps_set) return task_capable(current, cap);
+    return current->fsuid == 0;
+}
+
 /* mask: bit 0 = execute/search, bit 1 = write, bit 2 = read. */
 static int vfs_perm_check(const stat_t *st, int mask)
 {
     if (mask == 0)
         return 0;
-    if (current->fsuid == 0) {
+    if (vfs_has_cap(CAP_DAC_OVERRIDE)) {
         if ((mask & 1) && st->type != DT_DIR &&
             (st->mode & 0111) == 0)
-            return -EACCES;      /* root cannot execute a no-exec file */
+            return -EACCES;      /* cannot execute a no-exec file */
         return 0;
     }
+    if (vfs_has_cap(CAP_DAC_READ_SEARCH) && !(mask & 2))
+        return 0;                /* read/search bypass (not write) */
     int shift;
     if (current->fsuid == st->uid)
         shift = 6;
@@ -806,9 +818,9 @@ static int vfs_check_parent(const char *abs, int mask, const stat_t *victim)
     int r = vfs_perm_check(&pst, mask);
     if (r < 0)
         return r;
-    if (victim && (pst.mode & VFS_S_ISVTX) && current->fsuid != 0 &&
-        current->fsuid != pst.uid &&
-        current->fsuid != victim->uid)
+    if (victim && (pst.mode & VFS_S_ISVTX) &&
+        !vfs_has_cap(CAP_FOWNER) &&
+        current->fsuid != pst.uid && current->fsuid != victim->uid)
         return -EPERM;
     return 0;
 }
@@ -1568,6 +1580,10 @@ int fs_ioctl(int fd, uint32_t cmd, uint32_t arg)
     open_file_t *file = fde->file;
     if (file->socket)
         return sock_ioctl(file->socket, cmd, arg);
+    if (file->event) {
+        extern int event_ioctl(void *, int, uint32_t, uint32_t);
+        return event_ioctl(file->event, file->event_type, cmd, arg);
+    }
     if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
         return -ENOTTY;
 
@@ -1585,6 +1601,10 @@ int fs_mmap(int fd, uint32_t length, uint32_t *phys)
     open_file_t *file = fde->file;
     if (file->socket)
         return sock_mmap(file->socket, length, phys);
+    if (file->event) {
+        extern int event_mmap(void *, int, uint32_t, uint32_t *);
+        return event_mmap(file->event, file->event_type, length, phys);
+    }
     if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
         return -1;
 
@@ -2270,7 +2290,7 @@ int fs_link(const char *old_path, const char *new_path)
             return -EPERM;
         /* Protected hardlinks (Linux fs.protected_hardlinks): only the owner
          * (or root) may hardlink a file they do not own. */
-        if (current->fsuid != 0 && current->fsuid != st.uid)
+        if (!vfs_has_cap(CAP_FOWNER) && current->fsuid != st.uid)
             return -EPERM;
         int pr = vfs_check_parent(abs_new, 2 | 1, NULL);
         if (pr < 0)
@@ -2339,17 +2359,13 @@ int fs_chmod(const char *path, uint32_t mode)
         stat_t st;
         if (vfs_stat_abs(abs, &st) < 0)
             return -ENOENT;
-        if (current->fsuid != 0 && current->fsuid != st.uid)
+        if (!vfs_has_cap(CAP_FOWNER) && current->fsuid != st.uid)
             return -EPERM;
-        if (current->fsuid != 0) {
-            /* Only the owner may set setuid/setgid; a non-root owner cannot
-             * give away group execute via setgid unless in that group. */
-            uint32_t gid_bits = 0;
+        if (!vfs_has_cap(CAP_FSETID)) {
             if (mode & 02000) {
                 if (!vfs_cred_in_group(st.gid))
                     mode &= ~(uint32_t)02000;
             }
-            (void)gid_bits;
         }
         mode &= 07777;
         uint32_t r = fs_drivers[mp->fs_id].ops.chmod(mp->fs_private, rel, mode);
@@ -2375,9 +2391,9 @@ int fs_fchmod(int fd, uint32_t mode)
     stat_t st;
     if (fs_drivers[file->fs_id].ops.fstat &&
         fs_drivers[file->fs_id].ops.fstat(file->file_private, &st) == 0) {
-        if (current->fsuid != 0 && current->fsuid != st.uid)
+        if (!vfs_has_cap(CAP_FOWNER) && current->fsuid != st.uid)
             return -EPERM;
-        if (current->fsuid != 0 && (mode & 02000) &&
+        if (!vfs_has_cap(CAP_FSETID) && (mode & 02000) &&
             !vfs_cred_in_group(st.gid))
             mode &= ~(uint32_t)02000;
     }
@@ -2398,10 +2414,10 @@ int fs_mknod(const char *path, uint32_t mode, uint32_t dev)
     if (!fs_drivers[mp->fs_id].ops.mknod)
         return -1;
     if (((mode & 0170000) == 0060000 || (mode & 0170000) == 0020000) &&
-        current->fsuid != 0)
-        return -EPERM;      /* device nodes require root (CAP_MKNOD) */
-    if (current->fsuid != 0)
-        mode &= ~(uint32_t)(04000 | 02000);  /* no setuid/setgid by non-root */
+        !vfs_has_cap(CAP_MKNOD))
+        return -EPERM;      /* device nodes require CAP_MKNOD */
+    if (!vfs_has_cap(CAP_FSETID))
+        mode &= ~(uint32_t)(04000 | 02000);  /* no setuid/setgid without cap */
     {
         int pr = vfs_check_parent(abs, 2 | 1, NULL);
         if (pr < 0)
@@ -2431,7 +2447,8 @@ int fs_utime_ns(const char *path, uint64_t atime, uint32_t atime_nsec,
         return -1;
     {
         stat_t st;
-        if (vfs_stat_abs(abs, &st) == 0 && current->fsuid != 0 &&
+        if (vfs_stat_abs(abs, &st) == 0 &&
+            !vfs_has_cap(CAP_FOWNER) &&
             current->fsuid != st.uid) {
             if (vfs_perm_check(&st, 2) < 0)
                 return -EACCES;
@@ -2459,7 +2476,8 @@ int fs_futime_ns(int fd, uint64_t atime, uint32_t atime_nsec,
     fs_ops_t *ops = fs_get_ops(file->fs_id);
     if (ops && ops->fstat) {
         stat_t st;
-        if (ops->fstat(file->file_private, &st) == 0 && current->fsuid != 0 &&
+        if (ops->fstat(file->file_private, &st) == 0 &&
+            !vfs_has_cap(CAP_FOWNER) &&
             current->fsuid != st.uid && vfs_perm_check(&st, 2) < 0)
             return -EACCES;
     }
@@ -2496,19 +2514,21 @@ int fs_chown(const char *path, int uid, int gid)
         stat_t st;
         if (vfs_stat_abs(abs, &st) < 0)
             return -ENOENT;
-        if (current->fsuid != 0) {
+        int cap_chown = vfs_has_cap(CAP_CHOWN);
+        if (!cap_chown) {
             if (current->fsuid != st.uid)
                 return -EPERM;
             if (uid != -1)
-                return -EPERM;           /* only root may change the owner */
+                return -EPERM;           /* only CAP_CHOWN may change owner */
             if (gid != -1 && !vfs_cred_in_group((uint32_t)gid))
                 return -EPERM;           /* owner may only chgrp to own group */
         }
         int r = fs_drivers[mp->fs_id].ops.chown(mp->fs_private, rel, uid, gid);
         if (r == 0) {
-            /* chown clears setuid/setgid bits (no capability framework). */
-            (void)fs_drivers[mp->fs_id].ops.chmod(mp->fs_private, rel,
-                                                  st.mode & ~(uint32_t)(04000 | 02000));
+            /* chown clears setuid/setgid bits unless CAP_FSETID. */
+            if (!vfs_has_cap(CAP_FSETID))
+                (void)fs_drivers[mp->fs_id].ops.chmod(mp->fs_private, rel,
+                                                      st.mode & ~(uint32_t)(04000 | 02000));
             inotify_notify(abs, IN_ATTRIB, NULL);
         }
         return r;
@@ -2528,7 +2548,8 @@ int fs_fchown(int fd, int uid, int gid)
     stat_t st;
     if (fs_drivers[fde->file->fs_id].ops.fstat &&
         fs_drivers[fde->file->fs_id].ops.fstat(fde->file->file_private, &st) == 0) {
-        if (current->fsuid != 0) {
+        int cap_chown = vfs_has_cap(CAP_CHOWN);
+        if (!cap_chown) {
             if (current->fsuid != st.uid)
                 return -EPERM;
             if (uid != -1)
@@ -2536,6 +2557,10 @@ int fs_fchown(int fd, int uid, int gid)
             if (gid != -1 && !vfs_cred_in_group((uint32_t)gid))
                 return -EPERM;
         }
+        if (!vfs_has_cap(CAP_FSETID) &&
+            fs_drivers[fde->file->fs_id].ops.fchmod)
+            (void)fs_drivers[fde->file->fs_id].ops.fchmod(
+                fde->file->file_private, st.mode & ~(uint32_t)(04000 | 02000));
     }
     int r = fs_drivers[fde->file->fs_id].ops.fchown(fde->file->file_private,
                                                     uid, gid);

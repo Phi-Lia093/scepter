@@ -20,6 +20,7 @@
 #define KMSG_BUFSIZE 8192
 
 static char kmsg_buf[KMSG_BUFSIZE];
+int kmsg_console_level = 7;     /* 0=off; normal printk uses level 4 */
 
 /* Next position to write. */
 static volatile uint32_t kmsg_write_pos;
@@ -115,6 +116,28 @@ void kmsg_clear(void)
     unsigned long flags = irq_save();
     kmsg_read_pos = kmsg_write_pos;
     irq_restore(flags);
+}
+
+int kmsg_unread_bytes(void)
+{
+    unsigned long flags = irq_save();
+    uint32_t pos = kmsg_read_pos;
+    uint32_t avail = (kmsg_write_pos >= pos) ? (kmsg_write_pos - pos)
+                                              : (KMSG_BUFSIZE - pos + kmsg_write_pos);
+    irq_restore(flags);
+    return (int)avail;
+}
+
+int kmsg_buffer_size(void)
+{
+    return KMSG_BUFSIZE;
+}
+
+void kmsg_console_set(int level)
+{
+    if (level < 0) level = 0;
+    if (level > 8) level = 8;
+    kmsg_console_level = level;
 }
 
 /* -------------------------------------------------------------------------

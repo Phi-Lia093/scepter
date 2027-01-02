@@ -18,6 +18,7 @@
 #include "errno.h"
 #include "lib/string.h"
 #include "lib/printk.h"
+#include "kernel/bpf.h"
 
 extern wait_queue_head_t select_wq;
 extern void vfs_poll_wakeup(void);
@@ -1140,7 +1141,10 @@ static void sock_packet_deliver_typed(net_iface_t *iface, const uint8_t *frame,
         uint32_t n = len - off;
         if (n > SOCK_DGRAM_MAX)
             n = SOCK_DGRAM_MAX;
-        if (s->filter_len &&
+        if (s->bpf_prog) {
+            if (bpf_prog_run(s->bpf_prog, frame + off, n) <= 0)
+                continue;
+        } else if (s->filter_len &&
             sock_bpf_run(s->filter_insns, s->filter_len, frame + off, n) == 0)
             continue;
         if (s->fanout_id) {
@@ -2864,13 +2868,26 @@ int sock_sys_setsockopt(int fd, int level, int optname,
             if (s->filter_insns) kfree(s->filter_insns);
             s->filter_insns = nf;
             s->filter_len = fp.len;
+            s->bpf_prog = NULL;
             return 0;
         }
         case SO_DETACH_FILTER:
             if (s->filter_insns) kfree(s->filter_insns);
             s->filter_insns = NULL;
             s->filter_len = 0;
+            s->bpf_prog = NULL;
             return 0;
+        case 50: { /* SO_ATTACH_BPF */
+            if (!optval || optlen < sizeof(int)) return -EINVAL;
+            if (copy_from_user(&val, optval, sizeof(val)) < 0) return -EFAULT;
+            void *prog = bpf_prog_from_fd(val);
+            if (!prog) return -EBADF;
+            if (s->filter_insns) kfree(s->filter_insns);
+            s->filter_insns = NULL;
+            s->filter_len = 0;
+            s->bpf_prog = prog;
+            return 0;
+        }
         case SO_RCVBUF:
             if (val < 4096) val = 4096;
             if (val > 65536) val = 65536;

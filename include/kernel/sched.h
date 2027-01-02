@@ -107,6 +107,7 @@ typedef struct mm_struct {
 typedef struct uts_namespace {
     uint32_t refcount;
     uint32_t id;
+    uint32_t user_ns;          /* owning user namespace */
     char     nodename[65];
     char     domainname[65];
 } uts_namespace_t;
@@ -189,6 +190,11 @@ typedef struct task_struct {
     uint32_t      cap_prm[2];      /* permitted capability set         */
     uint32_t      cap_inh[2];      /* inheritable capability set       */
     int           pdeathsig;     /* PR_SET_PDEATHSIG signal number   */
+    uint8_t       iopl_level;    /* I/O privilege level 0..3         */
+    uint8_t      *io_bitmap;     /* 8193-byte ioperm bitmap (0=allow) */
+    void         *seccomp_filters; /* stacked seccomp cBPF filters    */
+    uint8_t       seccomp_mode;    /* 0 off, 1 strict, 2 filter       */
+    uint8_t       seccomp_filter_count;
     uint32_t      rlimit_cur[RLIM_NLIMITS];   /* soft limits         */
     uint32_t      rlimit_max[RLIM_NLIMITS];   /* hard limits         */
     uintptr_t cleartid;      /* set_tid_address pointer (0=none) */
@@ -201,6 +207,9 @@ typedef struct task_struct {
     uint32_t      wait_ticks;      /* ticks spent READY but not running (aging) */
     uint64_t      child_uticks;    /* reaped children user CPU ticks */
     uint64_t      child_sticks;    /* reaped children system CPU ticks */
+    uint64_t      perf_pf_minor;   /* soft page faults for perf SW events */
+    uint64_t      perf_pf_major;
+    uint64_t      perf_ctx_switches;
     task_state_t  state;
     
     /* ---- Scheduler Links ---- */
@@ -326,6 +335,7 @@ typedef struct task_struct {
 #define CAP_SYS_RESOURCE 24
 #define CAP_SYS_TIME 25
 #define CAP_SYS_TTY_CONFIG 26
+#define CAP_SYSLOG 34
 #define CAP_MKNOD 27
 
 static inline int task_capable(task_struct_t *t, int cap)

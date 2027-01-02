@@ -177,13 +177,30 @@ chmod/fchmod/chown/fchown are implemented.  initramfs extraction keeps the
 cpio mode including setuid/setgid/sticky (0xFFF) and sets owners; ramfs files
 honour the supplied mode (fixes /init and /lib interpreter execute bits).
 
+### Admin/security completion pass (2027-01-02)
+
+* Filesystem DAC now consults `CAP_DAC_OVERRIDE`, `CAP_DAC_READ_SEARCH`,
+  `CAP_FOWNER`, `CAP_FSETID`, `CAP_CHOWN` and `CAP_MKNOD` (with the legacy
+  `fsuid==0` root shortcut preserved so `setfsuid()` confinement still
+  works); chown/chmod/mknod/utime paths use the corresponding capability
+  classes.
+* User namespaces: UID/GID maps are recursively translated through nested
+  parent namespaces, reject overlapping or non-contained ranges, and drive
+  `stat`/`chown` ownership mapping.  UTS hostname/domainname changes are
+  gated by capability in the UTS namespace's owning user namespace.
+* `syslog` console on/off/level actions, per-task `ioperm`/`iopl`, `vhangup`,
+  `pivot_root`, `kexec_load`, `sysfs`/`bdflush`/`idle`/`query_module`,
+  `/proc/sys` + `_sysctl`, `perf_event_open` (software/hardware, sampling,
+  groups, read_format, mmap ring), BPF maps and socket-filter programs,
+  stacked cBPF seccomp filters, and keyring graph/permission/timeout
+  operations are implemented.
+* A built-in capability LSM with securityfs (`/sys/kernel/security/lsm`) is
+  present; pluggable SELinux/AppArmor/Smack policy modules are not.
+
 ### Still open (not implemented, by design/scope)
 
-* Capability enforcement is incomplete: file DAC/ownership checks still use
-  fsuid/root rather than capability classes, and user-namespace capabilities
-  are not fully scoped to namespace ownership.
-* Seccomp, BPF and LSM hooks are absent; keyring permission enforcement and
-  security labels are incomplete.
+* Parent-map/capability edge cases for deeply nested user namespaces and
+  `setns` ownership transitions remain partial; security labels are absent.
 * Path-based checks still stat before the driver re-resolves the path, so a
   theoretical TOCTOU window remains (single-CPU non-preemptible syscalls make
   it hard to exercise, but it is not formally eliminated).

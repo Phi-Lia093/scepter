@@ -7,6 +7,10 @@ making `/proc` usable by Linux userspace for process inspection, sysctl,
 driver/bus introspection and namespace views.  It does not claim the planned
 entries exist.
 
+**Implementation note:** `/proc/sys` (core kernel/vm/fs/net sysctls and
+`_sysctl(2)`) has since been implemented with permission checks; the remaining
+per-PID and driver introspection entries are still targets of this plan.
+
 ## 1. Scope and UAPI target
 
 The target is Linux 2.6.32 i386 procfs UAPI (with common later additions

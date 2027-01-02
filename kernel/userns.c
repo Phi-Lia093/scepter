@@ -100,29 +100,48 @@ static uint32_t map_in(const userns_t *u, const userns_map_t *m, int count,
     return UID_OVERFLOW;
 }
 
+static uint32_t map_in_rec(uint32_t ns, int is_gid, uint32_t inside, int depth);
+static uint32_t map_out_rec(uint32_t ns, int is_gid, uint32_t kid, int depth);
+
 uint32_t userns_uid_out(uint32_t ns, uint32_t kuid)
 {
-    userns_t *u = uns_find(ns);
-    if (u == &uns_table[0]) return kuid;
-    return map_out(u, u->uid_map, u->uid_count, kuid);
+    return map_out_rec(ns, 0, kuid, 0);
 }
 uint32_t userns_gid_out(uint32_t ns, uint32_t kgid)
 {
-    userns_t *u = uns_find(ns);
-    if (u == &uns_table[0]) return kgid;
-    return map_out(u, u->gid_map, u->gid_count, kgid);
+    return map_out_rec(ns, 1, kgid, 0);
 }
+static uint32_t map_in_rec(uint32_t ns, int is_gid, uint32_t inside, int depth)
+{
+    if (depth > 16) return UID_OVERFLOW;
+    userns_t *u = uns_find(ns);
+    if (u == &uns_table[0]) return inside;
+    const userns_map_t *m = is_gid ? u->gid_map : u->uid_map;
+    int count = is_gid ? u->gid_count : u->uid_count;
+    uint32_t outer = map_in(u, m, count, inside);
+    if (outer == UID_OVERFLOW) return UID_OVERFLOW;
+    return map_in_rec(u->parent, is_gid, outer, depth + 1);
+}
+
+static uint32_t map_out_rec(uint32_t ns, int is_gid, uint32_t kid, int depth)
+{
+    if (depth > 16) return UID_OVERFLOW;
+    userns_t *u = uns_find(ns);
+    if (u == &uns_table[0]) return kid;
+    uint32_t parent_id = map_out_rec(u->parent, is_gid, kid, depth + 1);
+    if (parent_id == UID_OVERFLOW) return UID_OVERFLOW;
+    const userns_map_t *m = is_gid ? u->gid_map : u->uid_map;
+    int count = is_gid ? u->gid_count : u->uid_count;
+    return map_out(u, m, count, parent_id);
+}
+
 uint32_t userns_uid_in(uint32_t ns, uint32_t uid)
 {
-    userns_t *u = uns_find(ns);
-    if (u == &uns_table[0]) return uid;
-    return map_in(u, u->uid_map, u->uid_count, uid);
+    return map_in_rec(ns, 0, uid, 0);
 }
 uint32_t userns_gid_in(uint32_t ns, uint32_t gid)
 {
-    userns_t *u = uns_find(ns);
-    if (u == &uns_table[0]) return gid;
-    return map_in(u, u->gid_map, u->gid_count, gid);
+    return map_in_rec(ns, 1, gid, 0);
 }
 
 void userns_grant_new_ns_caps(struct task_struct *t)
@@ -206,10 +225,68 @@ int userns_map_write(uint32_t ns, int is_gid, const char *buf, int len)
         if (ok && (n != 1 || tmp[0].len != 1 || tmp[0].inside_start != 0)) ok = 0;
         if (!ok) return -EPERM;
     }
+    /* Reject overlapping inside or outside ranges. */
+    for (int i = 0; i < n; i++) {
+        for (int j = i + 1; j < n; j++) {
+            uint64_t a0 = tmp[i].inside_start, a1 = a0 + tmp[i].len;
+            uint64_t b0 = tmp[j].inside_start, b1 = b0 + tmp[j].len;
+            if (a0 < b1 && b0 < a1) return -EINVAL;
+            uint64_t c0 = tmp[i].outside_start, c1 = c0 + tmp[i].len;
+            uint64_t d0 = tmp[j].outside_start, d1 = d0 + tmp[j].len;
+            if (c0 < d1 && d0 < c1) return -EINVAL;
+        }
+    }
+    /* In a nested user namespace, outside IDs are parent-namespace IDs and
+     * must be covered by the parent namespace mapping.  The writer needs
+     * CAP_SETUID/CAP_SETGID in the parent namespace for arbitrary maps. */
+    if (u->parent != userns_root_id()) {
+        if (current && !userns_ns_capable(current, u->parent,
+                                           is_gid ? CAP_SETGID : CAP_SETUID))
+            return -EPERM;
+        for (int i = 0; i < n; i++) {
+            uint32_t lo = is_gid ? userns_gid_in(u->parent, tmp[i].outside_start)
+                                 : userns_uid_in(u->parent, tmp[i].outside_start);
+            uint32_t hi_in = tmp[i].outside_start + tmp[i].len - 1;
+            uint32_t hi = is_gid ? userns_gid_in(u->parent, hi_in)
+                                 : userns_uid_in(u->parent, hi_in);
+            if (lo == UID_OVERFLOW || hi == UID_OVERFLOW ||
+                (uint64_t)hi - lo != (uint64_t)tmp[i].len - 1)
+                return -EINVAL;
+        }
+    }
     if (is_gid) {
         u->gid_count = n; memcpy(u->gid_map, tmp, sizeof(tmp));
     } else {
         u->uid_count = n; memcpy(u->uid_map, tmp, sizeof(tmp));
     }
     return len;
+}
+
+int userns_is_ancestor(uint32_t ancestor, uint32_t ns)
+{
+    uint32_t root = userns_root_id();
+    if (!ancestor) ancestor = root;
+    if (!ns) ns = root;
+    for (int depth = 0; depth < 32; depth++) {
+        if (ns == ancestor) return 1;
+        if (ns == root) break;
+        userns_t *u = uns_find(ns);
+        if (!u || u->id == root || !u->parent) break;
+        ns = u->parent;
+    }
+    return 0;
+}
+
+int userns_root_capable(struct task_struct *t, int cap)
+{
+    if (!t || !t->ns) return 0;
+    if (t->ns->user_ns != userns_root_id()) return 0;
+    return task_capable(t, cap);
+}
+
+int userns_ns_capable(struct task_struct *t, uint32_t ns, int cap)
+{
+    if (!t || !t->ns) return 0;
+    if (!task_capable(t, cap)) return 0;
+    return userns_is_ancestor(t->ns->user_ns, ns ? ns : userns_root_id());
 }

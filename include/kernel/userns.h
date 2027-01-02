@@ -14,3 +14,8 @@ void userns_grant_new_ns_caps(struct task_struct *t);
 int userns_setgroups_allowed(uint32_t ns);
 int userns_setgroups_set(uint32_t ns, int allow);
 #endif
+
+struct task_struct;
+int userns_is_ancestor(uint32_t ancestor, uint32_t ns);
+int userns_root_capable(struct task_struct *t, int cap);
+int userns_ns_capable(struct task_struct *t, uint32_t ns, int cap);

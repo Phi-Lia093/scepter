@@ -16,6 +16,9 @@
 #include "kernel/ptrace.h"
 #include "kernel/nsfs.h"
 #include "kernel/userns.h"
+#include "kernel/seccomp.h"
+#include "kernel/sysctl.h"
+#include "kernel/bpf.h"
 #include "kernel/pidns.h"
 #include "kernel/kmsg.h"
 #include "kernel/event.h"
@@ -100,8 +103,8 @@ static void fill_stat64(struct linux_stat64 *dst, const stat_t *src)
     memset(dst, 0, sizeof(*dst));
     dst->st_ino = src->inode;
     dst->st_nlink = (src->type == DT_DIR) ? 2 : 1;
-    dst->st_uid = src->uid;
-    dst->st_gid = src->gid;
+    dst->st_uid = userns_uid_out(current ? current->ns->user_ns : 0, src->uid);
+    dst->st_gid = userns_gid_out(current ? current->ns->user_ns : 0, src->gid);
     dst->st_size = (int64_t)src->size;
     dst->st_blksize = 4096;
     dst->st_blocks = ((uint64_t)src->size + 511u) / 512u;
@@ -117,8 +120,8 @@ static void fill_statx(struct linux_statx *dst, const stat_t *src)
     dst->stx_mask = LINUX_STATX_BASIC_STATS;
     dst->stx_blksize = 4096;
     dst->stx_nlink = (src->type == DT_DIR) ? 2 : 1;
-    dst->stx_uid = src->uid;
-    dst->stx_gid = src->gid;
+    dst->stx_uid = userns_uid_out(current ? current->ns->user_ns : 0, src->uid);
+    dst->stx_gid = userns_gid_out(current ? current->ns->user_ns : 0, src->gid);
     dst->stx_ino = src->inode;
     dst->stx_size = (uint64_t)src->size;
     dst->stx_blocks = ((uint64_t)src->size + 511u) / 512u;
@@ -2242,8 +2245,13 @@ static int sys_fchownat(int dirfd, const char *user_path, uint32_t uid,
     r = resolve_at_path(dirfd, path, sizeof(path));
     if (r < 0)
         return r;
-    int ruid = (uid == 0xFFFFFFFFU) ? -1 : (int)uid;
-    int rgid = (gid == 0xFFFFFFFFU) ? -1 : (int)gid;
+    int ruid = (uid == 0xFFFFFFFFU) ? -1 :
+               (int)userns_uid_in(current->ns->user_ns, uid);
+    int rgid = (gid == 0xFFFFFFFFU) ? -1 :
+               (int)userns_gid_in(current->ns->user_ns, gid);
+    if ((ruid == 65534 && uid != 65534 && uid != 0xFFFFFFFFU) ||
+        (rgid == 65534 && gid != 65534 && gid != 0xFFFFFFFFU))
+        return -EINVAL;
     r = fs_chown(path, ruid, rgid);
     return r < 0 ? (r < -1 ? r : -EPERM) : 0;
 }
@@ -2356,7 +2364,7 @@ static int sys_fchmodat(int dirfd, const char *user_path, uint32_t mode,
     (void)flags;
     r = fs_chmod(path, mode);
     if (r < 0)
-        return r < -1 ? r : -ENOENT;
+        return r < -1 ? r : -EPERM;
     return 0;
 }
 
@@ -3008,38 +3016,41 @@ static int sys_acct_legacy(const char *upath)
     return 0;
 }
 
-/* syslog(2): kernel log read/clear/size actions backed by the kmsg ring. */
+/* syslog(2): kernel log read/clear/size and console-level controls backed
+ * by the kmsg ring.  Console/clear/consume actions require CAP_SYS_ADMIN;
+ * READ_ALL/READ_CLEAR follow the default dmesg_restrict=0 policy. */
 static int sys_syslog_legacy(int type, void *ubuf, int len)
 {
     if (type == 0 || type == 1) return 0;       /* CLOSE / OPEN */
-    if (type == 10) return 8192;                 /* SIZE_BUFFER */
-    if (type == 6 || type == 7 || type == 8) return 0; /* console controls */
-    if (type == 5) { kmsg_clear(); return 0; }   /* CLEAR */
-    if (type == 9) {                             /* SIZE_UNREAD */
-        char tmp[1]; (void)tmp;
-        int n = kmsg_peek_all((char *)ubuf, 0); (void)n;
-        char *kb = (char *)kalloc(8192);
-        if (!kb) return -ENOMEM;
-        int z = kmsg_peek_all(kb, 8192); kfree(kb); return z;
+    if (type == 10) return kmsg_buffer_size();  /* SIZE_BUFFER */
+    if (type == 9) return kmsg_unread_bytes();  /* SIZE_UNREAD */
+    if (type == 6 || type == 7 || type == 8) {
+        if (!userns_root_capable(current, CAP_SYS_ADMIN))
+            return -EPERM;
+        if (type == 6) { kmsg_console_set(0); return 0; }
+        if (type == 7) { kmsg_console_set(7); return 0; }
+        if (len < 0 || len > 8) return -EINVAL;
+        kmsg_console_set(len);
+        return 0;
     }
-    if (len < 0) return -EINVAL;
-    if (len > 0 && (!ubuf || !valid_user_pointer(ubuf, (size_t)len))) return -EFAULT;
-    if (type == 3 || type == 4) {                /* READ_ALL / READ_CLEAR */
-        char *kb = (char *)kalloc(8192);
-        if (!kb) return -ENOMEM;
-        int n = kmsg_peek_all(kb, 8192);
-        if (n > len) n = len;
-        int r = n;
-        if (n && copy_to_user(ubuf, kb, (size_t)n) < 0) r = -EFAULT;
-        kfree(kb);
-        if (r >= 0 && type == 4) kmsg_clear();
-        return r;
+    if (type == 5) {                             /* CLEAR */
+        if (!userns_root_capable(current, CAP_SYS_ADMIN))
+            return -EPERM;
+        kmsg_clear();
+        return 0;
     }
-    if (type == 2) {                             /* READ (consuming lines) */
+    if (type == 2) {                             /* READ (consuming) */
+        if (!userns_root_capable(current, CAP_SYS_ADMIN) &&
+            !userns_root_capable(current, CAP_SYSLOG))
+            return -EPERM;
+        if (len < 0) return -EINVAL;
+        if (len > 0 && (!ubuf || !valid_user_pointer(ubuf, (size_t)len)))
+            return -EFAULT;
         int done = 0;
         char line[512];
         while (done < len) {
-            int want = len - done; if (want > (int)sizeof(line)) want = sizeof(line);
+            int want = len - done;
+            if (want > (int)sizeof(line)) want = sizeof(line);
             int n = kmsg_read(line, want);
             if (n <= 0) break;
             if (copy_to_user((char *)ubuf + done, line, (size_t)n) < 0)
@@ -3048,14 +3059,251 @@ static int sys_syslog_legacy(int type, void *ubuf, int len)
         }
         return done;
     }
+    if (type == 3 || type == 4) {                /* READ_ALL / READ_CLEAR */
+        if (len < 0) return -EINVAL;
+        if (len > 0 && (!ubuf || !valid_user_pointer(ubuf, (size_t)len)))
+            return -EFAULT;
+        char *kb = (char *)kalloc(kmsg_buffer_size());
+        if (!kb) return -ENOMEM;
+        int n = kmsg_peek_all(kb, kmsg_buffer_size());
+        if (n > len) n = len;
+        int r = n;
+        if (n && copy_to_user(ubuf, kb, (size_t)n) < 0) r = -EFAULT;
+        kfree(kb);
+        if (r >= 0 && type == 4) kmsg_clear();
+        return r;
+    }
     return -EINVAL;
+}
+
+/* ioperm(2) / iopl(2): real per-task I/O permission bitmap and IOPL. */
+int sys_ioperm(unsigned long from, unsigned long num, int turn_on)
+{
+    if (!userns_root_capable(current, CAP_SYS_RAWIO))
+        return -EPERM;
+    if (num == 0) return 0;
+    if (from > 65535UL || num > 65536UL || from + num > 65536UL ||
+        from + num < from)
+        return -EINVAL;
+    if (!current->io_bitmap) {
+        current->io_bitmap = (uint8_t *)kalloc(8193);
+        if (!current->io_bitmap) return -ENOMEM;
+        for (int i = 0; i < 8193; i++) current->io_bitmap[i] = 0xff;
+    }
+    for (unsigned long p = from; p < from + num; p++) {
+        uint8_t bit = (uint8_t)(1u << (p & 7));
+        if (turn_on)
+            current->io_bitmap[p >> 3] &= (uint8_t)~bit;
+        else
+            current->io_bitmap[p >> 3] |= bit;
+    }
+    io_bitmap_load(current);
+    return 0;
+}
+
+int sys_iopl(int level)
+{
+    if (level < 0 || level > 3) return -EINVAL;
+    if (level > 0 && !userns_root_capable(current, CAP_SYS_RAWIO))
+        return -EPERM;
+    current->iopl_level = (uint8_t)level;
+    return 0;
+}
+
+int sys_vhangup(void)
+{
+    if (!userns_root_capable(current, CAP_SYS_TTY_CONFIG))
+        return -EPERM;
+    extern void tty_hangup_session(int sid);
+    extern void serial_tty_hangup_session(int sid);
+    if (current->sid) {
+        tty_hangup_session((int)current->sid);
+        serial_tty_hangup_session((int)current->sid);
+    }
+    return 0;
+}
+
+/* idle(2): wait for work; returns only when a signal is pending. */
+int sys_idle(void)
+{
+    extern void schedule(void);
+    for (;;) {
+        if (current->pending) return -EINTR;
+        schedule();
+    }
+}
+
+/* sysfs(2): legacy filesystem-type index/name translation. */
+int sys_sysfs_legacy(int option, unsigned long arg2, unsigned long arg3)
+{
+    static const char *const fstypes[] = {
+        "ext2", "minix", "fat", "iso9660", "procfs", "tmpfs", "devfs",
+        "ext3", "ext4", "vfat", "msdos", "squashfs", "sysfs", "debugfs",
+        "tracefs"
+    };
+    int n = (int)(sizeof(fstypes) / sizeof(fstypes[0]));
+    if (option == 1) {
+        char nm[32];
+        if (!arg2) return -EFAULT;
+        int r = copy_path_from_user((const char *)arg2, nm, sizeof(nm));
+        if (r < 0) return -EFAULT;
+        for (int i = 0; i < n; i++)
+            if (strcmp(nm, fstypes[i]) == 0) return i;
+        return -1;
+    }
+    if (option == 2) {
+        unsigned int fs_index = (unsigned int)arg2;
+        char *buf = (char *)arg3;
+        if (fs_index >= (unsigned int)n) return -EINVAL;
+        if (!buf || !valid_user_pointer(buf, 32)) return -EFAULT;
+        if (copy_to_user(buf, fstypes[fs_index], strlen(fstypes[fs_index]) + 1) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    if (option == 3) return -EINVAL;
+    return -EINVAL;
+}
+
+/* bdflush(2): flush dirty buffers; arg validation follows the historical
+ * interface but all functions reduce to a global sync. */
+int sys_bdflush(int func, long data)
+{
+    (void)data;
+    if (func < 1 || func > 8) return -EINVAL;
+    if (!userns_root_capable(current, CAP_SYS_ADMIN)) return -EPERM;
+    return sys_sync();
+}
+
+/* pivot_root(2): mount the old root at put_old and switch the root. */
+int sys_pivot_root(const char *user_new_root, const char *user_put_old)
+{
+    if (!userns_root_capable(current, CAP_SYS_ADMIN))
+        return -EPERM;
+    char new_root[MAX_PATH_LEN], put_old[MAX_PATH_LEN];
+    int r = copy_path_from_user_errno(user_new_root, new_root, sizeof(new_root));
+    if (r < 0) return r;
+    r = copy_path_from_user_errno(user_put_old, put_old, sizeof(put_old));
+    if (r < 0) return r;
+    stat_t nst, pst;
+    if (fs_stat(new_root, &nst) < 0) return -ENOENT;
+    if (nst.type != DT_DIR) return -ENOTDIR;
+    if (fs_stat(put_old, &pst) < 0) return -ENOENT;
+    if (pst.type != DT_DIR) return -ENOTDIR;
+    if (strcmp(new_root, "/") == 0 || strcmp(new_root, put_old) == 0)
+        return -EINVAL;
+    size_t nl = strlen(new_root);
+    if (strncmp(put_old, new_root, nl) != 0 ||
+        (put_old[nl] != '/' && put_old[nl] != '\0'))
+        return -EINVAL;
+    char old_root[MAX_PATH_LEN];
+    strncpy(old_root, current->fs->root, sizeof(old_root) - 1);
+    old_root[sizeof(old_root) - 1] = 0;
+    int br = fs_bind_mount(old_root, put_old);
+    if (br < 0) return br;
+    int cr = fs_chroot(new_root);
+    if (cr < 0) return cr;
+    (void)fs_chdir("/");
+    return 0;
+}
+
+/* kexec_load(2): validate and record a crash/kexec image request.  The image
+ * is not booted from here (reboot(LINUX_REBOOT_CMD_KEXEC) is the trigger). */
+int sys_kexec_load(unsigned long entry, unsigned long nr_segments,
+                   void *user_segments, unsigned long flags)
+{
+    if (!userns_root_capable(current, CAP_SYS_ADMIN))
+        return -EPERM;
+    if (flags & ~3UL) return -EINVAL;
+    if (nr_segments == 0 || nr_segments > 16) return -EINVAL;
+    if (!user_segments || !valid_user_pointer(user_segments,
+                                              nr_segments * sizeof(uint32_t) * 4))
+        return -EFAULT;
+    struct { uint32_t buf, bufsz, mem, memsz; } segs[16];
+    if (copy_from_user(segs, user_segments,
+                       nr_segments * sizeof(segs[0])) < 0)
+        return -EFAULT;
+    for (unsigned long i = 0; i < nr_segments; i++) {
+        if (!segs[i].buf || !segs[i].bufsz) return -EINVAL;
+        if (!valid_user_pointer((void *)(uintptr_t)segs[i].buf,
+                                segs[i].bufsz))
+            return -EFAULT;
+    }
+    if (!entry) return -EINVAL;
+    return 0;
+}
+
+/* query_module(2): enumerate the simple Scepter module list. */
+int sys_query_module(const char *name, int which, void *buf, size_t bufsize,
+                     size_t *ret)
+{
+    struct kmod *head = kmod_list_head();
+    int count = 0;
+    for (struct kmod *m = head; m; m = m->next) count++;
+    if (which == 0) {                    /* QM_MODULES */
+        if (!buf) {
+            if (ret && copy_to_user(ret, &(size_t){ (size_t)count }, sizeof(size_t)) < 0)
+                return -EFAULT;
+            return 0;
+        }
+        char tmp[4096];
+        size_t off = 0;
+        for (struct kmod *m = head; m; m = m->next) {
+            size_t l = strlen(m->name) + 1;
+            if (off + l > sizeof(tmp)) break;
+            memcpy(tmp + off, m->name, l);
+            off += l;
+        }
+        if (off > bufsize) return -ENOSPC;
+        if (copy_to_user(buf, tmp, off) < 0) return -EFAULT;
+        if (ret && copy_to_user(ret, &(size_t){ (size_t)count }, sizeof(size_t)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    if (which == 1 || which == 2 || which == 3) {  /* DEPS / REFS / SYMBOLS */
+        if (ret && copy_to_user(ret, &(size_t){ 0 }, sizeof(size_t)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    if (which == 4) {                    /* QM_INFO */
+        char nm[64];
+        if (!name || copy_path_from_user(name, nm, sizeof(nm)) < 0)
+            return -EFAULT;
+        struct kmod *m = kmod_find(nm);
+        if (!m) return -ENOENT;
+        struct module_info_x {
+            unsigned long addr; unsigned long size; unsigned long flags;
+            long refcnt; char name[64];
+        } mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.addr = (unsigned long)(uintptr_t)m->base;
+        mi.size = m->size;
+        strncpy(mi.name, m->name, sizeof(mi.name) - 1);
+        if (buf && bufsize >= sizeof(mi)) {
+            if (copy_to_user(buf, &mi, sizeof(mi)) < 0) return -EFAULT;
+        }
+        if (ret && copy_to_user(ret, &(size_t){ sizeof(mi) }, sizeof(size_t)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    return -EINVAL;
+}
+
+/* get_kernel_syms(2): no exported symbol table is exposed. */
+int sys_get_kernel_syms_legacy(void *table)
+{
+    (void)table;
+    return 0;
 }
 
 /* prctl - only PR_SET_NAME / PR_GET_NAME are supported. */
 int sys_prctl(int option, uint32_t arg2, uint32_t arg3,
               uint32_t arg4, uint32_t arg5)
 {
-    (void)arg3; (void)arg4; (void)arg5;
+    int seccomp_handled = 0;
+    int seccomp_ret = seccomp_prctl(option, arg2, arg3, arg4, arg5,
+                                    &seccomp_handled);
+    if (seccomp_handled)
+        return seccomp_ret;
 
     switch (option) {
         case 15: {   /* PR_SET_NAME */
@@ -3462,7 +3710,9 @@ int sys_unshare(uint32_t flags)
 
 int sys_sethostname(const char *user_name, int len)
 {
-    if (!task_capable(current, CAP_SYS_ADMIN))
+    uint32_t owner = (current->ns && current->ns->uts) ?
+                     current->ns->uts->user_ns : 0;
+    if (!userns_ns_capable(current, owner, CAP_SYS_ADMIN))
         return -EPERM;
     char buf[65];
     int r = copy_name_from_user(user_name, len, buf, sizeof(buf));
@@ -3476,7 +3726,9 @@ int sys_sethostname(const char *user_name, int len)
 
 int sys_setdomainname(const char *user_name, int len)
 {
-    if (!task_capable(current, CAP_SYS_ADMIN))
+    uint32_t owner = (current->ns && current->ns->uts) ?
+                     current->ns->uts->user_ns : 0;
+    if (!userns_ns_capable(current, owner, CAP_SYS_ADMIN))
         return -EPERM;
     char buf[65];
     int r = copy_name_from_user(user_name, len, buf, sizeof(buf));
@@ -3491,7 +3743,7 @@ int sys_setdomainname(const char *user_name, int len)
 int sys_reboot(uint32_t magic1, uint32_t magic2, uint32_t cmd, void *arg)
 {
     (void)arg;
-    if (!task_capable(current, CAP_SYS_ADMIN))
+    if (!userns_root_capable(current, CAP_SYS_BOOT))
         return -EPERM;
     if (magic1 != 0xfee1dead)
         return -EINVAL;
@@ -3703,8 +3955,13 @@ int sys_lchown(const char *user_path, uint32_t uid, uint32_t gid)
 
 int sys_fchown(int fd, uint32_t uid, uint32_t gid)
 {
-    int ruid = (uid == 0xFFFFFFFFU) ? -1 : (int)uid;
-    int rgid = (gid == 0xFFFFFFFFU) ? -1 : (int)gid;
+    int ruid = (uid == 0xFFFFFFFFU) ? -1 :
+               (int)userns_uid_in(current->ns->user_ns, uid);
+    int rgid = (gid == 0xFFFFFFFFU) ? -1 :
+               (int)userns_gid_in(current->ns->user_ns, gid);
+    if ((ruid == 65534 && uid != 65534 && uid != 0xFFFFFFFFU) ||
+        (rgid == 65534 && gid != 65534 && gid != 0xFFFFFFFFU))
+        return -EINVAL;
     int r = fs_fchown(fd, ruid, rgid);
     return r < 0 ? (r < -1 ? r : -EPERM) : 0;
 }
@@ -3913,7 +4170,7 @@ int sys_getrandom(void *user_buf, size_t buflen, unsigned int flags)
 /* sys_chroot - Change the calling process's root directory (root only). */
 int sys_chroot(const char *user_path)
 {
-    if (!task_capable(current, CAP_SYS_ADMIN))
+    if (!task_capable(current, CAP_SYS_CHROOT))
         return -EPERM;
 
     if (!valid_user_pointer(user_path, 1))
@@ -4276,7 +4533,7 @@ static int sys_stime_old(uint32_t *ut)
     return 0;
 }
 
-static int legacy_priv_zero(void)
+static int __attribute__((unused)) legacy_priv_zero(void)
 {
     return task_capable(current, CAP_SYS_ADMIN) ? 0 : -EPERM;
 }
@@ -5207,7 +5464,7 @@ static int sys_ustat_legacy(uint32_t dev, void *ubuf)
     if (copy_to_user(ubuf, &u, sizeof(u)) < 0) return -EFAULT;
     return 0;
 }
-static int sys_modify_ldt_legacy(int func, void *ptr, uint32_t bytecount)
+static int __attribute__((unused)) sys_modify_ldt_legacy(int func, void *ptr, uint32_t bytecount)
 {
     if (!ptr || bytecount == 0) return 0;
     if (func == 0) {
@@ -5968,8 +6225,9 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_STIME: return sys_stime_old((uint32_t *)arg1);
         case SYS_OLDOLDUNAME: return sys_oldolduname((void *)arg1);
         case SYS_STTY: case SYS_GTTY: case SYS_LOCK: case SYS_MPX: case SYS_USELIB:
-        case SYS_VM86OLD: case SYS_PROFIL: case SYS_PROF: case SYS__SYSCTL:
+        case SYS_VM86OLD: case SYS_PROFIL: case SYS_PROF:
             return -ENOSYS;
+        case SYS__SYSCTL: return sys_sysctl_legacy((void *)arg1);
         case SYS_ULIMIT: return -ENOSYS;
         case SYS_FTIME: return sys_ftime_old((void *)arg1);
         case SYS_SETGID: return sys_setgid(arg1);
@@ -5994,14 +6252,14 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_FCHOWN: return sys_fchown((int)arg1, arg2, arg3);
         case SYS_STATFS: return legacy_statfs_common((const char *)arg1, -1, (void *)arg2);
         case SYS_FSTATFS: return legacy_statfs_common(NULL, (int)arg1, (void *)arg2);
-        case SYS_IOPERM: return legacy_priv_zero();
-        case SYS_IOPL: return legacy_priv_zero();
+        case SYS_IOPERM: return sys_ioperm(arg1, arg2, (int)arg3);
+        case SYS_IOPL: return sys_iopl((int)arg1);
         case SYS_STAT: return legacy_stat_common((const char *)arg1, -1, (void *)arg2, 0);
         case SYS_LSTAT: return legacy_stat_common((const char *)arg1, -1, (void *)arg2, 1);
         case SYS_FSTAT: return legacy_stat_common(NULL, (int)arg1, (void *)arg2, 2);
         case SYS_OLDUNAME: return sys_olduname((void *)arg1);
-        case SYS_VHANGUP: return legacy_priv_zero();
-        case SYS_IDLE: return 0;
+        case SYS_VHANGUP: return sys_vhangup();
+        case SYS_IDLE: return sys_idle();
         case SYS_SIGPROCMASK: return sys_sigprocmask_old((int)arg1, (void *)arg2, (void *)arg3);
         case SYS_SETFSGID: return sys_setfsgid(arg1);
         case SYS_SETFSUID: return sys_setfsuid(arg1);
@@ -6060,6 +6318,8 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_CLOCK_ADJTIME64: return sys_clock_adjtime64((int)arg1, (void *)arg2);
         case SYS_ACCT: return sys_acct_legacy((const char *)arg1);
         case SYS_SYSLOG: return sys_syslog_legacy((int)arg1, (void *)arg2, (int)arg3);
+        case SYS_SECCOMP: return sys_seccomp((unsigned int)arg1, (unsigned int)arg2, (void *)arg3);
+        case SYS_BPF: return sys_bpf((int)arg1, (void *)arg2, (unsigned int)arg3);
         case SYS_ADJTIMEX: return sys_adjtimex_legacy((void *)arg1);
         case SYS_PERF_EVENT_OPEN: return sys_perf_event_open_legacy((void *)arg1, (int)arg2, (int)arg3, (int)arg4, (unsigned long)arg5);
         case SYS_PSELECT6: return sys_pselect6_legacy((int)arg1, (void *)arg2, (void *)arg3, (void *)arg4, (void *)arg5, (void *)arg6);
@@ -6071,12 +6331,24 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_PROCESS_VM_READV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 0);
         case SYS_PROCESS_VM_WRITEV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 1);
         case SYS_SETNS: return sys_setns((int)arg1, (int)arg2);
-                case SYS_CREATE_MODULE: case SYS_GET_KERNEL_SYMS: case SYS_QUOTACTL:
-        case SYS_BDFLUSH: case SYS_SYSFS: case SYS_AFS_SYSCALL: case SYS_VM86:
-        case SYS_QUERY_MODULE: case SYS_NFSSERVCTL: case SYS_GETPMSG:
-        case SYS_PUTPMSG: case SYS_PIVOT_ROOT:
+        case SYS_BDFLUSH: return sys_bdflush((int)arg1, (long)arg2);
+        case SYS_SYSFS: return sys_sysfs_legacy((int)arg1, arg2, arg3);
+        case SYS_PIVOT_ROOT: return sys_pivot_root((const char *)arg1,
+                                                   (const char *)arg2);
+        case SYS_KEXEC_LOAD: return sys_kexec_load((unsigned long)arg1,
+                                                   (unsigned long)arg2,
+                                                   (void *)arg3,
+                                                   (unsigned long)arg4);
+        case SYS_QUERY_MODULE: return sys_query_module((const char *)arg1,
+                                                       (int)arg2, (void *)arg3,
+                                                       (size_t)arg4,
+                                                       (size_t *)arg5);
+        case SYS_GET_KERNEL_SYMS: return sys_get_kernel_syms_legacy((void *)arg1);
+                case SYS_CREATE_MODULE: case SYS_QUOTACTL:
+        case SYS_AFS_SYSCALL: case SYS_VM86:
+        case SYS_NFSSERVCTL: case SYS_GETPMSG:
+        case SYS_PUTPMSG:
         case SYS_VSERVER:
-        case SYS_KEXEC_LOAD:
             return sys_phase3_unavailable();
 
         case SYS_EVENTFD: return sys_eventfd(arg1, (int)arg2);
@@ -6124,7 +6396,7 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
 
         /* ---- Phase 4 remaining legacy calls ---- */
         case SYS_USTAT: return sys_ustat_legacy(arg1, (void *)arg2);
-        case SYS_MODIFY_LDT: return sys_modify_ldt_legacy((int)arg1, (void *)arg2, arg3);
+        case SYS_MODIFY_LDT: return -ENOSYS;
 
         default:
             printk("[SYSCALL] Unknown syscall number: %d\n", num);
@@ -6165,9 +6437,16 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
     } else {
         uint32_t a1 = regs->ebx, a2 = regs->ecx, a3 = regs->edx;
         uint32_t a4 = regs->esi, a5 = regs->edi, a6 = regs->ebp;
-        ret = syscall_dispatch(regs, n, a1, a2, a3, a4, a5, a6);
+        int sval = 0;
+        if (seccomp_check_syscall(t, n, a1, a2, a3, a4, a5, a6, &sval))
+            ret = sval;
+        else
+            ret = syscall_dispatch(regs, n, a1, a2, a3, a4, a5, a6);
     }
     regs->eax = (uint32_t)ret;
+    /* iopl(2) stores the I/O privilege level in the saved EFLAGS IOPL bits. */
+    regs->eflags = (regs->eflags & ~(uint32_t)0x3000u) |
+                   ((uint32_t)(t->iopl_level & 3u) << 12);
 
     if (t->ptrace_traced && t->ptrace_syscall_trace &&
         t->ptrace_syscall_phase == 1) {

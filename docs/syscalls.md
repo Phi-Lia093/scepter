@@ -164,7 +164,14 @@ through both `socketcall` and direct syscalls; `sendmmsg`/`recvmmsg` work for
 `mmsghdr` arrays. Networking state (interfaces, primary/secondary addresses,
 routes, policy rules, ARP/NDP, DHCPv4/DHCPv6 and netlink) is per network
 namespace; IPv6 adds DAD, forwarding, fragment reassembly and IA_PD (see
-[net.md](net.md)). BusyBox internal TLS intentionally does not validate
+[net.md](net.md)). Admin/security coverage includes `syslog` console levels,
+real per-task `ioperm`/`iopl`, `vhangup`, `pivot_root`, `kexec_load`,
+`sysfs`/`bdflush`/`idle`/`query_module`, `/proc/sys` and `_sysctl`,
+`perf_event_open` software/hardware/group/sampling/read_format events, `bpf`
+maps and eBPF socket programs, stacked cBPF `seccomp` filters, keyring graph
+and permission operations, UID/GID userns mapping, capability-based VFS DAC
+and `CAP_*` enforcement, and sysfs/debugfs/tracefs/securityfs pseudo
+filesystems. BusyBox internal TLS intentionally does not validate
 certificates. Shared-VM threads,
 shared CLONE_FILES/CLONE_FS/CLONE_SIGHAND objects, `gettid`, `tkill`/`tgkill`,
 `kill` fanout, `rt_sigqueueinfo`/`rt_tgsigqueueinfo`, `exit_group`, futex
@@ -174,9 +181,11 @@ exec sibling termination and single-CPU affinity stubs are implemented.
 System V IPC, POSIX message queues, AIO, `epoll`/`eventfd`/`timerfd`/
 `signalfd`, `inotify`/`fanotify`, keyctl and cgroupfs are implemented as
 documented in [linux-cap.md](linux-cap.md). Not implemented: `openat2`,
-`seccomp`, `bpf`, `arch_prctl`, io_uring, memfd and other post-baseline
-interfaces; full namespace isolation, mount propagation and cgroup controller
-semantics remain partial. Unknown syscall numbers return `-ENOSYS`.
+`arch_prctl`, io_uring, memfd and other post-baseline interfaces; `vm86`,
+`vm86old` and `modify_ldt` intentionally return `-ENOSYS` and are marked
+unsupported in the table below; full namespace isolation, mount propagation
+and cgroup controller semantics remain partial. Unknown syscall numbers return
+`-ENOSYS`.
 `clone` without CLONE_THREAD remains a COW process. The classic `mmap` syscall
 (90) and `mmap2` (192) are both defined. There is no legacy 16-bit uid/gid
 ABI.
@@ -360,6 +369,8 @@ shown without the `SYS_` prefix.
 | 340 | `PRLIMIT64` | `sys_prlimit64` |
 | 344 | `SYNCFS` | `sys_syncfs` |
 | 353 | `RENAMEAT2` | `sys_renameat2` |
+| 354 | `SECCOMP` | `sys_seccomp` |
+| 357 | `BPF` | `sys_bpf` |
 | 355 | `GETRANDOM` | `sys_getrandom` |
 | 359 | `SOCKET` | `sock_sys_socket` |
 | 360 | `SOCKETPAIR` | `sock_sys_socketpair` |
@@ -453,10 +464,10 @@ The following numbers were added during the legacy/thread/UAPI completion phases
 | 110 | `IOPL` | yes |
 | 111 | `VHANGUP` | yes |
 | 112 | `IDLE` | yes |
-| 113 | `VM86OLD` | yes |
+| 113 | `VM86OLD` | no (intentionally -ENOSYS) |
 | 115 | `SWAPOFF` | yes |
 | 117 | `IPC` | yes |
-| 123 | `MODIFY_LDT` | yes |
+| 123 | `MODIFY_LDT` | no (intentionally -ENOSYS) |
 | 124 | `ADJTIMEX` | yes |
 | 126 | `SIGPROCMASK` | yes |
 | 127 | `CREATE_MODULE` | yes |
@@ -477,7 +488,7 @@ The following numbers were added during the legacy/thread/UAPI completion phases
 | 163 | `MREMAP` | yes |
 | 164 | `SETRESUID` | yes |
 | 165 | `GETRESUID` | yes |
-| 166 | `VM86` | yes |
+| 166 | `VM86` | no (intentionally -ENOSYS) |
 | 167 | `QUERY_MODULE` | yes |
 | 169 | `NFSSERVCTL` | yes |
 | 170 | `SETRESGID` | yes |
@@ -571,6 +582,8 @@ The following numbers were added during the legacy/thread/UAPI completion phases
 | 346 | `SETNS` | yes |
 | 347 | `PROCESS_VM_READV` | yes |
 | 348 | `PROCESS_VM_WRITEV` | yes |
+| 354 | `SECCOMP` | yes |
+| 357 | `BPF` | yes |
 | 386 | `RSEQ` | yes |
 | 435 | `CLONE3` | yes |
 | 449 | `FUTEX_WAITV` | yes |

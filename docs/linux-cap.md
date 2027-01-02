@@ -42,10 +42,10 @@ are excluded NUMA/SMP calls (Appendix A).
 | Memory | `brk`45 `mmap`90 `mmap2`192 `munmap`91 `mprotect`125 `msync`144 `mremap`163 `mincore`218 `madvise`/`madvise1`219 `remap_file_pages`257 `readahead`225 `mlock`150 `munlock`151 `mlockall`152 `munlockall`153 `fallocate`324 | NUMA/SMP memory policy is intentionally not implemented (single CPU/node; `mbind`274 `get_mempolicy`275 `set_mempolicy`276 `migrate_pages`294 `move_pages`317 are excluded rather than emulated). |
 | Files, directories, metadata | `open`5 `openat`295 `creat`8 `close`6 `read`3 `write`4 `pread64`180 `pwrite64`181 `readv`145 `writev`146 `preadv`333 `pwritev`334 `lseek`19 `_llseek`140 `stat64`195 `lstat64`196 `fstat64`197 `fstatat64`300 `statfs64`268 `fstatfs64`269 `truncate`92 `ftruncate`93 `truncate64`193 `ftruncate64`194 `dup`41 `dup2`63 `dup3`330 `fcntl`55 `fcntl64`221 `flock`143 `ioctl`54 `umask`60 `access`33 `faccessat`307 `chmod`15 `fchmod`94 `fchmodat`306 `chown32`212 `lchown32`198 `fchown32`207 `fchownat`298 `mkdir`39 `mkdirat`296 `rmdir`40 `unlink`10 `unlinkat`301 `rename`38 `renameat`302 `link`9 `linkat`303 `symlink`83 `symlinkat`304 `readlink`85 `readlinkat`305 `mknod`14 `mknodat`297 `chdir`12 `fchdir`133 `getcwd`183 `chroot`61 `sync`36 `fsync`118 `fdatasync`148 `mount`21 `umount`22 `umount2`52 `swapon`87 `swapoff`115 `fadvise64`250 `sendfile`187 `getdents64`220 `splice`313 `sync_file_range`314 `remap_file_pages`257 `inotify_init`291 `inotify_add_watch`292 `inotify_rm_watch`293 `inotify_init1`332; xattrs `setxattr`226 `lsetxattr`227 `fsetxattr`228 `getxattr`229 `lgetxattr`230 `fgetxattr`231 `listxattr`232 `llistxattr`233 `flistxattr`234 `removexattr`235 `lremovexattr`236 `fremovexattr`237; old `stat`106 `lstat`107 `fstat`108 `oldstat`18 `oldfstat`28 `oldlstat`84 `statfs`99 `fstatfs`100 `readdir`89 `getdents`141 `_newselect`142 `sendfile64`239 `fadvise64_64`272 | xattrs are an in-memory path-keyed store, not per-inode filesystem metadata; no ACLs, security labels, quota, leases, dnotify, full fcntl commands, file handles or inode-backed xattrs; `splice`/`tee`/`vmsplice` are not true zero-copy and have subset flag/offset semantics; `sync_file_range` ignores its range; `fadvise64*` has no page-cache policy; inotify/fanotify are partial subsets (IN_UNMOUNT, full coalescing and DONT_FOLLOW/EXCL_UNLINK enforcement missing); `quotactl`, `pivot_root`, `lookup_dcookie` are ENOSYS; `name_to_handle_at`/`open_by_handle_at` return EOPNOTSUPP; no openat2/fchmodat2/execveat; renameat2 supports only RENAME_NOREPLACE; mount propagation and recursive bind are missing; `umount2` ignores flags. |
 | Networking | `socketcall`102 plus direct ABI extensions; per-network-namespace interfaces, addresses, routes, rules, ARP/NDP, DHCPv4/DHCPv6 and netlink state; `AF_INET` TCP/UDP/raw ICMP/generic raw IPv4; `AF_INET6` TCP/UDP/raw ICMPv6 with NDP, DAD, SLAAC, DHCPv6 IA_NA/IA_PD, forwarding and fragment reassembly; `AF_PACKET` DGRAM/RAW with complete classic-BPF interpreter, fanout, TPACKET_V1/V2/V3 RX/TX rings, auxdata and outgoing tap; `AF_NETLINK` `NETLINK_ROUTE` link/address (primary + secondary)/route (connected/static/default)/rule/neighbor/qdisc/class/filter control, dummy/veth creation and cross-namespace link moves, plus `NETLINK_USERSOCK`/`NETLINK_GENERIC`/uevent pass-through; `AF_UNIX` socketpair, filesystem-inode path sockets with permissions/unlink/rename, abstract names and datagrams; IPv4/IPv6 fragmentation/reassembly and `ip_forward=1` forwarding; TCP OOO/SACK/WS/MSS, millisecond timestamps/PAWS, keepalive, delayed/quick ACK, multi-block SACK recovery, RACK scoreboard, PRR, TLP, ECN, CUBIC/BIC/reno/htcp congestion control and pacing; kernel DHCPv4/DHCPv6 and libc DNS; BusyBox internal TLS HTTPS | BusyBox internal TLS does not validate certificates (intentional). |
-| IPC, sync, event notification | `pipe`42 `pipe2`331 `select`82 `poll`168 `poll`168 `futex`240 `ipc`117 `semget`393/`semctl`394/`shmget`395/`shmctl`396/`shmat`397/`shmdt`398/`msgget`399/`msgsnd`400/`msgrcv`401/`msgctl`402, POSIX message queues `mq_open`277 `mq_unlink`278 `mq_timedsend`279 `mq_timedreceive`280 `mq_notify`281 `mq_getsetattr`282, `eventfd`323 `eventfd2`328, `epoll_create`254 `epoll_ctl`255 `epoll_wait`256 `epoll_pwait`319 `epoll_create1`329, `pselect6`308 `ppoll`309, `restart_syscall`0, AIO `io_setup`245 `io_destroy`246 `io_getevents`247 `io_submit`248 `io_cancel`249, `add_key`286 `request_key`287 `keyctl`288 | SysV shared memory lacks SHM_REMAP and full page-locking/huge-page semantics; some semaphore/message edge semantics and legacy stat details are minimal; POSIX message queues have basic SIGEV_SIGNAL/NONE notification semantics (plain SIGEV_THREAD is userspace-emulated as on Linux) but not every notification edge case is covered; AIO has no independent worker loop and handles only PREAD/PWRITE/FSYNC/FDSYNC/NOOP; keyring linking and full permission enforcement are minimal; futex PI lacks priority inheritance and requeue is single-queue; inotify/fanotify semantics are partial; not every epoll/eventfd edge case is covered; io_uring and memfd are absent. |
-| Modules, kernel and admin | `init_module`128 `delete_module`129 `reboot`88 `sethostname`74 `setdomainname`121 `uname`122 `sysinfo`116 `capget`184 `capset`185 | `syslog` console-level actions are no-ops; `kexec_load`, `quotactl`, `sysfs`, obsolete module calls, `nfsservctl`, `afs_syscall`, `getpmsg`/`putpmsg`, `vserver`, `idle`, `break`, `stty`, `gtty`, `prof`/`profil`, `_sysctl`, `pivot_root`, `lookup_dcookie` return placeholders/ENOSYS; `ioperm`/`iopl` and `vhangup` are privileged no-op stubs; `perf_event_open` supports only basic software clock events, with no sampling/hardware events/grouping or full read_format; `bpf`, `seccomp`, keyring extensions and other newer admin calls are absent; capability enforcement is incomplete (file DAC/ownership checks still use fsuid/root, and user-namespace capabilities are not fully scoped to namespace ownership); `getcpu` reports CPU/node 0. |
-| Security / namespaces / cgroups | `unshare`310; `sethostname`74 `setdomainname`121 `uname`122 UTS identity; CLONE_NEWNS private fs; namespace proxy IDs for `CLONE_NEWNET`/NEWIPC/NEWPID/NEWUSER/NEWCGROUP | Namespace isolation is not Linux-complete: mount propagation and recursive bind are missing; network namespaces lack per-namespace external interfaces/routes/DHCP/ARP/NDP; user namespaces lack parent-map containment/overlap validation, multi-level nested map translation, file ownership/stat mapping and full setns/capability scoping; PID namespace group/session edge translation and full `/proc/self`/pidfd parity are incomplete; cgroups lack `cpu.shares` scheduler weighting, CPU quota/cpuacct, full controller mount/subtree semantics and release_agent/notify execution; memory controller accounts only page-fault charges (COW/fork pages, munmap/exec reclaim and cgroup migration are not fully tracked); freezer only suppresses scheduling and lacks full transition/notification semantics; cpuset supports only CPU-0/node-0 masks with no sched domains; devices enforcement covers devfs open-time r/w only (not mmap/mknod/non-devfs paths); no seccomp/LSM; `setns` user-namespace capability/ownership semantics are incomplete; `clone3` is a post-baseline extension with rejected fields. |
-| Legacy/deprecated ABI | Old `signal`48 `sigaction`67 `sigprocmask`126 `sigsuspend`72 `sigpending`73 `sgetmask`68 `ssetmask`69; legacy uid/gid/chown, old stat/statfs/utsname (`oldstat`18 `oldfstat`28 `oldlstat`84 `stat`106 `lstat`107 `fstat`108 `olduname`109 `oldolduname`59 `statfs`99 `fstatfs`100), `ftime`35, `stime`25, `readdir`89, `getdents`141, `_newselect`142, `mmap`90, `sendfile64`239, `fadvise64_64`272, `ustat`62, `modify_ldt`123, `vhangup`111, `break`17, `stty`31, `gtty`32, `lock`53, `mpx`56, `ulimit`58, `uselib`86, `ioperm`101, `iopl`110, `idle`112, `vm86old`113, `prof`44, `profil`98, `_sysctl`149 | `modify_ldt` only supports a zeroed read path; VM86 is unusable; many old administrative calls intentionally return ENOSYS or a privileged no-op and are not full modern Linux support. |
+| IPC, sync, event notification | `pipe`42 `pipe2`331 `select`82 `poll`168 `poll`168 `futex`240 `ipc`117 `semget`393/`semctl`394/`shmget`395/`shmctl`396/`shmat`397/`shmdt`398/`msgget`399/`msgsnd`400/`msgrcv`401/`msgctl`402, POSIX message queues `mq_open`277 `mq_unlink`278 `mq_timedsend`279 `mq_timedreceive`280 `mq_notify`281 `mq_getsetattr`282, `eventfd`323 `eventfd2`328, `epoll_create`254 `epoll_ctl`255 `epoll_wait`256 `epoll_pwait`319 `epoll_create1`329, `pselect6`308 `ppoll`309, `restart_syscall`0, AIO `io_setup`245 `io_destroy`246 `io_getevents`247 `io_submit`248 `io_cancel`249, `add_key`286 `request_key`287 `keyctl`288 | SysV shared memory lacks SHM_REMAP and full page-locking/huge-page semantics; some semaphore/message edge semantics and legacy stat details are minimal; POSIX message queues have basic SIGEV_SIGNAL/NONE notification semantics (plain SIGEV_THREAD is userspace-emulated as on Linux) but not every notification edge case is covered; AIO has no independent worker loop and handles only PREAD/PWRITE/FSYNC/FDSYNC/NOOP; the keyring graph (`link`/`unlink`/`search`/`clear`/`move`, timeouts, revoke/invalidate/negative keys, permissions) is implemented, but `/sbin/request-key` upcalls are not invoked; futex PI lacks priority inheritance and requeue is single-queue; inotify/fanotify semantics are partial; not every epoll/eventfd edge case is covered; io_uring and memfd are absent. |
+| Modules, kernel and admin | `init_module`128 `delete_module`129 `reboot`88 `sethostname`74 `setdomainname`121 `uname`122 `sysinfo`116 `capget`184 `capset`185 `syslog`103 `ioperm`101 `iopl`110 `vhangup`111 `idle`112 `sysfs`135 `bdflush`134 `pivot_root`217 `kexec_load`283 `query_module`167 `get_kernel_syms`130 `_sysctl`149 `perf_event_open`336 `bpf`357 `seccomp`354 `getcpu`318; `/proc/sys`, sysfs, debugfs, tracefs and securityfs | VM86/VM86OLD and `modify_ldt` are intentionally unsupported and return `-ENOSYS`; removed/obsolete Linux admin calls (quotactl without quota, create_module, getpmsg/putpmsg, nfsservctl, afs_syscall, vserver, lookup_dcookie, stty/gtty/lock/mpx/uselib/prof/profil/ulimit/break) return `-ENOSYS`. `/proc/sys` and pseudo-filesystems expose the core sysctl/sysfs/tracing/security surface, not every driver- or per-PID-specific Linux file. |
+| Security / namespaces / cgroups | `unshare`310; `sethostname`74 `setdomainname`121 `uname`122 UTS identity; CLONE_NEWNS private fs; namespace proxy IDs for `CLONE_NEWNET`/NEWIPC/NEWPID/NEWUSER/NEWCGROUP | Namespace isolation is not Linux-complete: mount propagation and recursive bind are missing; user-namespace UID/GID mappings are recursively translated with overlap and parent-containment validation and drive file ownership/stat/chown mapping; setns user-namespace capability and ownership edge cases remain partial; PID namespace group/session edge translation and full `/proc/self`/pidfd parity are incomplete; cgroups lack `cpu.shares` scheduler weighting, CPU quota/cpuacct, full controller mount/subtree semantics and release_agent/notify execution; memory controller accounts only page-fault charges (COW/fork pages, munmap/exec reclaim and cgroup migration are not fully tracked); freezer only suppresses scheduling and lacks full transition/notification semantics; cpuset supports only CPU-0/node-0 masks with no sched domains; devices enforcement covers devfs open-time r/w only (not mmap/mknod/non-devfs paths); seccomp strict/stacked-cBPF filters, a built-in capability LSM with securityfs, and BPF maps/eBPF socket programs are implemented; pluggable SELinux/AppArmor/Smack policy modules are absent; `clone3` is a post-baseline extension with rejected fields. |
+| Legacy/deprecated ABI | Old `signal`48 `sigaction`67 `sigprocmask`126 `sigsuspend`72 `sigpending`73 `sgetmask`68 `ssetmask`69; legacy uid/gid/chown, old stat/statfs/utsname (`oldstat`18 `oldfstat`28 `oldlstat`84 `stat`106 `lstat`107 `fstat`108 `olduname`109 `oldolduname`59 `statfs`99 `fstatfs`100), `ftime`35, `stime`25, `readdir`89, `getdents`141, `_newselect`142, `mmap`90, `sendfile64`239, `fadvise64_64`272, `ustat`62, `modify_ldt`123, `vhangup`111, `break`17, `stty`31, `gtty`32, `lock`53, `mpx`56, `ulimit`58, `uselib`86, `ioperm`101, `iopl`110, `idle`112, `vm86old`113, `prof`44, `profil`98, `_sysctl`149 | `VM86`/`VM86OLD`/`modify_ldt` intentionally return `-ENOSYS` and are marked unsupported; other obsolete administrator calls follow Linux 2.6.32 behavior (implemented: `sysfs`, `bdflush`, `idle`, `vhangup`, `_sysctl`, `ioperm`/`iopl`; ENOSYS where Linux removed the subsystem: `create_module`, `getpmsg`/`putpmsg`, `nfsservctl`, `afs_syscall`, `vserver`, `quotactl` without quota, `lookup_dcookie`). |
 
 Counts against **Linux 2.6.32 i386** (`asm/unistd_32.h`):
 
@@ -54,9 +54,10 @@ Counts against **Linux 2.6.32 i386** (`asm/unistd_32.h`):
   The five missing names are all excluded NUMA/SMP calls: `mbind`274,
   `get_mempolicy`275, `set_mempolicy`276, `migrate_pages`294, `move_pages`317.
   There are **no missing non-SMP 2.6.32 syscall numbers** at the dispatch level.
-- Scepter's header also defines **50 post-2.6.32 extension numbers**
-  (Appendix C); all have effective handlers.  The complete dispatch table
-  therefore has **378 entries, all with effective handlers**.
+- Scepter's header also defines **52 post-2.6.32 extension numbers**
+  (Appendix C), including `seccomp`354 and `bpf`357; the complete dispatch
+  table has **380 entries**.  `vm86`, `vm86old` and `modify_ldt` intentionally
+  return `-ENOSYS` and are marked unsupported in `docs/syscalls.md`.
 
 **Important distinction:** “all non-SMP 2.6.32 numbers have a handler” is not
 the same as Linux-complete semantics.  The right-hand column above is the
@@ -77,19 +78,21 @@ partial.
   `AT_HWCAP2`.
 - **TLS / LDT:** `set_thread_area`243/`get_thread_area`244 use the i386
   `user_desc` and three per-task GDT TLS slots (selectors 0x33/0x3b/0x43).
-  `modify_ldt`123 provides a zeroed read path for unused descriptors; writes
-  return `-ENOSYS`. `arch_prctl`384 is an x86-64 extension and is absent.
+  `modify_ldt`123 and `vm86`166/`vm86old`113 are intentionally unsupported:
+  they return `-ENOSYS` and are marked unsupported. `arch_prctl`384 is an
+  x86-64 extension and is absent.
 - **ELF / loader:** ELF32 only (`ET_EXEC`, `ET_DYN` with `PT_INTERP`), dynamic
   interpreter `/lib/ld-musl-i386.so.1`; static/dynamic musl binaries work.
   No ELF64/x86-64, no scripts, no a.out/binfmt handlers, no `execveat`.
 - **Signal frame:** i386 `sigcontext`/`ucontext`/rt sigframe layout;
   `rt_sigreturn` validates and restores user data selectors including TLS GS.
-- **Architecture calls:** `ioperm`101/`iopl`110 are root-only no-op stubs;
-  `vm86`166 and `vm86old`113 are placeholders; `ptrace`26 provides
-  i386 process tracing (see the Process row), including hardware
-  debug-register breakpoints. `getcpu`318 reports CPU/node 0;
-  affinity is a CPU-0 stub. `reboot`/ACPI power-off uses normal `reboot(2)`
-  i386 magic numbers.
+- **Architecture calls:** `ioperm`101/`iopl`110 maintain a real per-task
+  I/O permission bitmap in the TSS (CAP_SYS_RAWIO); `vhangup`111 hangs up the
+  caller's session tty (CAP_SYS_TTY_CONFIG); `vm86`166 and `vm86old`113
+  intentionally return `-ENOSYS`.  `ptrace`26 provides i386 process tracing,
+  including hardware debug-register breakpoints. `getcpu`318 reports the
+  current (single) CPU and node 0; affinity is a CPU-0 stub. `reboot`/ACPI
+  power-off uses normal `reboot(2)` i386 magic numbers.
 - **Structures:** Linux i386 layouts for `stat64`/`statx`/`statfs64`,
   `termios` (60-byte i386 layout with `c_line` and 32 `c_cc`),
   `sigaction`/`siginfo`, `timespec`/`timeval`, `mmap2`, `fcntl`, `open`.
@@ -120,10 +123,12 @@ compatibility layer.
 
 ## 4. Other UAPI and feature gaps
 
-- **/proc and pseudo-filesystems:** the procfs surface remains a subset: no
-  `/proc/sys`, `/sys`, debugfs or tracefs; many per-PID files (status/stat/
-  fd maps etc.) are absent; pidfd is absent.  cgroupfs exists with partial
-  controllers and subtree semantics.
+- **/proc and pseudo-filesystems:** procfs exports `/proc/sys` (kernel,
+  vm, fs and net sysctls with permission checks and `_sysctl`), and sysfs,
+  debugfs, tracefs and securityfs provide core CPU/class/network/tracing and
+  security trees; many per-PID files (status/stat/fd maps etc.), deep driver
+  trees and pidfd remain absent.  cgroupfs exists with partial controllers
+  and subtree semantics.
 - **Filesystems:** no ext3/ext4, exFAT, NTFS, F2FS, Btrfs, XFS, NFS, CIFS,
   FUSE, overlayfs or quota support. VFS path semantics are partial:
   `AT_FDCWD`/`AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH` for statx; no
@@ -147,19 +152,32 @@ compatibility layer.
   scoreboard, PRR, TLP, ECN negotiation/response, millisecond timestamps and a
   cubic/bic/reno/newreno/htcp congestion-control framework. BusyBox TLS does
   not validate certificates (intentional).
+- **Admin/security:** `syslog` console on/off/level and read/clear/size
+  actions; per-task `ioperm`/`iopl` with TSS I/O bitmap; `vhangup`;
+  `pivot_root`; `kexec_load` validation; `sysfs`/`bdflush`/`idle`/
+  `query_module`; `/proc/sys` and `_sysctl`; `perf_event_open` with
+  software/hardware events, sampling, groups, read_formats and mmap rings;
+  BPF map/program syscalls and eBPF socket-filter programs; seccomp strict and
+  stacked cBPF filters (with `prctl` integration); keyring graph, permissions,
+  timeouts and revocation; capability-aware VFS DAC/ownership checks and
+  recursive user-namespace UID/GID mapping plus UTS capability scoping; a
+  built-in capability LSM exposed through securityfs; and core sysfs, debugfs,
+  tracefs and securityfs trees. `VM86`, `VM86OLD` and `modify_ldt`
+  intentionally return `-ENOSYS` and are marked unsupported.
 - **IPC/events:** SysV shared memory lacks SHM_REMAP and full page-locking/
   huge-page semantics; POSIX timers use Linux's SIGEV_NONE/SIGEV_SIGNAL/
   SIGEV_THREAD_ID notifications (plain SIGEV_THREAD is userspace-emulated and
   rejected by the kernel as on Linux); mq_notify supports SIGEV_SIGNAL/NONE;
   AIO is synchronous (no independent worker loop) and limited to
-  PREAD/PWRITE/FSYNC/FDSYNC/NOOP; keyring linking and full permission
-  enforcement are minimal; futex PI lacks priority inheritance; inotify/
+  PREAD/PWRITE/FSYNC/FDSYNC/NOOP; keyring graph, permission, timeout and
+  revocation operations are implemented; futex PI lacks priority inheritance;
+  inotify/
   fanotify and some epoll/eventfd edge cases are partial. io_uring and memfd
   are absent.
-- **Namespaces/cgroups:** mount propagation/recursive bind, full
-  user-namespace map/capability scoping, CPU-share weighting, CPU
-  quota/cpuacct and full controller/notification semantics are incomplete;
-  see section 1.
+- **Namespaces/cgroups:** mount propagation/recursive bind, user-namespace
+  map/ownership edge cases beyond recursive range validation, CPU-share
+  weighting, CPU quota/cpuacct and full controller/notification semantics are
+  incomplete; see section 1.
 - **Architecture/SMP:** Linux 2.6.32 SMP existed in upstream, but Scepter is
   single-CPU only; all actual SMP/NUMA policy calls are excluded from this
   audit (Appendix A). There is no x86-64/x32, no HPET per-CPU or multi-CPU
@@ -260,10 +278,10 @@ Generated by intersecting `include/kernel/syscall.h` with the Linux 2.6.32
 333 preadv, 334 pwritev, 335 rt_tgsigqueueinfo, 336 perf_event_open
 ```
 
-## Appendix C — post-2.6.32 extensions implemented by Scepter (50)
+## Appendix C — post-2.6.32 extensions implemented by Scepter (52)
 
 These numbers do not exist in the Linux 2.6.32 `asm/unistd_32.h` baseline:
-they are optional newer ABI extensions in Scepter's header.  All 50 have
+they are optional newer ABI extensions in Scepter's header.  All 52 have
 effective handlers.  They include both Linux 3.x-era and later calls already
 implemented, including the complete time64 clock/timer/signal set used by
 musl.
@@ -271,7 +289,7 @@ musl.
 ```text
 337 recvmmsg, 338 fanotify_init, 339 fanotify_mark, 340 prlimit64, 341 name_to_handle_at, 342 open_by_handle_at
 343 clock_adjtime, 344 syncfs, 345 sendmmsg, 346 setns, 347 process_vm_readv, 348 process_vm_writev
-353 renameat2, 355 getrandom, 359 socket, 360 socketpair, 361 bind, 362 connect
+353 renameat2, 354 seccomp, 355 getrandom, 357 bpf, 359 socket, 360 socketpair, 361 bind, 362 connect
 363 listen, 364 accept4, 365 getsockopt, 366 setsockopt, 367 getsockname, 368 getpeername
 369 sendto, 370 sendmsg, 371 recvfrom, 372 recvmsg, 373 shutdown, 375 membarrier
 383 statx, 386 rseq, 403 clock_gettime64, 404 clock_settime64, 405 clock_adjtime64

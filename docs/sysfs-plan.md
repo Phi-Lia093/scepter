@@ -2,8 +2,14 @@
 
 **Status:** planning document (2027-01-02).  Companion to
 [driver-plan.md](driver-plan.md) and [procfs-plan.md](procfs-plan.md).  Scepter
-currently has **no sysfs and no kobject/device model**; this document defines
-the implementation plan and the Linux userspace contract to target.
+currently has a core static sysfs tree (CPU/class/net/TTY/mem/kernel/module/
+block/dev plus debugfs, tracefs and securityfs mounts), but no full
+kobject/device model; this document defines the complete implementation plan
+and Linux contract to target.
+
+**Implementation note:** the initial sysfs/debugfs/tracefs/securityfs trees
+were added with the admin/security pass; driver registration, hotplug uevents
+and the full object model remain targets of this plan.
 
 ## 1. Scope and definition of done
 

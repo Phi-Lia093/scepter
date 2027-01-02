@@ -22,6 +22,10 @@ void kmsg_putchar(char c);
 int kmsg_read(char *buf, int max);
 int kmsg_peek_all(char *buf, int max);
 void kmsg_clear(void);
+int kmsg_unread_bytes(void);
+int kmsg_buffer_size(void);
+extern int kmsg_console_level;
+void kmsg_console_set(int level);
 
 /** Return 1 when at least one complete line is buffered. */
 int kmsg_poll(void);

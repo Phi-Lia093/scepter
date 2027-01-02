@@ -62,6 +62,7 @@ typedef struct {
     uint32_t ldt;
     uint16_t trap;
     uint16_t iomap_base;
+    uint8_t  io_bitmap[8193];  /* 65536 I/O port bits + terminating 0xff */
 } __attribute__((packed)) tss_entry_t;
 
 /* Global TSS - esp0 is set via set_kernel_stack() */

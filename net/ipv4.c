@@ -157,8 +157,22 @@ static int ipv4_forward_enabled(void)
     return g_forward_setting;
 }
 
+static int g_forward_sysctl = -1;
+
+int net_ip_forward_get(void)
+{
+    if (g_forward_sysctl >= 0) return g_forward_sysctl;
+    return ipv4_forward_enabled();
+}
+
+void net_ip_forward_set(int on)
+{
+    g_forward_sysctl = on ? 1 : 0;
+}
+
 int net_ip_forward_enabled(void)
 {
+    if (g_forward_sysctl >= 0) return g_forward_sysctl;
     return ipv4_forward_enabled();
 }
 
