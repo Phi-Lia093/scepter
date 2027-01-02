@@ -326,12 +326,14 @@ static int signal_queue_info(task_struct_t *task, int sig,
     uint32_t queued = 0;
     extern list_head_t *task_list_head(void);
     list_head_t *tl = task_list_head(), *tp;
+    unsigned long tl_flags = tasklist_lock_irqsave();
     list_for_each(tp, tl) {
         task_struct_t *t = list_entry(tp, task_struct_t, task_list);
         if (t->pid == 0 || t->uid != task->uid) continue;
         list_head_t *qp;
         list_for_each(qp, &t->sigqueue) queued++;
     }
+    tasklist_unlock_irqrestore(tl_flags);
     uint32_t lim = task->rlimit_cur[RLIMIT_SIGPENDING];
     if (lim != RLIM_INFINITY && queued >= lim)
         return -EAGAIN;
@@ -452,20 +454,25 @@ int send_user_signal(uint32_t pid, int signum, int si_code)
 /**
  * send_signal_group - Send a signal to every member of a process group.
  */
+#define SIGNAL_TARGET_MAX 1024
+
 int send_signal_group(int pgid, int signum)
 {
-    int matched = 0;
-    list_head_t *pos;
-    list_head_t *tl = task_list_head();
+    uint32_t targets[SIGNAL_TARGET_MAX];
+    int n = 0, matched = 0;
+    unsigned long flags = tasklist_lock_irqsave();
+    list_head_t *pos, *tl = task_list_head();
     list_for_each(pos, tl) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
-        if (t->pid == 0)
+        if (t->pid == 0 || (int)t->pgid != pgid)
             continue;
-        if ((int)t->pgid != pgid)
-            continue;
-        send_user_signal(t->pid, signum, 0);
         matched = 1;
+        if (n < SIGNAL_TARGET_MAX)
+            targets[n++] = t->pid;
     }
+    tasklist_unlock_irqrestore(flags);
+    for (int i = 0; i < n; i++)
+        send_user_signal(targets[i], signum, 0);
     return matched;
 }
 
@@ -474,16 +481,21 @@ int send_signal_group(int pgid, int signum)
  */
 int send_signal_all(int signum)
 {
-    int matched = 0;
-    list_head_t *pos;
-    list_head_t *tl = task_list_head();
+    uint32_t targets[SIGNAL_TARGET_MAX];
+    int n = 0, matched = 0;
+    unsigned long flags = tasklist_lock_irqsave();
+    list_head_t *pos, *tl = task_list_head();
     list_for_each(pos, tl) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         if (t->pid == 0)
             continue;
-        send_user_signal(t->pid, signum, 0);
         matched = 1;
+        if (n < SIGNAL_TARGET_MAX)
+            targets[n++] = t->pid;
     }
+    tasklist_unlock_irqrestore(flags);
+    for (int i = 0; i < n; i++)
+        send_user_signal(targets[i], signum, 0);
     return matched;
 }
 
@@ -520,27 +532,38 @@ int sys_kill(int pid, int signum)
     if (signum < 1 || signum >= NSIG)
         return -EINVAL;
 
+    /* Snapshot the target pids under the tasklist lock; send only after
+     * dropping it (send_signal() looks up the task and wakes wait queues). */
+    uint32_t targets[SIGNAL_TARGET_MAX];
+    int n = 0;
+
     if (pid > 0) {
         task_struct_t *t = pidns_find_tgid(current->pid_ns, pid);
         if (!t)
             return -ESRCH;
         if (!kill_permitted(t, signum))
             return -EPERM;
-        int delivered = 0;
+        unsigned long flags = tasklist_lock_irqsave();
         list_head_t *kp, *kt = task_list_head();
         list_for_each(kp, kt) {
             task_struct_t *u = list_entry(kp, task_struct_t, task_list);
             if (u->pid == 0 || u->tgid != t->tgid ||
                 u->state == TASK_ZOMBIE)
                 continue;
-            if (send_user_signal(u->pid, signum, 0) >= 0)
-                delivered = 1;
+            if (n < SIGNAL_TARGET_MAX)
+                targets[n++] = u->pid;
         }
+        tasklist_unlock_irqrestore(flags);
+        int delivered = 0;
+        for (int i = 0; i < n; i++)
+            if (send_user_signal(targets[i], signum, 0) >= 0)
+                delivered = 1;
         return delivered ? 0 : -ESRCH;
     }
 
     if (pid == 0) {
-        int ok = 0;
+        int eperm = 0;
+        unsigned long flags = tasklist_lock_irqsave();
         list_head_t *pos, *tl = task_list_head();
         list_for_each(pos, tl) {
             task_struct_t *t = list_entry(pos, task_struct_t, task_list);
@@ -548,20 +571,20 @@ int sys_kill(int pid, int signum)
                 continue;
             if (pidns_nr_in(t, current->pid_ns) == 0)
                 continue;
-            if (!kill_permitted(t, signum))
-                return -EPERM;
-            send_user_signal(t->pid, signum, 0);
-            ok = 1;
+            if (!kill_permitted(t, signum)) { eperm = 1; break; }
+            if (n < SIGNAL_TARGET_MAX)
+                targets[n++] = t->pid;
         }
-        return ok ? 0 : -ESRCH;
+        tasklist_unlock_irqrestore(flags);
+        if (eperm)
+            return -EPERM;
+        for (int i = 0; i < n; i++)
+            send_user_signal(targets[i], signum, 0);
+        return n ? 0 : -ESRCH;
     }
 
     if (pid == -1) {
-        int ok = 0;
-        if (!task_capable(current, CAP_KILL)) {
-            /* Unprivileged kill(-1): only processes we may signal; if none
-             * of the others are permitted that is not an error. */
-        }
+        unsigned long flags = tasklist_lock_irqsave();
         list_head_t *pos, *tl = task_list_head();
         list_for_each(pos, tl) {
             task_struct_t *t = list_entry(pos, task_struct_t, task_list);
@@ -571,15 +594,19 @@ int sys_kill(int pid, int signum)
                 continue;
             if (!task_capable(current, CAP_KILL) && !kill_permitted(t, signum))
                 continue;
-            send_user_signal(t->pid, signum, 0);
-            ok = 1;
+            if (n < SIGNAL_TARGET_MAX)
+                targets[n++] = t->pid;
         }
-        return ok ? 0 : -ESRCH;
+        tasklist_unlock_irqrestore(flags);
+        for (int i = 0; i < n; i++)
+            send_user_signal(targets[i], signum, 0);
+        return n ? 0 : -ESRCH;
     }
 
     /* pid < -1: process group -pid */
     {
-        int ok = 0;
+        int eperm = 0;
+        unsigned long flags = tasklist_lock_irqsave();
         list_head_t *pos, *tl = task_list_head();
         list_for_each(pos, tl) {
             task_struct_t *t = list_entry(pos, task_struct_t, task_list);
@@ -587,12 +614,16 @@ int sys_kill(int pid, int signum)
                 continue;
             if (pidns_nr_in(t, current->pid_ns) == 0)
                 continue;
-            if (!kill_permitted(t, signum))
-                return -EPERM;
-            send_user_signal(t->pid, signum, 0);
-            ok = 1;
+            if (!kill_permitted(t, signum)) { eperm = 1; break; }
+            if (n < SIGNAL_TARGET_MAX)
+                targets[n++] = t->pid;
         }
-        return ok ? 0 : -ESRCH;
+        tasklist_unlock_irqrestore(flags);
+        if (eperm)
+            return -EPERM;
+        for (int i = 0; i < n; i++)
+            send_user_signal(targets[i], signum, 0);
+        return n ? 0 : -ESRCH;
     }
 }
 

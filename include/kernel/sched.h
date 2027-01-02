@@ -512,6 +512,11 @@ void wake_up(wait_queue_head_t *wq);
 void sched_wake_task(task_struct_t *task);
 void sched_block_current(void);
 
+/* P3.2 raw task-list walk helpers (same lock as sched_lock for now; do not
+ * call lookup/send/schedule helpers while holding it). */
+unsigned long tasklist_lock_irqsave(void);
+void tasklist_unlock_irqrestore(unsigned long flags);
+
 /* =========================================================================
  * Context Switching (implemented in context.s)
  * ========================================================================= */

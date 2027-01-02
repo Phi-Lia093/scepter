@@ -216,13 +216,18 @@ task_struct_t *pidns_find_tgid(uint32_t ns, int pid)
         return NULL;
     }
     list_head_t *pos, *tl = task_list_head();
+    task_struct_t *found = NULL;
+    unsigned long flags = tasklist_lock_irqsave();
     list_for_each(pos, tl) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         if (t->pid != 0 && t->pid == t->tgid &&
-            pidns_tgid_in(t, ns) == (uint32_t)pid)
-            return t;
+            pidns_tgid_in(t, ns) == (uint32_t)pid) {
+            found = t;
+            break;
+        }
     }
-    return NULL;
+    tasklist_unlock_irqrestore(flags);
+    return found;
 }
 
 task_struct_t *pidns_find_tid(uint32_t ns, int tid)
@@ -231,12 +236,17 @@ task_struct_t *pidns_find_tid(uint32_t ns, int tid)
     uint32_t root = pidns_root_id();
     if (ns == root) return find_task_by_pid((uint32_t)tid);
     list_head_t *pos, *tl = task_list_head();
+    task_struct_t *found = NULL;
+    unsigned long flags = tasklist_lock_irqsave();
     list_for_each(pos, tl) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
-        if (t->pid != 0 && pidns_nr_in(t, ns) == (uint32_t)tid)
-            return t;
+        if (t->pid != 0 && pidns_nr_in(t, ns) == (uint32_t)tid) {
+            found = t;
+            break;
+        }
     }
-    return NULL;
+    tasklist_unlock_irqrestore(flags);
+    return found;
 }
 
 

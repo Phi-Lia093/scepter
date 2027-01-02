@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <sys/mount.h>
 #include <sys/select.h>
+#include <sys/time.h>
 #include <sys/reboot.h>
 #include <sys/syscall.h>
 #include <fcntl.h>
@@ -138,6 +139,52 @@ int main(void)
         }
         if (!wait_status(p, 3))
             failures++;
+    }
+
+    /* ITIMER_REAL expiry is collected in timer_tick() under the tasklist
+     * lock and delivered after dropping it; child handles 2 SIGALRMs. */
+    signal(SIGALRM, on_usr1);
+    for (int round = 0; round < 3; round++) {
+        pid_t p = fork();
+        if (p == 0) {
+            sig_seen = 0;
+            struct itimerval it;
+            memset(&it, 0, sizeof(it));
+            it.it_value.tv_usec = 5000;
+            it.it_interval.tv_usec = 2000;
+            if (setitimer(ITIMER_REAL, &it, NULL) != 0)
+                _exit(99);
+            while (sig_seen < 2)
+                pause();
+            memset(&it, 0, sizeof(it));
+            setitimer(ITIMER_REAL, &it, NULL);
+            _exit(0);
+        }
+        if (!wait_status(p, 0))
+            failures++;
+    }
+
+    /* kill(0) / process-group snapshot path: parent + 4 children receive
+     * SIGUSR1; verifies task-list snapshotting and group delivery. */
+    for (int round = 0; round < 3; round++) {
+        pid_t kids[4];
+        for (int i = 0; i < 4; i++) {
+            pid_t p = fork();
+            if (p == 0) {
+                sig_seen = 0;
+                while (sig_seen < 1)
+                    pause();
+                _exit(1);
+            }
+            kids[i] = p;
+        }
+        usleep(20000);
+        sig_seen = 0;
+        if (kill(0, SIGUSR1) != 0)
+            failures++;
+        for (int i = 0; i < 4; i++)
+            if (kids[i] <= 0 || !wait_status(kids[i], 1))
+                failures++;
     }
 
     /* select(0) timer waits and longer nanosleeps. */

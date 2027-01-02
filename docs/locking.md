@@ -135,8 +135,11 @@ tasklist/scheduler lock (`sched_lock`, `LOCK_CLASS_SCHED=118`) covering
 `switch_to()` and before freeing reaped tasks.  `LOCK_CLASS_MUTEX=116` is the
 mutex internal wait lock.  Implemented class IDs currently are:
 WAIT=115, MUTEX=116, SCHED=118, PRINTK=119, KMSG=120, SLAB=75, DMA=76,
-BUDDY=80, HIGHMEM=90, RESOURCE=100.  P3.2+ fills the remaining canonical
-classes and updates this table.
+BUDDY=80, HIGHMEM=90, RESOURCE=100.  P3.2 uses `tasklist_lock_irqsave()` /
+`tasklist_unlock_irqrestore()` (the same lock as `sched_lock` for now) for raw
+task-list readers; timer-tick signal delivery and `sys_kill`/group sends
+snapshot target pids under that lock and send signals only after dropping it.
+P3.3+ fills the remaining canonical classes and updates this table.
 
 * `arch/ia32/include/arch/atomic.h`: `atomic_t`, `atomic64_t` only when
   needed, `arch_atomic_*`, `cmpxchg`, `xchg`, `fetch_add/sub`,

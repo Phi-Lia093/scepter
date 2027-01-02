@@ -25,7 +25,7 @@ last verified mode (UP, non-preemptible) until its own gate says otherwise.
 | P0 | baseline, config scaffolding (`ARCH`, `CONFIG_*`, `QEMU_SMP`/`MACHINE`), P0 test | **done** | `d5b3fb8` | `bash tools/test_p0.sh` (+ `P0_MATRIX=1`) |
 | P1 | mechanical `/arch/ia32` split (no behaviour change) | **done** | `ba91784` | `bash tools/test_p1.sh` (+ `P1_MATRIX=1`) |
 | P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | **done** | `f38f1a6` | `bash tools/test_p2.sh` (+ `P2_MATRIX=1 P2_DEBUG_MATRIX=1`) |
-| P3 | lock coverage under UP non-preemptible | **in progress (P3.1 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
+| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.2 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
 | P4 | UP preemption (voluntary then tick) | pending | | |
 | P5 | per-CPU model, still CPU0 online | pending | | |
 | P6 | AP trampoline/INIT-SIPI, parked APs, IPIs/TLB shootdown | pending | | |
@@ -303,6 +303,70 @@ checks)**.
   image SHA-256 `3cc7a40e9577f4ac81142ec272f603b3b2de9aa9cb93ec4b504fc7c2e0a6f95d`,
   stress init SHA-256 `8ed3a66597d994eb19521bc48dc812dd5a5e6f85dea3b7c5340b6627661d2121`
   (`build/p3-baseline.txt`; logs `build/p3-*`).
+
+### P3.2 — timer tick/accounting + task-list reader snapshots (done)
+
+Delivered in the P3.2 commit:
+
+* **Timer tick/accounting under lock:** `timer_tick()` now scans the task list,
+  ages READY tasks and decrements ITIMER_REAL/VIRTUAL/PROF counters under
+  `sched_lock`; expired timer signals are collected into a bounded local
+  array and sent only after dropping the lock (send_signal looks up the task
+  and wakes wait queues).  `sched_tick()` holds `sched_lock` across vruntime/
+  slice/accounting and `sched_update_min_vruntime()` (its only caller).
+* **Raw task-list walk helpers:** `tasklist_lock_irqsave()` /
+  `tasklist_unlock_irqrestore()` expose the tasklist/scheduler lock for raw
+  readers (same lock as `sched_lock` for now; no lookup/send/schedule while
+  held; P5 splits domains).  `find_task_by_pid()`/add/remove/pid stay as in
+  P3.1.
+* **Signal/task-list snapshots:** `signal_queue_info()` counts queued signals
+  under the tasklist lock; `send_signal_group()`/`send_signal_all()` and all
+  `sys_kill()` branches snapshot matching target pids under the lock and call
+  `send_user_signal()` only after dropping it.  `sys_kill` preserves
+  EPERM/ESRCH and pid=0/-1/<-1/tgid selection semantics (targets capped at
+  1024 per call; see deferred note).  `pidns_find_tgid()`/`pidns_find_tid()`
+  non-root scans take the tasklist lock.
+* **Stress additions:** `tests/user/p3_stress.c` now also runs 3
+  `setitimer(ITIMER_REAL)` children (5 ms first expiry, 2 ms repeat, 2
+  SIGALRM handler wakeups each) and 3 `kill(0, SIGUSR1)` rounds targeting
+  parent + 4 children (20 ms settle, each child pauses until the group
+  signal).  It still runs the P3.1 fork/exit/usleep/wait/pipe/pause/select
+  phases and prints `P3STRESS PASS (0 failures)`.
+
+### P3.2 verification record
+
+Run: `P3_MATRIX=1 P3_DEBUG_MATRIX=1 bash tools/test_p3.sh` — **PASS (9
+checks)**.
+
+* Default stress boot: `P3STRESS PASS (0 failures)` incl. ITIMER_REAL and
+  kill(0) phases; no lockdep/atomic/panic markers.
+* DEBUG_LOCKS stress boot: `P3STRESS PASS (0 failures)`,
+  `[LOCKDEP] order selftest PASS (violations=1)`; no lock-order/identity/IRQ
+  or `[ATOMIC]` warnings during timer-signal collection, group kill,
+  wait/sleep and scheduler locking.
+* Default and DEBUG_LOCKS model matrices: all five models PASS, no lock
+  warnings.
+* Kernel SHA-256 `19ec69823cebdbcb49b5148d3d73a37686ab6a2e1fd56977445922b33e84ff57`,
+  image SHA-256 `3503f7bbd686c25a2a11f5c873cecfd3017a3ec9d55773579c8663e56f5a68ab`,
+  stress init SHA-256 `a0649c60fe9a900f9a8cdd109028895aa9eee17ad2e8e1bec6b3cd01e251d9a0`
+  (`build/p3-baseline.txt`; logs `build/p3-*`).
+
+### P3.2 deviations / remaining P3 work
+
+* `send_signal_info()` and signal delivery still mutate/read
+  `pending`/`sigqueue`/`sighand` without a per-task signal lock; a signal
+  lock and pending-queue refcount/wake protocol is P3.3.  Snapshot target
+  arrays are capped at 1024 pids (additional tasks beyond the cap are not
+  signalled by one call; to be replaced by refcounted task lists in P3.3/P5).
+* `timer_tick()` still calls subsystem tick hooks (`serial_tty_tick`,
+  `acpi_tick`, `futex_timeout_tick`, `posix_timer_tick`, `net_timer_tick`,
+  `perf_timer_tick`, `vfs_poll_wakeup`) outside its lock; their state locks
+  are part of P3.3+.
+* Exit/reap handshake, `process.c`/signal-delivery `task_list_head()` raw
+  readers, `cgroup`/`futex`/`sysvipc`/`posix_timer`/`syscall` iterations and
+  `pidns_table` state remain for P3.3.
+* MM/VMA/pagecache/swap, VFS/files/pipe/events/block, IPC/AIO/net/futex/PI/
+  ptrace and remaining drivers/console/panic are still pending (P3.4+).
 
 ### P3.1 deviations / remaining P3 work
 

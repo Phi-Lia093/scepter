@@ -596,6 +596,20 @@ list_head_t *task_list_head(void)
     return &task_list;
 }
 
+/* P3.2: raw task-list readers take this around their walk.  It is the same
+ * lock as sched_lock for now (class 118); callers must not call
+ * find_task_by_pid()/sched helpers while holding it.  P5 splits tasklist/pid
+ * from per-CPU rq locks. */
+unsigned long tasklist_lock_irqsave(void)
+{
+    return spin_lock_irqsave(&sched_lock);
+}
+
+void tasklist_unlock_irqrestore(unsigned long flags)
+{
+    spin_unlock_irqrestore(&sched_lock, flags);
+}
+
 /* ============================================================================
  * timer_tick - Per-tick housekeeping, called from the PIT interrupt.
  *
@@ -606,9 +620,16 @@ list_head_t *task_list_head(void)
  * Safe from interrupt context: single-CPU, interrupts disabled while the
  * task list is walked (schedule() also runs inside the timer ISR).
  * ============================================================================ */
+#define TIMER_SIG_MAX 32
+
 void timer_tick(int in_user)
 {
     list_head_t *pos;
+    struct timer_sig {
+        uint32_t pid;
+        int signum;
+    } tsig[TIMER_SIG_MAX];
+    int ntsig = 0;
 
     /* Poll COM1 for /dev/ttyS0 input and wake serial-console readers. */
     serial_tty_tick();
@@ -623,13 +644,15 @@ void timer_tick(int in_user)
      * timed waits can observe expiry and signals promptly. */
     { extern void futex_timeout_tick(void); futex_timeout_tick(); }
 
-    /* ITIMER_REAL: counts for every task, every tick. */
+    /* Sample the task list, accounting fields and timer counters under the
+     * tasklist/scheduler lock.  Signal delivery is deferred until the lock is
+     * dropped: send_signal() looks up the task (takes sched_lock) and wakes
+     * wait queues (WAIT -> SCHED), which must never nest inside this walk. */
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
     list_for_each(pos, &task_list) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
 
-        /* Aging: a READY task that is not running accumulates wait time.
-         * pick_next_task() turns this into a temporary priority boost so a
-         * low-priority task can never starve completely. */
+        /* Aging: a READY task that is not running accumulates wait time. */
         if (t != current && t->state == TASK_READY && t->wait_ticks < 100000u &&
             !cgroup_task_frozen(t) && cgroup_task_cpus_allowed(t))
             t->wait_ticks++;
@@ -637,36 +660,52 @@ void timer_tick(int in_user)
         if (t->itimer_remaining > 0) {
             t->itimer_remaining--;
             if (t->itimer_remaining == 0) {
-                extern int send_signal(uint32_t pid, int signum);
-                send_signal(t->pid, SIGALRM);
+                if (ntsig < TIMER_SIG_MAX) {
+                    tsig[ntsig].pid = t->pid;
+                    tsig[ntsig].signum = SIGALRM;
+                    ntsig++;
+                }
                 if (t->itimer_interval > 0)
                     t->itimer_remaining = t->itimer_interval;
             }
         }
     }
 
-    /* ITIMER_VIRTUAL / ITIMER_PROF: only the running task accumulates
-     * CPU time, and only while it is actually executing. */
-    if (!current || current->pid == 0)
-        return;
-
-    if (in_user) {
-        if (current->vtimer_remaining > 0) {
-            current->vtimer_remaining--;
-            if (current->vtimer_remaining == 0) {
-                send_signal(current->pid, SIGVTALRM);
-                if (current->vtimer_interval > 0)
-                    current->vtimer_remaining = current->vtimer_interval;
+    /* ITIMER_VIRTUAL / ITIMER_PROF: only the running task accumulates. */
+    task_struct_t *cur = current;
+    if (cur && cur->pid != 0) {
+        if (in_user) {
+            if (cur->vtimer_remaining > 0) {
+                cur->vtimer_remaining--;
+                if (cur->vtimer_remaining == 0) {
+                    if (ntsig < TIMER_SIG_MAX) {
+                        tsig[ntsig].pid = cur->pid;
+                        tsig[ntsig].signum = SIGVTALRM;
+                        ntsig++;
+                    }
+                    if (cur->vtimer_interval > 0)
+                        cur->vtimer_remaining = cur->vtimer_interval;
+                }
+            }
+        }
+        if (cur->ptimer_remaining > 0) {
+            cur->ptimer_remaining--;
+            if (cur->ptimer_remaining == 0) {
+                if (ntsig < TIMER_SIG_MAX) {
+                    tsig[ntsig].pid = cur->pid;
+                    tsig[ntsig].signum = SIGPROF;
+                    ntsig++;
+                }
+                if (cur->ptimer_interval > 0)
+                    cur->ptimer_remaining = cur->ptimer_interval;
             }
         }
     }
-    if (current->ptimer_remaining > 0) {
-        current->ptimer_remaining--;
-        if (current->ptimer_remaining == 0) {
-            send_signal(current->pid, SIGPROF);
-            if (current->ptimer_interval > 0)
-                current->ptimer_remaining = current->ptimer_interval;
-        }
+    spin_unlock_irqrestore(&sched_lock, flags);
+
+    for (int i = 0; i < ntsig; i++) {
+        extern int send_signal(uint32_t pid, int signum);
+        send_signal(tsig[i].pid, tsig[i].signum);
     }
 }
 
@@ -853,8 +892,12 @@ static void sched_update_min_vruntime(void)
 
 void sched_tick(void)
 {
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
     task_struct_t *t = current;
-    if (!t || t->pid == 0 || t->state != TASK_RUNNING) return;
+    if (!t || t->pid == 0 || t->state != TASK_RUNNING) {
+        spin_unlock_irqrestore(&sched_lock, flags);
+        return;
+    }
     if (sched_is_rt(t)) {
         if (t->sched_slice_left) t->sched_slice_left--;
     } else {
@@ -864,6 +907,7 @@ void sched_tick(void)
         if (t->sched_slice_left) t->sched_slice_left--;
     }
     sched_update_min_vruntime();
+    spin_unlock_irqrestore(&sched_lock, flags);
 }
 
 void sched_pi_set_boost(task_struct_t *t, int policy, int rtprio, int nice)
