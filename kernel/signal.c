@@ -528,7 +528,7 @@ static int send_signal_info_locked(uint32_t pid, int signum,
 
     if (signum == SIGCONT) {
         if (task->state == TASK_STOPPED) {
-            task->state = TASK_READY;
+            sched_set_state(task, TASK_READY);
             task->stop_sig = 0;
             task->stop_reported = 0;
             task->continued = 1;
@@ -544,7 +544,7 @@ static int send_signal_info_locked(uint32_t pid, int signum,
     }
 
     if (task->state == TASK_STOPPED && sig_default_terminates(signum)) {
-        task->state = TASK_READY;
+        sched_set_state(task, TASK_READY);
         task->stop_sig = 0;
         task->stop_reported = 0;
     }
@@ -1279,7 +1279,7 @@ restart_scan:
             if (sig_default_stops(sig)) {
                 /* Stop the task.  It resumes (here) when SIGCONT arrives. */
                 sflags = signal_lock_irqsave();
-                task->state = TASK_STOPPED;
+                sched_set_state(task, TASK_STOPPED);
                 task->stop_sig = sig;
                 task->stop_reported = 0;
                 task->continued = 0;

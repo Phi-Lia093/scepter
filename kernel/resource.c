@@ -8,6 +8,8 @@
 
 #include "kernel/resource.h"
 #include "cpu.h"
+#include "kernel/spinlock.h"
+#include "kernel/lockdep.h"
 #include "lib/printk.h"
 #include <stddef.h>
 
@@ -16,6 +18,7 @@
 
 static const char *irq_owner[ISA_IRQ_COUNT];
 static const char *dma_owner[ISA_DMA_COUNT];
+static spinlock_t resource_lock = SPINLOCK_INITIALIZER("resource", LOCK_CLASS_RESOURCE);
 
 void resource_init(void)
 {
@@ -34,15 +37,15 @@ int resource_claim_irq(int irq, const char *name)
 {
     if (irq < 0 || irq >= ISA_IRQ_COUNT)
         return -1;
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&resource_lock);
     if (irq_owner[irq] && irq_owner[irq] != name) {
         printk("[RES] IRQ %d already claimed by %s (requested by %s)\n",
                irq, irq_owner[irq], name ? name : "?");
-        irq_restore(flags);
+        spin_unlock_irqrestore(&resource_lock, flags);
         return -1;
     }
     irq_owner[irq] = name ? name : "unknown";
-    irq_restore(flags);
+    spin_unlock_irqrestore(&resource_lock, flags);
     return 0;
 }
 
@@ -50,29 +53,32 @@ void resource_release_irq(int irq)
 {
     if (irq < 0 || irq >= ISA_IRQ_COUNT)
         return;
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&resource_lock);
     irq_owner[irq] = NULL;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&resource_lock, flags);
 }
 
 const char *resource_irq_owner(int irq)
 {
     if (irq < 0 || irq >= ISA_IRQ_COUNT)
         return NULL;
-    return irq_owner[irq];
+    unsigned long flags = spin_lock_irqsave(&resource_lock);
+    const char *owner = irq_owner[irq];
+    spin_unlock_irqrestore(&resource_lock, flags);
+    return owner;
 }
 
 int resource_alloc_irq(const char *name)
 {
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&resource_lock);
     for (int irq = 0; irq < ISA_IRQ_COUNT; irq++) {
         if (!irq_owner[irq]) {
             irq_owner[irq] = name ? name : "unknown";
-            irq_restore(flags);
+            spin_unlock_irqrestore(&resource_lock, flags);
             return irq;
         }
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&resource_lock, flags);
     return -1;
 }
 
@@ -80,15 +86,15 @@ int resource_claim_dma(int channel, const char *name)
 {
     if (channel < 0 || channel >= ISA_DMA_COUNT)
         return -1;
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&resource_lock);
     if (dma_owner[channel] && dma_owner[channel] != name) {
         printk("[RES] DMA channel %d already claimed by %s (requested by %s)\n",
                channel, dma_owner[channel], name ? name : "?");
-        irq_restore(flags);
+        spin_unlock_irqrestore(&resource_lock, flags);
         return -1;
     }
     dma_owner[channel] = name ? name : "unknown";
-    irq_restore(flags);
+    spin_unlock_irqrestore(&resource_lock, flags);
     return 0;
 }
 
@@ -98,30 +104,33 @@ void resource_release_dma(int channel)
         return;
     if (channel == 0 || channel == 4)
         return;     /* permanently reserved */
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&resource_lock);
     dma_owner[channel] = NULL;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&resource_lock, flags);
 }
 
 const char *resource_dma_owner(int channel)
 {
     if (channel < 0 || channel >= ISA_DMA_COUNT)
         return NULL;
-    return dma_owner[channel];
+    unsigned long flags = spin_lock_irqsave(&resource_lock);
+    const char *owner = dma_owner[channel];
+    spin_unlock_irqrestore(&resource_lock, flags);
+    return owner;
 }
 
 int resource_alloc_dma(const char *name)
 {
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&resource_lock);
     for (int ch = 1; ch < ISA_DMA_COUNT; ch++) {
         if (ch == 4)
             continue;
         if (!dma_owner[ch]) {
             dma_owner[ch] = name ? name : "unknown";
-            irq_restore(flags);
+            spin_unlock_irqrestore(&resource_lock, flags);
             return ch;
         }
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&resource_lock, flags);
     return -1;
 }

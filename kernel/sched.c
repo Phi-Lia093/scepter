@@ -785,6 +785,31 @@ void sched_block_current(void)
     spin_unlock_irqrestore(&sched_lock, flags);
 }
 
+void sched_set_state(task_struct_t *task, task_state_t state)
+{
+    if (!task) return;
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
+    task->state = state;
+    spin_unlock_irqrestore(&sched_lock, flags);
+}
+
+void sched_mark_zombie(task_struct_t *task, int thread_reap)
+{
+    if (!task) return;
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
+    task->state = TASK_ZOMBIE;
+    task->thread_reap = thread_reap;
+    spin_unlock_irqrestore(&sched_lock, flags);
+}
+
+void sched_set_exit_code(task_struct_t *task, int exit_code)
+{
+    if (!task) return;
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
+    task->exit_code = exit_code;
+    spin_unlock_irqrestore(&sched_lock, flags);
+}
+
 void wake_up(wait_queue_head_t *wq)
 {
     list_head_t *pos, *tmp;

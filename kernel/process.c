@@ -94,20 +94,30 @@ static void do_exit_common(int status, int group)
     /* exit_group (and fatal-signal/exception teardown) terminates every
      * thread in the group.  sys_exit() passes group=0 for thread-only exit. */
     if (group && task->tgid) {
+        task_struct_t *group_tasks[256];
+        int ngroup = 0;
+        unsigned long gl_flags = tasklist_lock_irqsave();
         list_head_t *gp, *gt;
         list_for_each_safe(gp, gt, task_list_head()) {
             task_struct_t *t = list_entry(gp, task_struct_t, task_list);
             if (t == task || t->pid == 0 || t->tgid != task->tgid)
                 continue;
-            t->exit_code = task->exit_code;
+            if (ngroup < 256)
+                group_tasks[ngroup++] = t;
+        }
+        tasklist_unlock_irqrestore(gl_flags);
+        /* Walk a snapshot: robust-list/user-copy and the state helpers run
+         * outside the tasklist lock (the helper takes sched_lock briefly). */
+        for (int gi = 0; gi < ngroup; gi++) {
+            task_struct_t *t = group_tasks[gi];
+            sched_set_exit_code(t, task->exit_code);
             robust_list_walk(t);
             if (t->cleartid) {
                 uint32_t z = 0;
                 (void)copy_to_user((void *)t->cleartid, &z, sizeof(z));
                 t->cleartid = 0;
             }
-            t->state = TASK_ZOMBIE;
-            t->thread_reap = 1;
+            sched_mark_zombie(t, 1);
         }
         wake_up(&timer_wq);
     }
@@ -191,10 +201,10 @@ static void do_exit_common(int status, int group)
         task_struct_t *vp = task->vfork_parent;
         task->vfork_parent = NULL;
         vp->vfork_done = 1;
-        if (vp->state == TASK_BLOCKED) vp->state = TASK_READY;
+        if (vp->state == TASK_BLOCKED) sched_set_state(vp, TASK_READY);
     }
-    task->state = TASK_ZOMBIE;
-    task->thread_reap = (task->pid != task->tgid || task->exit_signal == 0) ? 1 : 0;
+    sched_mark_zombie(task,
+        (task->pid != task->tgid || task->exit_signal == 0) ? 1 : 0);
     if (is_leader && task->exit_signal == 0) {
         if (task->sibling.next && task->sibling.next != &task->sibling)
             list_del(&task->sibling);
@@ -1599,13 +1609,21 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
      * torn down; the scheduler zombie sweep frees their task/kernel stacks.
      */
     if (task->tgid) {
+        task_struct_t *group_tasks[256];
+        int ngroup = 0;
+        unsigned long gl_flags = tasklist_lock_irqsave();
         list_head_t *ep, *et;
         list_for_each_safe(ep, et, task_list_head()) {
             task_struct_t *t = list_entry(ep, task_struct_t, task_list);
             if (t == task || t->pid == 0 || t->tgid != task->tgid)
                 continue;
-            t->state = TASK_ZOMBIE;
-            t->thread_reap = 1;
+            if (ngroup < 256)
+                group_tasks[ngroup++] = t;
+        }
+        tasklist_unlock_irqrestore(gl_flags);
+        for (int gi = 0; gi < ngroup; gi++) {
+            task_struct_t *t = group_tasks[gi];
+            sched_mark_zombie(t, 1);
             robust_list_walk(t);
             if (t->cleartid) {
                 uint32_t z = 0;

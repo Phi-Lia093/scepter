@@ -511,6 +511,9 @@ void wake_up(wait_queue_head_t *wq);
 /* P3.1 scheduler hooks used by the lock-safe waitqueue protocol. */
 void sched_wake_task(task_struct_t *task);
 void sched_block_current(void);
+void sched_set_state(task_struct_t *task, task_state_t state);
+void sched_mark_zombie(task_struct_t *task, int thread_reap);
+void sched_set_exit_code(task_struct_t *task, int exit_code);
 
 /* P3.2 raw task-list walk helpers (same lock as sched_lock for now; do not
  * call lookup/send/schedule helpers while holding it). */

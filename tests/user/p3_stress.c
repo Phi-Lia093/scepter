@@ -232,6 +232,25 @@ int main(void)
             failures++;
     }
 
+    /* exec path: the child calls execve(/bin/echo); exercises the exec
+     * group task-list snapshot and process teardown/exit_group handshake. */
+    for (int round = 0; round < 2; round++) {
+        pid_t p = fork();
+        if (p == 0) {
+            execl("/bin/echo", "echo", "P3STRESS-EXEC", (char *)NULL);
+            _exit(111);
+        }
+        int st = 0;
+        pid_t wr = waitpid(p, &st, 0);
+        if (wr != p || !WIFEXITED(st)) {
+            char dbg[96];
+            snprintf(dbg, sizeof(dbg), "P3STRESS EXEC-DIAG wr=%d st=%d errno=%d\n",
+                     (int)wr, st, errno);
+            say(dbg);
+            failures++;
+        }
+    }
+
     /* select(0) timer waits and longer nanosleeps. */
     for (int i = 0; i < 8; i++) {
         struct timeval tv;

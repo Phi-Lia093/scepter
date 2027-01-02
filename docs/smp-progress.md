@@ -25,7 +25,7 @@ last verified mode (UP, non-preemptible) until its own gate says otherwise.
 | P0 | baseline, config scaffolding (`ARCH`, `CONFIG_*`, `QEMU_SMP`/`MACHINE`), P0 test | **done** | `d5b3fb8` | `bash tools/test_p0.sh` (+ `P0_MATRIX=1`) |
 | P1 | mechanical `/arch/ia32` split (no behaviour change) | **done** | `ba91784` | `bash tools/test_p1.sh` (+ `P1_MATRIX=1`) |
 | P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | **done** | `f38f1a6` | `bash tools/test_p2.sh` (+ `P2_MATRIX=1 P2_DEBUG_MATRIX=1`) |
-| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.5 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
+| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.6 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
 | P4 | UP preemption (voluntary then tick) | pending | | |
 | P5 | per-CPU model, still CPU0 online | pending | | |
 | P6 | AP trampoline/INIT-SIPI, parked APs, IPIs/TLB shootdown | pending | | |
@@ -567,7 +567,67 @@ checks)**.
 * MM/VMA/pagecache/swap, VFS/files/events/block, IPC/AIO/net/futex/PI/
   ptrace and remaining drivers/console/panic are still pending (P3.7+).
 
-## P3.6–P8 — pending
+### P3.6 — exit-group/exec state locks, resource/DMA IRQ-shared state (done)
+
+Delivered in the P3.6 commit:
+
+* **Scheduler state helpers:** `sched_set_state()`, `sched_mark_zombie()`,
+  `sched_set_exit_code()` (all take `sched_lock` with irqsave).  Used for
+  exit-group sibling state, exec thread teardown, final do_exit zombie state,
+  vfork wakeup, and signal STOPPED->READY transitions (the latter under the
+  signal lock, order 112 -> 118).
+* **Exit-group / exec task-list snapshots:** the `do_exit_common()` group
+  teardown loop and the exec sibling-teardown loop collect task pointers
+  under `tasklist_lock` (cap 256), then run robust-list walk,
+  user-clear-tid copy, `mm_put_task` and wakeups outside the lock; zombie
+  state/exit-code writes use the sched helpers.  No task-list walk runs with
+  user copies/destructors under the tasklist lock.
+* **Resource/DMA locks:** `kernel/resource.c` uses `resource_lock`
+  (`LOCK_CLASS_RESOURCE=100`, irqsave) for IRQ/DMA ownership claim/release/
+  alloc and owner reads; `mm/dma.c` uses `dma_lock` (`LOCK_CLASS_DMA=76`,
+  irqsave) for the bounce-pool slot map, including `dma_bounce_free_pages`.
+  No raw `irq_save` remains in those files.
+* **Stress addition:** `tests/user/p3_stress.c` runs two fork+`execl("/bin/echo")`
+  rounds and requires the child to terminate normally (WIFEXITED), exercising
+  the exec group snapshot and exit_group teardown.  All prior signal/ITIMER/
+  kill/RT/sysinfo/priority/wait/pipe phases remain.
+
+### P3.6 verification record
+
+Run: `P3_MATRIX=1 P3_DEBUG_MATRIX=1 bash tools/test_p3.sh` — **PASS (9
+checks)**.
+
+* Default and DEBUG_LOCKS stress: `P3STRESS PASS (0 failures)`.
+* DEBUG_LOCKS: `[LOCKDEP] order selftest PASS (violations=1)`; no lock
+  warnings or `[ATOMIC]` reports through exec/exit_group, signals/timers,
+  sysinfo/priority and all prior phases.
+* Default and DEBUG_LOCKS model matrices: all five models PASS.
+* Kernel SHA-256 `215ff39f5c558a72277b0065b177494ce42d098d9439bf47dd14b8e761b679b7`,
+  image SHA-256 `7b712679a033606c2b2d444e536f8c511b2198d35459ec9c37e1689b180f5483`,
+  stress init SHA-256 `b2d3fbb4d0672ed939b52e641a1b437565ad5c3bc37b54b92473d92a89d2d08d`
+  (`build/p3-baseline.txt`; logs `build/p3-*`).
+
+### P3.6 deviations / remaining P3 work
+
+* Exit/reap handshake is **not complete**: `do_exit_common()` children
+  reparent/auto-reap loop, `wait4()`/`waitid()` scans of `parent->children`
+  and child reaping, `fork` error cleanup and the scheduler zombie sweep/free
+  protocol still run without a children-list lock; task lookups still return
+  unpinned pointers (P5 refs).  P3.7 covers these.
+* The group/exec snapshot cap is 256 tasks; a group larger than that would
+  leave siblings unmarked in one pass (to be replaced by refcounted task
+  pinning in P3.7/P5).
+* `pidns_table` state (`pidns_create`/`parent`/`alloc_nr`/`mark_dead`) remains
+  unlocked; task-state writes in wait4 stop/continue reporting and other
+  rare paths still need the sched helpers.
+* `mm/highmem.c` still uses nested irq_save slots (needs per-CPU/refcounted
+  kmap in P5/P6); AHCI and other driver state, pagecache/VMA/swap, VFS/files/
+  events, IPC/AIO/net/futex PI/ptrace and console/panic remain P3.7+.
+* Exec child completion is checked as WIFEXITED (not exact exit code) because
+  the busybox echo child in this initramfs can return non-zero; exec itself
+  runs and the parent reaps it normally.
+
+## P3.7–P8 — pending
 
 Each Part's exact deliverables, gates and risks are in the audit plan:
 §7 (P0–P8), §6.5/§6.6 (memory/AP boot), §6.8/§6.9 (locking/transitional

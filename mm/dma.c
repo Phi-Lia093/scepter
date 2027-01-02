@@ -20,6 +20,8 @@
 #include "lib/printk.h"
 #include "lib/string.h"
 #include "cpu.h"
+#include "kernel/spinlock.h"
+#include "kernel/lockdep.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -30,6 +32,7 @@ static uint8_t *dma_pool;
 static uint8_t  dma_slot_used[DMA_BOUNCE_PAGES];
 static uint8_t  dma_slot_run[DMA_BOUNCE_PAGES]; /* run length at start slot */
 static uint32_t dma_pool_phys;
+static spinlock_t dma_lock = SPINLOCK_INITIALIZER("dma", LOCK_CLASS_DMA);
 
 void dma_pool_init(void)
 {
@@ -60,7 +63,7 @@ void *dma_bounce_alloc(size_t size)
     if (need > DMA_BOUNCE_PAGES)
         return NULL;
 
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&dma_lock);
     for (i = 0; i + need <= DMA_BOUNCE_PAGES; i++) {
         for (j = 0; j < need; j++) {
             if (dma_slot_used[i + j])
@@ -72,13 +75,13 @@ void *dma_bounce_alloc(size_t size)
                 dma_slot_run[i + j] = 0;
             }
             dma_slot_run[i] = (uint8_t)need;
-            irq_restore(flags);
+            spin_unlock_irqrestore(&dma_lock, flags);
             void *p = dma_pool + i * PAGE_SIZE;
             memset(p, 0, size);
             return p;
         }
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&dma_lock, flags);
     return NULL;
 }
 
@@ -97,7 +100,7 @@ void dma_bounce_free(void *ptr)
         return;
     start = (uint32_t)(off >> PAGE_SHIFT);
 
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&dma_lock);
     if (dma_slot_used[start])
         run = dma_slot_run[start];
     if (run) {
@@ -106,7 +109,7 @@ void dma_bounce_free(void *ptr)
             dma_slot_run[i] = 0;
         }
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&dma_lock, flags);
 }
 
 uint32_t dma_bounce_phys(const void *ptr)
@@ -124,8 +127,10 @@ uint32_t dma_bounce_total_pages(void)
 uint32_t dma_bounce_free_pages(void)
 {
     uint32_t n = 0;
+    unsigned long flags = spin_lock_irqsave(&dma_lock);
     for (uint32_t i = 0; i < DMA_BOUNCE_PAGES; i++)
         if (!dma_slot_used[i])
             n++;
+    spin_unlock_irqrestore(&dma_lock, flags);
     return n;
 }
