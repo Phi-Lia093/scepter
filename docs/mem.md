@@ -46,7 +46,7 @@ and the 64 GiB PAE limit is checked against `max_phys_pae`.
 
 ## 2. Physical memory and paging
 
-`mm/mminit.c` derives managed memory from the boot protocol E820 map. It
+`arch/ia32/mm/mminit.c` derives managed memory from the boot protocol E820 map. It
 reserves the complement of the usable regions (unlisted PCI/MMIO holes), E820
 reserved ranges and the initramfs handoff range, then hands the rest to the
 buddy allocator. `mem_detect_highest_end()` returns the top of usable RAM;

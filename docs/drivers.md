@@ -13,8 +13,8 @@ syscalls); use this document for the current behavior.  Planned UAPI parity work
 
 The boot path is:
 
-1. `boot/stage1.S` loads stage 2 from the boot volume's MBR partition.
-2. `boot/stage2.c` reads the MBR, finds the `bootfs` partition (type `0xDA`),
+1. `arch/ia32/boot/stage1.S` loads stage 2 from the boot volume's MBR partition.
+2. `arch/ia32/boot/stage2.c` reads the MBR, finds the `bootfs` partition (type `0xDA`),
    validates the bootfs superblock, BCB v2, `kernel.img` size/CRC and the ELF,
    and optionally loads the initramfs from the `initrd.img` extent. A failure is fatal and prints
    `BOOT ERROR: boot failure: ...`; there are no A/B slots or previous-good
@@ -78,7 +78,7 @@ initialized, but the PCI configuration mechanism itself is usable that early.
 
 ### 2.2 Interrupt dispatcher
 
-`kernel/irq.c` provides a unified IRQ API used by both the APIC and PIC modes.
+`arch/ia32/irq/irq.c` provides a unified IRQ API used by both the APIC and PIC modes.
 Drivers register with `irq_register`/`irq_register_named`; EOI and masking go
 through the active controller. APIC mode uses the ACPI MADT local-APIC base
 and I/O APICs, with the standard ISA timer/keyboard/mouse GSI overrides; it
@@ -200,12 +200,12 @@ without bus-master IDE.
 
 | Area | Source |
 | --- | --- |
-| Boot loader and bootfs/BCB | `boot/stage1.S`, `boot/stage2.c`, `include/bootfs.h`, `include/boot_control_block.h` |
-| CPU, GDT/TSS/IDT, TLS, x87 emulation | `kernel/cpu.c`, `kernel/cpu_detect.c`, `kernel/cpu_probe.s`, `kernel/fpu_emu.c`, `kernel/fpu.c`, `kernel/tls.c`, `kernel/irq.c`, `kernel/pic.c`, `kernel/lapic.c`, `kernel/ioapic.c` |
-| FPU | `kernel/fpu.c` |
-| Timers/clocks | `kernel/timer.c`, `kernel/clock.c`, `driver/char/rtc.c` |
-| Memory | `kernel/mem.c`, `mm/mminit.c`, `mm/buddy.c`, `mm/highmem.c`, `mm/memtest.c`, `mm/slab.c`, `mm/pagefault.c`, `mm/vma.c`, `mm/vmalloc.c`, `mm/dma.c`, `kernel/paging.c`, `kernel/boot.s` |
-| Interrupt/resource/PCI/ACPI | `kernel/irq.c`, `kernel/resource.c`, `driver/pci/pci.c`, `driver/acpi/*.c` |
+| Boot loader and bootfs/BCB | `arch/ia32/boot/stage1.S`, `arch/ia32/boot/stage2.c`, `include/bootfs.h`, `include/boot_control_block.h` |
+| CPU, GDT/TSS/IDT, TLS, x87 emulation | `arch/ia32/cpu/cpu.c`, `arch/ia32/cpu/cpu_detect.c`, `arch/ia32/cpu/cpu_probe.s`, `arch/ia32/fpu/fpu_emu.c`, `arch/ia32/fpu/fpu.c`, `arch/ia32/cpu/tls.c`, `arch/ia32/irq/irq.c`, `arch/ia32/irq/pic.c`, `arch/ia32/irq/lapic.c`, `arch/ia32/irq/ioapic.c` |
+| FPU | `arch/ia32/fpu/fpu.c` |
+| Timers/clocks | `arch/ia32/time/timer.c`, `arch/ia32/time/clock.c`, `driver/char/rtc.c` |
+| Memory | `arch/ia32/mm/mem.c`, `arch/ia32/mm/mminit.c`, `mm/buddy.c`, `arch/ia32/mm/highmem.c`, `mm/memtest.c`, `mm/slab.c`, `mm/pagefault.c`, `mm/vma.c`, `mm/vmalloc.c`, `mm/dma.c`, `arch/ia32/mm/paging.c`, `arch/ia32/boot/start.s` |
+| Interrupt/resource/PCI/ACPI | `arch/ia32/irq/irq.c`, `kernel/resource.c`, `driver/pci/pci.c`, `driver/acpi/*.c` |
 | Block layer | `driver/block/block.c`, `driver/block/cache.c`, `driver/block/part_mbr.c` |
 | Storage controllers | `driver/block/ide.c`, `driver/block/ahci.c`, `driver/block/floppy.c`, `driver/block/part_mbr.c`, `driver/block/part_gpt.c` |
 | Filesystems | `fs/vfs.c`, `fs/ext2/`, `fs/minix3/`, `fs/fat/`, `fs/iso9660/`, `fs/bootvol/`, `fs/devfs.c`, `fs/procfs.c`, `fs/tmpfs.c` |

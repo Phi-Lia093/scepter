@@ -10,7 +10,7 @@ Last updated: 2026-12-29.
 
 ### 1.1 PIT
 
-`kernel/timer.c` programs PIT channel 0 in **mode 2 (rate generator)** at the
+`arch/ia32/time/timer.c` programs PIT channel 0 in **mode 2 (rate generator)** at the
 scheduler frequency (100 Hz). Mode 2's decrementing counter is readable with
 a latch command, which `timer_read_count()` uses:
 
@@ -68,7 +68,7 @@ so no resume recalibration path exists; this is noted as future work.
 
 ### 1.3 HPET
 
-`kernel/clock.c` maps the ACPI HPET table's MMIO, reads the 64-bit main
+`arch/ia32/time/clock.c` maps the ACPI HPET table's MMIO, reads the 64-bit main
 counter, and enables the main counter. HPET is the preferred **clocksource**.
 The counter is read low-then-high (HPET latches the upper half when the lower
 half is read), giving an atomic 64-bit snapshot; the implementation assumes a

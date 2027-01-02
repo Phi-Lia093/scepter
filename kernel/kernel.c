@@ -13,6 +13,7 @@
 #include "driver/char/pcspk.h"
 #include "driver/char/mouse.h"
 #include "kernel/kmsg.h"
+#include "arch/machine.h"
 #include "kernel/resource.h"
 #include "kernel/cgroup.h"
 #include "driver/pci/pci.h"
@@ -327,7 +328,7 @@ void kernel_main(boot_info_t *boot)
     if (!cpu_detect()) {
         printk("\n[CPU] 80386-class CPUs are not supported; stopping boot.\n");
         for (;;) {
-            __asm__ volatile("cli; hlt");
+            arch_halt();
         }
     }
 

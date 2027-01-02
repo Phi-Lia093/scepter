@@ -2,12 +2,15 @@
 
 A small hobby operating system for **32-bit x86 (486 and later)**.
 
-This tree has been consolidated onto that single target: the amd64 port, the
-`arch/<arch>` abstraction layer, GRUB/multiboot and the Linux-only build
-scripts are gone.  The canonical build now uses **GNU Make + bash** with
-Clang/LLD; it does not invoke CMake, Ninja or Python.  It builds the kernel and
-boot loader, the pinned musl sysroot, static BusyBox, the Scepter-specific
-musl userland, an initramfs, all disk parts, and a bootable 128 MiB disk image.
+This tree targets 32-bit x86 (486 and later).  The earlier amd64 port,
+GRUB/multiboot and Linux-only build scripts are gone.  The architecture
+implementation now lives under [`arch/ia32`](arch/ia32/README.md) (P1
+mechanical split; see [SMP progress](docs/smp-progress.md)); the path
+statement and build configuration are described below.  The canonical build
+uses **GNU Make + bash** with Clang/LLD; it does not invoke CMake, Ninja or
+Python.  It builds the kernel and boot loader, the pinned musl sysroot, static
+BusyBox, the Scepter-specific musl userland, an initramfs, all disk parts, and
+a bootable 128 MiB disk image.
 
 Current implementation references:
 [driver/CPU/memory reference](docs/drivers.md),
@@ -219,7 +222,7 @@ with `STAGE1_FORCE_CHS`.
 
 > **Boot-loader compatibility note:** Clang's 16-bit code generator can fold
 > a constant address above 64 KiB into a 16-bit absolute address.  The MBR
-> reads in `boot/stage2.c` therefore go through a small noinline byte-load
+> reads in `arch/ia32/boot/stage2.c` therefore go through a small noinline byte-load
 > helper so the buffer pointer stays in a 32-bit register.  This is required
 > for the raw loader to work when built with the current Clang.
 
@@ -281,7 +284,7 @@ Boot sequence:
    to the kernel's physical entry point with `EAX` pointing at a
    `boot_info_t` in low memory.  The structure carries the BIOS drive,
    boot/root partition numbers, the E820 memory map and the command line.
-6. `kernel/boot.s` builds the boot page tables, enables paging, jumps to the
+6. `arch/ia32/boot/start.s` builds the boot page tables, enables paging, jumps to the
    higher half and calls `kernel_main(boot_info_t *)`.
 
 The kernel selects the root filesystem from `root=UUID=...` or

@@ -15,7 +15,7 @@
 #include "errno.h"
 #include "lib/string.h"
 #include "lib/printk.h"
-#include "asm/ldt.h"
+#include "arch/ldt.h"
 #include "linux/signal.h"
 
 #define PTRACE_TRACEME 0

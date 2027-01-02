@@ -4,6 +4,7 @@
  * ============================================================================ */
 
 #include "driver/acpi/acpi.h"
+#include "arch/machine.h"
 #include "driver/acpi/tables.h"
 #include "driver/acpi/aml.h"
 #include "driver/char/char.h"
@@ -289,7 +290,7 @@ static int acpi_enter_sleep_state_common(int state)
         if (pm->pm1b_cnt_blk && t.typb)
             outw((uint16_t)pm->pm1b_cnt_blk,
                  (uint16_t)((t.typb << 10) | ACPI_PM1_SLP_EN));
-        for (;;) __asm__ volatile("hlt");
+        for (;;) arch_halt();
     }
 
     uint16_t va = (uint16_t)((t.typa << 10) | ACPI_PM1_SLP_EN);
@@ -302,7 +303,7 @@ static int acpi_enter_sleep_state_common(int state)
     }
     for (volatile int i = 0; i < 10000000; i++);
     printk("[ACPI] WARNING: system did not power off; halting\n");
-    for (;;) __asm__ volatile("hlt");
+    for (;;) arch_halt();
 }
 
 void acpi_shutdown(void)
@@ -310,7 +311,7 @@ void acpi_shutdown(void)
     if (!g_acpi_pm.pm_available) {
         printk("[ACPI] Shutdown unavailable; halting\n");
         cli();
-        for (;;) __asm__ volatile("hlt");
+        for (;;) arch_halt();
     }
     acpi_enter_sleep_state_common(5);
 }
@@ -361,10 +362,7 @@ void acpi_reboot(void)
     for (volatile int i = 0; i < 1000000; i++);
 
     /* Triple fault */
-    struct { uint16_t limit; uint32_t base; } __attribute__((packed)) idtr = {0, 0};
-    __asm__ volatile("lidt %0" :: "m"(idtr));
-    __asm__ volatile("int $0x03");
-    for (;;) __asm__ volatile("hlt");
+    arch_machine_triple_fault();
 }
 
 /* ---------------- power button / GPE / tick ---------------- */

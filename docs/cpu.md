@@ -9,7 +9,7 @@ Last updated: 2026-12-29.
 
 ## 1. Detection and feature reporting
 
-`kernel/cpu_detect.c` accepts 486-and-later CPUs and rejects 386-class CPUs:
+`arch/ia32/cpu/cpu_detect.c` accepts 486-and-later CPUs and rejects 386-class CPUs:
 
 - CPUID-capable CPUs use leaf 0 (vendor and maximum basic leaf), leaf 1
   (family/model/stepping and feature bits), optional leaf 7 (AVX2) and leaf
@@ -42,8 +42,8 @@ feature mask; userland that needs newer features must probe CPUID itself.
 
 On a CPUID-capable system the CPUID FPU bit is corroborated by an actual
 fault-safe FNINIT/FNSTSW probe. CR0.EM remains the hard gate on the
-CPUID-less path. The probe runs in `kernel/cpu_probe.s` with a real assembly
-resume label; a `#NM`/`#UD` during the probe is converted by `kernel/trap.c`
+CPUID-less path. The probe runs in `arch/ia32/cpu/cpu_probe.s` with a real assembly
+resume label; a `#NM`/`#UD` during the probe is converted by `arch/ia32/entry/trap.c`
 into a jump to that label. The resume label is needed because Clang folded a
 C label-as-value expression to address 1 under optimization.
 
@@ -54,7 +54,7 @@ when hardware x87 was detected; it exists for testing and for unusual systems.
 
 ## 2. FPU/x87 state and software emulation
 
-Hardware state handling in `kernel/fpu.c` is eager and unchanged in principle:
+Hardware state handling in `arch/ia32/fpu/fpu.c` is eager and unchanged in principle:
 
 - With FXSR: CR4.OSFXSR is enabled, plus CR4.OSXMMEXCPT when SSE is present;
   FXSAVE/FXRSTOR preserve x87, MMX, XMM0-7 and MXCSR in a 512-byte image.
@@ -66,7 +66,7 @@ Hardware state handling in `kernel/fpu.c` is eager and unchanged in principle:
 The no-FPU path is implemented by porting the Linux 0.11 `kernel/math`
 emulator (Linus Torvalds, 1991): `math_emulate.c`, `add.c`, `mul.c`, `div.c`,
 `compare.c`, `convert.c`, `get_put.c` and `ea.c`. Scepter's version
-([kernel/fpu_emu.c](../kernel/fpu_emu.c)):
+([arch/ia32/fpu/fpu_emu.c](../arch/ia32/fpu/fpu_emu.c)):
 
 - stores the 108-byte emulation state in `task->fpu_state`;
 - handles x87 loads/stores, integer/BCD conversion, add/sub/mul/div,
@@ -200,7 +200,7 @@ The i386 baseline is intentional so a real 386 can reach `cpu_detect()` and be
 rejected cleanly; switching the whole kernel to `-march=i486` would undermine
 that path. Generic kernel code therefore cannot emit x87, MMX, SSE or SIMD.
 The only x87 instructions allowed are the explicit state helpers in
-`kernel/fpu.c` and the presence probe in `kernel/cpu_probe.s`.
+`arch/ia32/fpu/fpu.c` and the presence probe in `arch/ia32/cpu/cpu_probe.s`.
 
 `make kernel` requires `llvm-objdump` and runs `tools/check_kernel_isa.sh`
 after publishing `boot/kernel.elf`.  The check fails on x87 arithmetic or any

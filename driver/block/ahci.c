@@ -6,6 +6,7 @@
 #include "timer.h"
 #include "fs/devfs.h"
 #include "cpu.h"
+#include "arch/machine.h"
 #include "kernel/sched.h"
 #include "mm/buddy.h"
 #include "mm/mm.h"
@@ -86,7 +87,7 @@ static inline void port_write(ahci_port_t *p, uint32_t off, uint32_t val)
 /* Compiler + CPU ordering barrier for MMIO/DMA ordering. */
 static inline void ahci_mb(void)
 {
-    __asm__ volatile("lock; addl $0, (%%esp)" ::: "memory");
+    arch_smp_mb();
 }
 
 /* =========================================================================
@@ -103,9 +104,7 @@ static uint32_t g_tsc_per_ms = 1000000;   /* fallback: assume ~1 GHz */
 
 static inline uint64_t ahci_rdtsc(void)
 {
-    uint32_t lo, hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    return ((uint64_t)hi << 32) | lo;
+    return arch_read_tsc();
 }
 
 /* Latch and read the free-running timer counter (via the timer API). */
@@ -145,7 +144,7 @@ static void ahci_mdelay(uint32_t ms)
     uint64_t target = (uint64_t)ms * g_tsc_per_ms;
     uint64_t start  = ahci_rdtsc();
     while (ahci_rdtsc() - start < target)
-        __asm__ volatile("" ::: "memory");
+        arch_compiler_barrier();
 }
 
 /* Monotonic deadline helper: returns now + limit_ms in TSC ticks. */

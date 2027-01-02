@@ -11,7 +11,7 @@
 #include "gdt.h"
 #include "uaccess.h"
 #include "errno.h"
-#include "asm/ldt.h"
+#include "arch/ldt.h"
 
 #define TLS_SELECTOR_BASE 0xF2u
 #define TLS_GRAN_BASE     0xCFu

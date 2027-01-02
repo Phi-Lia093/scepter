@@ -102,6 +102,7 @@ CONFIG_DEFINES := -DCONFIG_ARCH_IA32=1 -DCONFIG_SMP=$(CONFIG_SMP) \
 
 config:
 	@printf 'ARCH=%s\n' '$(ARCH)'
+	@printf 'ARCH_DIR=%s\n' '$(ARCH_DIR)'
 	@printf 'CONFIG_SMP=%s\n' '$(CONFIG_SMP)'
 	@printf 'CONFIG_NR_CPUS=%s\n' '$(CONFIG_NR_CPUS)'
 	@printf 'CONFIG_PREEMPT=%s\n' '$(CONFIG_PREEMPT)'
@@ -141,7 +142,17 @@ check-tools:
 # ---------------------------------------------------------------------------
 # Kernels
 # ---------------------------------------------------------------------------
-KERNEL_SOURCES := $(wildcard kernel/*.c kernel/*.s mm/*.c lib/*.c \
+# P1: architecture implementation lives under arch/$(ARCH).  Compatibility
+# header names (cpu.h, paging.h, irq.h, ...) are resolved from the arch
+# include overlay before the generic include/ directory.
+ARCH_DIR := $(ROOT)/arch/$(ARCH)
+ARCH_SRC_DIR := arch/$(ARCH)
+ARCH_KERNEL_SOURCES := $(wildcard $(ARCH_SRC_DIR)/boot/*.s \
+	$(ARCH_SRC_DIR)/cpu/*.c $(ARCH_SRC_DIR)/cpu/*.s \
+	$(ARCH_SRC_DIR)/entry/*.c $(ARCH_SRC_DIR)/entry/*.s \
+	$(ARCH_SRC_DIR)/fpu/*.c $(ARCH_SRC_DIR)/irq/*.c $(ARCH_SRC_DIR)/mm/*.c \
+	$(ARCH_SRC_DIR)/time/*.c $(ARCH_SRC_DIR)/acpi/*.c $(ARCH_SRC_DIR)/syscall/*.c)
+KERNEL_SOURCES := $(ARCH_KERNEL_SOURCES) $(wildcard kernel/*.c kernel/*.s mm/*.c lib/*.c \
 	driver/*/*.c fs/*.c fs/ext2/*.c fs/minix3/*.c fs/fat/*.c \
 	fs/iso9660/*.c fs/bootvol/*.c net/*.c)
 KERNEL_C_SOURCES := $(filter %.c,$(KERNEL_SOURCES))
@@ -165,12 +176,12 @@ KERNEL_CFLAGS := --target=i386-unknown-none-elf -m32 -march=i386 -O2 \
 	-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
 	-Wno-unused-command-line-argument \
 	$(CONFIG_DEFINES) \
-	-I$(ROOT)/include -I$(ROOT)/kernel
+	-I$(ARCH_DIR)/include -I$(ROOT)/include -I$(ROOT)/kernel
 KERNEL_ASFLAGS := --target=i386-unknown-none-elf -m32 -march=i386 \
-	-Wno-unused-command-line-argument
+	-Wno-unused-command-line-argument -I$(ARCH_DIR)/include
 KERNEL_LDFLAGS := --target=i386-unknown-none-elf -m32 \
 	-nostdlib -static -no-pie -fuse-ld=lld \
-	-T $(ROOT)/kernel/linker.ld -Wl,--gc-sections
+	-T $(ARCH_DIR)/linker.ld -Wl,--gc-sections
 
 $(BUILD)/kernel/obj/%.o: %.c
 	@mkdir -p "$(@D)"
@@ -188,7 +199,7 @@ $(KALLSYMS_EMPTY_OBJ): $(ROOT)/tools/empty_kallsyms.c
 	@mkdir -p "$(@D)"
 	$(CLANG) $(KERNEL_CFLAGS) -MMD -MP -c "$<" -o "$@"
 
-$(KERNEL_NOSYM_ELF): $(KERNEL_OBJS) $(KALLSYMS_EMPTY_OBJ) $(ROOT)/kernel/linker.ld | check-tools
+$(KERNEL_NOSYM_ELF): $(KERNEL_OBJS) $(KALLSYMS_EMPTY_OBJ) $(ARCH_DIR)/linker.ld | check-tools
 	@mkdir -p "$(@D)"
 	$(CLANG) $(KERNEL_LDFLAGS) $(KERNEL_OBJS) $(KALLSYMS_EMPTY_OBJ) -o "$@"
 
@@ -199,7 +210,7 @@ $(KALLSYMS_OBJ): $(KALLSYMS_C)
 	@mkdir -p "$(@D)"
 	$(CLANG) $(KERNEL_CFLAGS) -MMD -MP -c "$<" -o "$@"
 
-$(KERNEL_ELF): $(KERNEL_OBJS) $(KALLSYMS_OBJ) $(ROOT)/kernel/linker.ld
+$(KERNEL_ELF): $(KERNEL_OBJS) $(KALLSYMS_OBJ) $(ARCH_DIR)/linker.ld
 	@mkdir -p "$(@D)"
 	$(CLANG) $(KERNEL_LDFLAGS) -Wl,-Map=$(BUILD)/kernel.map \
 		$(KERNEL_OBJS) $(KALLSYMS_OBJ) -o "$@"
@@ -215,6 +226,7 @@ kernel: $(PUBLISHED_KERNEL)
 # ---------------------------------------------------------------------------
 # Boot loader
 # ---------------------------------------------------------------------------
+BOOT_DIR := $(ARCH_DIR)/boot
 STAGE1_BIN := $(BUILD)/boot/stage1.bin
 STAGE2_BIN := $(BUILD)/boot/stage2.bin
 STAGE1_EXTRA_FLAGS := $(if $(filter 1 ON on YES yes true TRUE,$(FORCE_STAGE1_CHS)),-DSTAGE1_FORCE_CHS)
@@ -226,26 +238,26 @@ STAGE2_CFLAGS := --target=i386-unknown-none-elf -m16 -march=i386 \
 	-mno-sse -mno-sse2 -mno-mmx -mno-80387 -O2 -Wall -Wextra \
 	-Wno-unused-parameter -Wno-unused-command-line-argument -I$(ROOT)/include
 
-$(BUILD)/boot/stage1.o: $(ROOT)/boot/stage1.S
+$(BUILD)/boot/stage1.o: $(BOOT_DIR)/stage1.S
 	@mkdir -p "$(@D)"
 	$(CLANG) $(STAGE1_CFLAGS) -c "$<" -o "$@"
 
-$(STAGE1_BIN): $(BUILD)/boot/stage1.o $(ROOT)/boot/stage1.ld
+$(STAGE1_BIN): $(BUILD)/boot/stage1.o $(BOOT_DIR)/stage1.ld
 	@mkdir -p "$(@D)"
-	$(LLD) -m elf_i386 -T $(ROOT)/boot/stage1.ld --oformat=binary "$<" -o "$@"
+	$(LLD) -m elf_i386 -T $(BOOT_DIR)/stage1.ld --oformat=binary "$<" -o "$@"
 
-$(BUILD)/boot/stage2_c.o: $(ROOT)/boot/stage2.c
+$(BUILD)/boot/stage2_c.o: $(BOOT_DIR)/stage2.c
 	@mkdir -p "$(@D)"
 	$(CLANG) $(STAGE2_CFLAGS) -c "$<" -o "$@"
 
-$(BUILD)/boot/stage2_S.o: $(ROOT)/boot/stage2.S
+$(BUILD)/boot/stage2_S.o: $(BOOT_DIR)/stage2.S
 	@mkdir -p "$(@D)"
 	$(CLANG) --target=i386-unknown-none-elf -m16 -march=i386 \
 		-Wno-unused-command-line-argument -c "$<" -o "$@"
 
-$(STAGE2_BIN): $(BUILD)/boot/stage2_S.o $(BUILD)/boot/stage2_c.o $(ROOT)/boot/stage2.ld
+$(STAGE2_BIN): $(BUILD)/boot/stage2_S.o $(BUILD)/boot/stage2_c.o $(BOOT_DIR)/stage2.ld
 	@mkdir -p "$(@D)"
-	$(LLD) -m elf_i386 -T $(ROOT)/boot/stage2.ld --oformat=binary \
+	$(LLD) -m elf_i386 -T $(BOOT_DIR)/stage2.ld --oformat=binary \
 		$(BUILD)/boot/stage2_S.o $(BUILD)/boot/stage2_c.o -o "$@"
 
 stage1: $(STAGE1_BIN)

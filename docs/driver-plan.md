@@ -234,7 +234,7 @@ Audit coverage matrix (every currently implemented driver component):
 | Random | `driver/char/random.c` | xorshift nodes; broken RNDGETENTCNT; no sysctl/sysfs | §3.11 |
 | Misc/mem, kmsg, PC speaker | `driver/char/miscdev.c`, `kernel/kmsg.c`, `pcspk.c` | private char IDs; no /dev/full; private pcspk node | §3.11 |
 | ACPI/AML/power/APM | `driver/acpi/*.c` | custom `/proc/acpi` and `/proc/acpi_sleep`; APM private ID | §3.12 |
-| Timers/clocksource/IRQ | `kernel/timer.c`, `clock.c`, `lapic*.c`, `irq.c` | custom `/dev/pit0`; no clocksource/IRQ UAPI views | §3.12 |
+| Timers/clocksource/IRQ | `arch/ia32/time/timer.c`, `clock.c`, `lapic*.c`, `irq.c` | custom `/dev/pit0`; no clocksource/IRQ UAPI views | §3.12 |
 | Filesystems | `fs/ext2`, `minix3`, `fat`, `iso9660`, `bootvol`, `devfs`, `procfs`, `tmpfs` | classic ext2, minix3, FAT, PVD-only ISO; see §5 | §5 |
 | Pseudo filesystems | `fs/procfs`, `devfs`, `tmpfs` | procfs partial; no sysfs; devfs private nodes | §5.5, procfs/sysfs plans |
 
@@ -605,8 +605,8 @@ tests and RNG ioctl tests with pointer/EFAULT/negative paths.
 
 ### 3.12 ACPI, power, APM, timers/clocksource and interrupt core UAPI
 
-Files: `driver/acpi/*.c`, `kernel/timer.c`, `clock.c`, `lapic.c`, `lapic_timer.c`,
-`kernel/irq.c`, `include/driver/acpi/acpi.h`.
+Files: `driver/acpi/*.c`, `arch/ia32/time/timer.c`, `clock.c`, `lapic.c`, `lapic_timer.c`,
+`arch/ia32/irq/irq.c`, `include/driver/acpi/acpi.h`.
 
 Current: ACPI RSDP/RSDT/XSDT/FADT/MADT/AML evaluation; sleep S1/S5, power/
 sleep buttons, GPE/EC, battery/AC/thermal/fan values exported through a custom

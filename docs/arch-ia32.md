@@ -1,6 +1,6 @@
 # `/arch/ia32` architecture split — design and migration plan
 
-Status: **design only — no files have been moved yet.**
+Status: **P1 mechanical split implemented** (see [smp-progress.md](smp-progress.md)); this document remains the design/remaining-migration plan.
 Companion: [smp-preempt-audit.md](smp-preempt-audit.md).
 Baseline: `92036be`.
 

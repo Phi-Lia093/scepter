@@ -43,6 +43,7 @@
 #include "mm/highmem.h"
 #include "mm/swap.h"
 #include "paging.h"
+#include "arch/machine.h"
 #include "mm/slab.h"
 #include "fs/fs.h"
 #include "fs/pipe.h"
@@ -3821,20 +3822,15 @@ int sys_reboot(uint32_t magic1, uint32_t magic2, uint32_t cmd, void *arg)
 
     printk("[SYSCALL] reboot cmd=0x%x\n", cmd);
 
-    /* Power off: QEMU ACPI port. */
-    if (cmd == 0x4321fedc) {   /* LINUX_REBOOT_CMD_POWER_OFF */
-        __asm__ volatile("outw %0, %1" : : "a"((uint16_t)0x2000),
-                         "Nd"((uint16_t)0x604));
-    }
-    /* QEMU reboot uses the 0x64/0x60 keyboard controller reset. */
-    if (cmd == 0x1234567) {    /* LINUX_REBOOT_CMD_RESTART */
-        uint8_t val = 0xFE;
-        __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"((uint16_t)0x64));
-    }
+    /* Power off / restart are platform mechanisms supplied by arch/ia32. */
+    if (cmd == 0x4321fedc)      /* LINUX_REBOOT_CMD_POWER_OFF */
+        arch_machine_poweroff();
+    else if (cmd == 0x1234567)  /* LINUX_REBOOT_CMD_RESTART */
+        arch_machine_restart();
 
     /* Halt (never returns). */
     for (;;)
-        __asm__ volatile("hlt");
+        arch_halt();
 }
 
 /* ============================================================================

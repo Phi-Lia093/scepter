@@ -22,8 +22,8 @@ last verified mode (UP, non-preemptible) until its own gate says otherwise.
 
 | Part | Scope (short) | Status | Commit | Test |
 | --- | --- | --- | --- | --- |
-| P0 | baseline, config scaffolding (`ARCH`, `CONFIG_*`, `QEMU_SMP`/`MACHINE`), P0 test | **done** | see git log | `bash tools/test_p0.sh` (+ `P0_MATRIX=1`) |
-| P1 | mechanical `/arch/ia32` split (no behaviour change) | pending | | |
+| P0 | baseline, config scaffolding (`ARCH`, `CONFIG_*`, `QEMU_SMP`/`MACHINE`), P0 test | **done** | `d5b3fb8` | `bash tools/test_p0.sh` (+ `P0_MATRIX=1`) |
+| P1 | mechanical `/arch/ia32` split (no behaviour change) | **done** | see git log | `bash tools/test_p1.sh` (+ `P1_MATRIX=1`) |
 | P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | pending | | |
 | P3 | lock coverage under UP non-preemptible | pending | | |
 | P4 | UP preemption (voluntary then tick) | pending | | |
@@ -90,7 +90,83 @@ Run: `P0_MATRIX=1 bash tools/test_p0.sh` — **PASS (7 checks)**.
 * `tools/run_matrix.sh` is still single-CPU; P6 extends it to pass
   `-smp`/machine for SMP gates when `CONFIG_SMP=1` becomes available.
 
-## P1–P8 — pending
+## P1 — mechanical `/arch/ia32` split
+
+Delivered in the P1 commit:
+
+* `arch/ia32/` now owns the i386 implementation: `boot/` (stage1/stage2,
+  `start.s`, `mem.c`), `cpu/` (GDT/TSS/IDT init, detection/probe, TLS,
+  `machine.c` low-level helpers), `entry/` (`isr.s`, `context.s`, `trap.c`,
+  `stackframe.c`, `stackprot.c`), `fpu/` (`fpu.c`, `fpu_emu.c`), `irq/`
+  (`irq.c`, `pic.c`, `lapic.c`, `ioapic.c`), `time/` (`timer.c`, `clock.c`),
+  `mm/` (`paging.c`, `mminit.c`, `highmem.c`, `mem.c`), `include/` (arch
+  headers + `arch/machine.h`, `arch/ldt.h`), `linker.ld`, `README.md`.
+* `Makefile`: `ARCH_DIR`/`ARCH_SRC_DIR`, `arch/$(ARCH)` source wildcard,
+  `-I$(ARCH_DIR)/include` before generic `include/`, per-arch linker path;
+  bootloader paths now `arch/ia32/boot/`.
+* Header overlay: `cpu.h`, `paging.h`, `irq.h`, `gdt.h`, `io.h`, `msr.h`,
+  `abi.h`, `timer.h`, `uaccess.h`, `mm/layout.h`, `mm/highmem.h`, ... moved
+  from `include/` into `arch/ia32/include/`; old copies removed.  Remaining
+  `include/` root: `bootinfo.h`, `bootfs.h`, `boot_control_block.h`,
+  `errno.h` plus generic `include/{kernel,mm,fs,...}` headers.
+* Generic call sites cleaned of x86 mechanisms: `sched.c` debug registers ->
+  `arch_load_debugregs`; `process.c` CR3 writes + `panic.c` frame pointer/halt
+  + `kernel.c` early halt + `syscall.c` reboot ports/hlt + `driver/acpi` halt/
+  triple-fault + `driver/block/ahci.c` TSC/barrier -> `arch/ia32/cpu/machine.c`
+  helpers; `arch/ldt.h` is a public arch type header.
+* `tools/check_arch_boundary.sh`: requires arch files, rejects old duplicate
+  locations, inline asm and `asm/`/`arch/ia32/` includes outside arch.
+* `tools/test_p1.sh`: config invariant + boundary + clean kernel/bootloader
+  rebuild from arch sources + image + validate + headless UP boot smoke;
+  `P1_MATRIX=1` adds the model matrix.
+* `arch/ia32/README.md` describes layout/boundary; README source paths and
+  implementation docs updated to the new locations.
+
+### P1 verification record
+
+Run: `P1_MATRIX=1 bash tools/test_p1.sh` — **PASS (9 checks)**.
+
+* Default config unchanged (`ARCH=ia32 CONFIG_SMP=0 CONFIG_NR_CPUS=8
+  CONFIG_PREEMPT=none ...`); `ARCH_DIR` resolves to `/arch/ia32`.
+* `[arch-boundary] PASS`: no inline asm, `.s` or private arch includes outside
+  `arch/ia32`; old locations removed; required arch files present.
+* Clean `make -B kernel`, `make -B bootloader` and `make -B kmods` used the
+  new arch paths/include overlay; image validation PASS; headless UP boot
+  smoke reached
+  `[KERNEL] Initialization complete` without panic/unknown-syscall.
+* Model matrix: `486`, `pentium`, `pentium3`, `qemu32`, `max` all `-> PASS`.
+* Kernel SHA-256 `ac498c5b18eb331f0bb8b430e55c6c901feef7396f210c123f4e56acb6f705fc`
+  (differs from P0 only through source/link order and the small extracted
+  helper functions; no intended behaviour change); image SHA-256
+  `b0915d2d09f7883821e946803141f75f66c6ba6529baecb098aebf6daa1861b6`.
+* Logs/baseline: `build/p1-boundary.log`, `p1-build.log`, `p1-boot.log`,
+  `p1-kmods.log`, `p1-image.log`, `p1-validate.log`, `p1-serial.log`,
+  `p1-matrix.log`, `p1-baseline.txt`.
+
+### P1 deviations / follow-ups (deferred, tracked for later Parts)
+
+* `mm/mminit.c`, `mm/highmem.c`, `mm/mem.c` were moved whole to `arch/ia32/mm`
+  rather than split into generic/arch halves in P1; split with P2/P3 memory
+  locking work. `mm/dma.c`, `mm/vmalloc.c`, `mm/pagefault.c`, `mm/hugepage.c`
+  remain generic using the overlay APIs.
+* `arch/ia32/time/{timer.c,clock.c}` remain whole (hardware + generic tick/
+  timekeeping mixed); split when per-CPU timers are introduced (P5).
+* ACPI MADT CPU/IOAPIC topology parsing remains in `driver/acpi/tables.c`;
+  move to `arch/ia32/acpi` with AP bring-up (P6) and fix the SCI/GSI issues
+  found by the audit there.
+* `bootinfo.h`/bootfs/BCB headers remain in generic `include/` for the BIOS
+  bootloader; move/version with the boot protocol/AP-trampoline work.
+* `task_struct_t`/`mm_struct_t` still embed i386 fields (`mmu_state_t`,
+  kernel_esp/FPU/TLS); opaque `arch_thread_t`/`arch_mm_t` extraction is P1c
+  follow-up and do not enable concurrency before it.
+* `arch/ia32/boot/stage2.c` still includes `include/bootinfo.h`; stage2 CFLAGS
+  use `-I include` (no arch overlay); moving bootinfo requires adding the
+  arch include to stage2 flags.
+* Audit/design docs (`smp-preempt-audit.md`, `arch-ia32.md`) retain baseline
+  pre-P1 paths as evidence; this progress file is authoritative for the
+  current tree.
+
+## P2–P8 — pending
 
 Each Part's exact deliverables, gates and risks are in the audit plan:
 §7 (P0–P8), §6.5/§6.6 (memory/AP boot), §6.8/§6.9 (locking/transitional

@@ -13,7 +13,7 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
 - Entry is `int 0x80` with the Linux i386 register convention: EAX holds the
   syscall number; EBX, ECX, EDX, ESI, EDI and EBP carry arguments 1 through 6;
   the result returns in EAX. Handlers return 0 or a negative `errno`.
-- `kernel/isr.s` builds a `registers_t` frame on the current process's kernel
+- `arch/ia32/entry/isr.s` builds a `registers_t` frame on the current process's kernel
   stack, calls `syscall_handler(regs, num, arg1..arg6)`, stores the result in
   the saved EAX slot, and runs `do_signal` before returning to user mode.
 - Path arguments are copied with user-pointer validation; paths are limited by

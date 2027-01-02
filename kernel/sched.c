@@ -6,6 +6,7 @@
 #include "kernel/process.h"
 #include "kernel/pidns.h"
 #include "kernel/rseq.h"
+#include "arch/machine.h"
 #include "kernel/cgroup.h"
 #include "kernel/userns.h"
 #include "kernel/netns.h"
@@ -999,13 +1000,7 @@ static void debugreg_load(task_struct_t *t)
     uint32_t dr3 = t ? t->debugreg[3] : 0;
     uint32_t dr6 = t ? t->debugreg[6] : 0;
     uint32_t dr7 = t ? t->debugreg[7] : 0;
-    __asm__ volatile("xorl %%eax, %%eax\n\tmovl %%eax, %%dr7" ::: "eax", "memory");
-    __asm__ volatile("movl %0, %%dr0" :: "r"(dr0));
-    __asm__ volatile("movl %0, %%dr1" :: "r"(dr1));
-    __asm__ volatile("movl %0, %%dr2" :: "r"(dr2));
-    __asm__ volatile("movl %0, %%dr3" :: "r"(dr3));
-    __asm__ volatile("movl %0, %%dr6" :: "r"(dr6));
-    __asm__ volatile("movl %0, %%dr7" :: "r"(dr7));
+    arch_load_debugregs(dr0, dr1, dr2, dr3, dr6, dr7);
 }
 
 void schedule(void)

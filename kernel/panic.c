@@ -2,6 +2,7 @@
 #include "cpu.h"
 #include "lib/printk.h"
 #include "paging.h"
+#include "arch/machine.h"
 #include <stdint.h>
 #include <stdarg.h>
 
@@ -18,7 +19,7 @@ void dump_stack(void)
     uint32_t *ebp;
     int depth;
 
-    __asm__ volatile("mov %%ebp, %0" : "=r"(ebp));
+    ebp = (uint32_t *)(uintptr_t)arch_read_fp();
     printk("Stack trace:\n");
 
     for (depth = 0; depth < 16; depth++) {
@@ -39,7 +40,7 @@ static void __attribute__((noreturn)) panic_halt(void)
 {
     cli();
     for (;;)
-        __asm__ volatile("hlt");
+        arch_halt();
 }
 
 void panic(const char *msg)

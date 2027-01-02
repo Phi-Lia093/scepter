@@ -18,7 +18,8 @@
 #include "kernel/fpu.h"
 #include "cpu.h"
 #include "gdt.h"
-#include "asm/ldt.h"
+#include "arch/ldt.h"
+#include "arch/machine.h"
 #include "paging.h"
 #include "timer.h"
 #include "mm/mm.h"
@@ -145,7 +146,7 @@ static void do_exit_common(int status, int group)
     
     /* Free user memory when this is the last reference to the address
      * space.  CLONE_VM siblings keep their shared mm alive. */
-    __asm__ volatile("mov %0, %%cr3" : : "r"(kernel_pgdir_phys()));
+    arch_load_cr3(kernel_pgdir_phys());
     mm_put_task(task);
     
     /* Reparent children to init (PID 1) or auto-reap them.  Non-leader
@@ -1617,7 +1618,7 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     fs_unshare_task(task);
 
     /* Switch to kernel page tables before freeing user memory */
-    __asm__ volatile("mov %0, %%cr3" : : "r"(kernel_pgdir_phys()));
+    arch_load_cr3(kernel_pgdir_phys());
     
     /* Free all existing user memory (VMAs and pages), unless exec detached
      * from a shared vfork mm (the parent still owns the old address space). */
