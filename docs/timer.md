@@ -99,9 +99,10 @@ waits.
   `CLOCK_PROCESS_CPUTIME_ID` reports the scheduler-tick resolution.
 - `nanosleep` and `clock_nanosleep` block on absolute monotonic deadlines and
   are woken by the scheduler tick; they do not busy-poll. `setitimer` supports
-  `ITIMER_REAL`/`VIRTUAL`/`PROF`. `timerfd`/POSIX `timer_create`/
-  `timer_settime` are not implemented; NTP-style `adjtimex`/slew is not
-  supported.
+  `ITIMER_REAL`/`VIRTUAL`/`PROF`. POSIX timers and `timerfd` support
+  one-shot/interval and absolute deadlines. Remaining limits: POSIX timers/MQ
+  lack full `SIGEV_THREAD`; `adjtimex` lacks frequency/PLL/status and full NTP
+  discipline; most filesystem timestamps are 32-bit.
 - RTC (`driver/char/rtc.c`): CMOS is read only at init. The driver waits for
   the update-in-progress (UIP) bit to clear before reading the time/date
   registers, so a read during an update cannot return mixed fields. There is
@@ -130,7 +131,7 @@ beyond the interrupt controller's arbitration.
 | 15 | PIT latch and mode 2; wrap-aware busy-wait | **Done** | `timer_read_count()` latches (0x00 command) and reads low/high; PIT channel 0 is in mode 2 (rate generator); calibration/busy-wait accumulators handle the ~54.9 ms counter wrap. |
 | 16 | Monotonicity, 32-bit HPET wrap, clock_getres | **Partial** | `settimeofday` only changes realtime; monotonic comes from the monotonically increasing hardware counter. `clock_getres` now reports the real resolution. 64-bit HPET assumed; a 32-bit-only HPET is not rejected/handled. |
 | 17 | RTC RAM offset drift, century, UIP | **Partial** | UIP is waited on. No periodic RTC interrupt/resync (no suspend); no century register (Y2100). |
-| 18 | Sleep APIs | **Done (partial feature set)** | `nanosleep`/`clock_nanosleep` block; `clock_getres` reports resolution; no `timerfd`/POSIX timers, no NTP/adtimex slew. |
+| 18 | Sleep APIs | **Partial** | `nanosleep`/`clock_nanosleep` block; `clock_getres` reports resolution; POSIX timers and `timerfd` support basic one-shot/interval operation; full SIGEV_THREAD and NTP/adtimex discipline are incomplete. |
 | 19 | Tickless idle | **Missing** | Idle uses `sti; hlt`, but the periodic tick continues; no tickless/C-state support. |
 | 20 | Timer interrupt priority | **Documented** | PIC fixed priority; APIC vector priority; tick uses vector 0x70; controller arbitrates, no explicit starvation guard. |
 | 21 | Log calibrated rate and runtime tick counter | **Partial** | Logs source and requested/calibrated rate; tick counter readable via `/dev/pit0` low byte and `timer_get_ticks()`. |
@@ -147,7 +148,8 @@ beyond the interrupt controller's arbitration.
 ## 4. Remaining limits
 
 No tickless idle or power management; no suspend/resume recalibration; no
-RTC periodic IRQ/century register; no POSIX timers/timerfd or NTP slew;
-32-bit-only HPET wrap not handled (64-bit HPET assumed); LAPIC calibration
-still uses a 10 ms busy-wait but against the monotonic source; timer IRQ
-starvation depends on the interrupt controller's priority.
+RTC periodic IRQ/century register; POSIX timers/MQ lack full SIGEV_THREAD;
+adjtimex NTP slew/PLL discipline is incomplete; 32-bit-only HPET wrap not
+handled (64-bit HPET assumed); LAPIC calibration still uses a 10 ms busy-wait
+but against the monotonic source; timer IRQ starvation depends on the
+interrupt controller's priority.

@@ -134,21 +134,6 @@ the new ones. `BLOCK_IOCTL_GET_SECTORS` and `BLOCK_IOCTL_GET_MEDIA` query the
 floppy media geometry/presence. Useful after inserting/changing a floppy or an
 externally updated disk image.
 
-### 1.5 Partitions and MBR
-
-`driver/block/part_mbr.c` parses primary MBR entries and follows EBR chains
-for extended partitions (`0x05`, `0x0F`, `0x85`). Partition metadata is a
-dynamic linked list per disk; primary partitions keep numbers 1-4 and logical
-partitions are numbered from 5 upward. One partition block device is
-registered per disk and `scnd_id` selects any primary or logical partition on
-that disk. Devfs exposes `/dev/hda1`..`/dev/hdaN` with multi-digit support
-(e.g. `hdb10`). The extended container itself is exposed as its primary
-number, while its logical partitions are exposed as 5, 6, ...; GPT, other
-partition schemes and EBR chains outside the 128-link safety limit are not
-supported. A QEMU test disk with a primary partition, an extended container
-and logical partitions 5-7 was detected as `hdb1/hdb2/hdb5/hdb6/hdb7`;
-`mount /dev/hdb5 /mnt` read and wrote the ext2 filesystem successfully.
-
 ### 1.8 Root filesystem discovery
 
 `kernel/kernel.c` parses `root=` and `console=` from the boot command line.

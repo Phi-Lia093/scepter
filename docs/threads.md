@@ -107,17 +107,16 @@ and supports clearing with `rseq(NULL, 0, 0, 0)`.  Preemption/abort and
 
 ## 5. Namespaces and clone3
 
-`nsproxy_t` is a reference-counted per-task namespace proxy holding UTS
-`nodename`/`domainname` and namespace IDs.  `uname` reports the current
-namespace's nodename; `sethostname`/`setdomainname` update the current proxy,
-so `unshare(CLONE_NEWUTS)` gives a task a private hostname that is inherited
-by later forks.  `CLONE_NEWNS` gives a private `fs_struct` (cwd/root/umask).
-The remaining namespace flags (`CLONE_NEWIPC`, `CLONE_NEWNET`, `CLONE_NEWPID`,
-`CLONE_NEWUSER`, `CLONE_NEWCGROUP`) allocate a distinct namespace proxy ID in
-`clone`/`clone3`/`unshare`, but do not yet isolate the corresponding kernel
-subsystem (there is no per-net interface stack, PID translation, mount table,
-IPC namespace, user namespace mapping or cgroup hierarchy).  `setns` is not
-implemented.
+`nsproxy_t` is a reference-counted per-task namespace proxy holding UTS,
+mount, IPC, PID, network, user and cgroup namespace state.  `unshare`/`clone`
+flags for all seven namespace types create or join the corresponding
+namespace objects: UTS hostname, mount visibility/bind mounts, IPC objects,
+PID translation, basic network loopback/socket isolation, user UID/GID maps and
+cgroup views are implemented.  `/proc/self/ns/*` and `/proc/<pid>/ns/*`
+handles are available, and `setns` joins all namespace types.  Remaining
+isolation gaps (mount propagation, per-netns external networking, full user
+map/capability scoping, cgroup controllers) are listed in
+[linux-cap.md](linux-cap.md) and [syscall-plan.md](syscall-plan.md).
 
 `clone3(2)` (435) accepts the Linux i386 `struct clone_args` layout (up to the
 11-u64-vector size), shared/COW creation, `stack`/`stack_size`
@@ -133,12 +132,13 @@ rejected with `-EINVAL`; `exit_signal` is not separately stored.  Without
 - `kill(pid, sig)` validates the process ID and fans the signal out to every
   non-zombie thread in the `tgid`.
 - `rt_tgsigqueueinfo(tgid, tid, sig, info)` validates the target and
-  user-siginfo pointer, accepts the payload, and queues the signal on the
-  target thread (the siginfo payload is not stored in pending state).
+  user-siginfo pointer and queues the signal with its siginfo payload on the
+  target thread.
 - `getpid()` returns `tgid`; `gettid()` returns `pid`.  `kill(0,...)` and
   process-group kill iterate all tasks as before.
-- `rt_sigqueueinfo`178, signalfd, full queued real-time siginfo delivery and
-  setns remain outside the implemented surface.
+- `rt_sigqueueinfo`178 and queued real-time siginfo delivery are implemented;
+  exact SIGQUEUE_MAX/signalfd filter edge details and delivery from pure
+  user-mode loops remain incomplete.
 
 ## 7. Syscall summary
 

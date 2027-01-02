@@ -67,7 +67,7 @@ post-transition task credentials.
   mprotect adds write).
 * `pread`/`pwrite`: use kernel bounce buffers + copy_to/from_user (no raw
   user pointer into filesystem code).
-* `kill`: sender must share real or effective UID with the target (or euid 0);
+* `kill`: sender must share real or effective UID with the target (or hold CAP_KILL);
   SIGCONT allowed within a session.  `kill(-1)` skips others' processes.
 * `/proc/kallsyms` is root-only (0400); there is no separate symbol-lookup syscall.
 * `prlimit64` on another process requires matching UID or root.
@@ -75,8 +75,8 @@ post-transition task credentials.
   fchown/fstatfs/fchdir instead of indexing `fs_drivers[-1]`.
 * `close_range` compares unsigned (handles `~0U`), so `close_range(3, ~0U)`
   works.
-* `O_NOFOLLOW` is accepted (this VFS never follows symlinks anyway), letting
-  musl's shadow lookup path work.
+* `O_NOFOLLOW` is accepted and makes final-component symlink opens fail with
+  ELOOP; symlink resolution is described below.
 * `access()` uses the real UID/GID; `fs_open` uses fsuid/fsgid.
 
 ## Users, login, su, sudo
@@ -179,16 +179,21 @@ honour the supplied mode (fixes /init and /lib interpreter execute bits).
 
 ### Still open (not implemented, by design/scope)
 
-* No capability framework (`CAP_*`), no `ptrace`, `process_vm_*`, `seccomp`,
-  namespaces, `PR_SET_PDEATHSIG`, or `PR_SET_DUMPABLE`-controlled /proc.
-  All privileged checks remain `euid/fsuid == 0`.
+* Capability enforcement is incomplete: file DAC/ownership checks still use
+  fsuid/root rather than capability classes, and user-namespace capabilities
+  are not fully scoped to namespace ownership.
+* Seccomp, BPF and LSM hooks are absent; keyring permission enforcement and
+  security labels are incomplete.
 * Path-based checks still stat before the driver re-resolves the path, so a
-  theoretical TOCTOU window exists; the kernel is single-CPU and does not
-  preempt user syscalls, which makes it hard to exercise, but it is not
-  formally eliminated (inode-handle based VFS would be required).
+  theoretical TOCTOU window remains (single-CPU non-preemptible syscalls make
+  it hard to exercise, but it is not formally eliminated).
 * FAT/ISO9660 have no DAC storage; FAT files report synthetic 0644/0755
   root-owned modes (mount options uid=/gid=/umask= not implemented).
 * Some legacy syscall errno mappings remain rough (e.g. `readv`/`writev`
   count >16 truncation, `sys_lseek` mapping) and `RLIMIT_NPROC` counts only
   by real UID.
-* `prctl` still lacks full option coverage; `/proc/tasks` is world-readable.
+* `prctl` option coverage is incomplete; `/proc/tasks` and several procfs
+  views are world-readable; full `/proc/self` parity and pidfd are absent.
+* Namespace isolation remains partial (mount propagation, per-netns external
+  networking, full user-namespace map/scoping, cgroup controller semantics);
+  see [linux-cap.md](linux-cap.md) and [syscall-plan.md](syscall-plan.md).

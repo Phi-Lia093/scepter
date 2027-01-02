@@ -51,11 +51,11 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
   tgid. `exit` ends the calling thread, `exit_group` ends the group; `gettid`
   returns the per-thread tid and `getpid` returns the tgid. `tkill` targets a
   tid and `tgkill` verifies the tgid. CLONE_FILES/CLONE_FS/CLONE_SIGHAND use
-  reference-counted shared fd/cwd/sighand objects when set; `clone3`435 and
-  `unshare`310 are implemented.  Namespace UTS identity is private per
-  namespace and CLONE_NEWNS gives a private fs_struct; NEWNET/IPC/PID/USER/
-  CGROUP currently allocate a distinct proxy ID without full subsystem
-  isolation. `execve` from a multithreaded group kills sibling threads.
+  reference-counted shared fd/cwd/sighand objects when set; `clone3`435, `unshare`310 and
+  `setns`346 are implemented.  UTS, mount, IPC, PID, user, cgroup and basic
+  network namespaces exist (see [linux-cap.md](linux-cap.md) for remaining
+  isolation gaps); `/proc/self/ns/*` and `/proc/<pid>/ns/*` expose namespace
+  handles. `execve` from a multithreaded group kills sibling threads.
 - **Thread synchronization:** `futex` implements address-aware WAIT/WAKE and
   WAIT_BITSET/WAKE_BITSET, relative WAIT timeout, REQUEUE/CMP_REQUEUE,
   LOCK/UNLOCK/TRYLOCK PI owner tracking, WAKE_OP and `futex_waitv`449.
@@ -67,10 +67,9 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
   `sched_getaffinity` accept/write CPU 0.
 - **Signals:** Linux real-time signal ABI handlers, masks, alternate stacks,
   `rt_sigreturn`/`sigreturn`, `pause`, `alarm` and interval timers work.
-  Per-thread pending masks, `tkill`/`tgkill`, process-wide `kill(2)` fanout
-  and `rt_tgsigqueueinfo`335 (payload accepted but not queued) are supported;
-  thread signal frames are placed on their mmap stacks. `rt_sigqueueinfo`178
-  and full queued siginfo delivery are absent.
+  Per-thread pending masks, `tkill`/`tgkill`, process-wide `kill(2)` fanout,
+  `rt_sigqueueinfo`178 and `rt_tgsigqueueinfo`335 (queued siginfo payloads)
+  are supported; thread signal frames are placed on their mmap stacks.
 - **File I/O:** open/read/write paths use Linux flag conversion. `pread` and
   `pwrite` take 32-bit offsets; `llseek` returns a 64-bit result;
   `truncate64`/`ftruncate64` reject a nonzero high word with `-EFBIG`.
@@ -92,9 +91,10 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
   that implement those operations (ext2, minix3) succeed; FAT, ISO9660,
   bootvol and the pseudo filesystems do not implement links/symlinks.
   `readlink` copies at most 256 bytes.
-- **Mounts:** `mount` validates the target, resolves `/dev/...`, and accepts an
-  empty type or `auto` to probe the volume. `umount2` maps to `umount` and
-  ignores its flags.
+- **Mounts:** `mount` validates the target, resolves `/dev/...`, accepts an
+  empty type or `auto` to probe the volume and supports `MS_BIND` directory
+  bind mounts. `umount2` maps to `umount` and ignores its flags; mount
+  propagation and recursive bind remain incomplete.
 - **Time:** `time`, `gettimeofday`, `settimeofday` (root-only),
   `clock_gettime`/`clock_getres`, `clock_nanosleep` (REALTIME/MONOTONIC;
   `TIMER_ABSTIME` is handled), `nanosleep`, `utime`/`utimes`/`utimensat`, and
@@ -106,20 +106,20 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
   and `MAP_LOCKED` populates/marks the mapping immediately; fork/exec do not
   inherit locks. `membarrier` supports only the query command; `getcpu`
   reports CPU/node zero.
-- **No-op/compatibility calls:** `fadvise64` always succeeds; `syncfs` calls
-  `sync`; `fsync`/`fdatasync` validate the fd and succeed because writes are
-  synchronous; `personality` stores and returns the previous value; `prctl`
-  implements only `PR_SET_NAME`/`PR_GET_NAME`. `sethostname`/`setdomainname`
-  are root-only and copy at most 64 characters; the domain name is stored in
-  the `version` field because the five-field `uname` structure has no
-  domainname field.
+- **No-op/compatibility calls:** `fadvise64`/`fadvise64_64` accept their
+  arguments without page-cache policy; `syncfs` calls `sync`; `fsync`/
+  `fdatasync` validate the fd and rely on driver writeback; `personality`
+  stores and returns the previous value; `prctl` covers only the subset
+  documented in [linux-cap.md](linux-cap.md) and [security.md](security.md),
+  not the full option set. `sethostname`/`setdomainname` require CAP_SYS_ADMIN
+  and copy at most 64 characters.
 - **Sysinfo/rlimits:** `sysinfo` reports uptime, real-buddy total/free RAM
   (DMA + lowmem + highmem), process count and zero load/swap; its 32-bit
   `totalram`/`freeram` ABI fields clamp rather than wrap above 4 GiB (the
   `/proc/meminfo` view reports the full usable total in kB). `getrusage`
-  reports self times and zero child accounting;
+  reports self times and reaped-child accounting;
   `getrlimit`/`setrlimit`/`prlimit64` operate on per-task limits.
-  `reboot` requires euid 0, validates Linux reboot magic values, powers off via
+  `reboot` requires CAP_SYS_ADMIN, validates Linux reboot magic values, powers off via
   the QEMU ACPI port or resets through the keyboard controller; other commands
   fall through to a halt loop.
 - **File offset and time width:** the user ABI is 32-bit. `llseek` and the
@@ -136,20 +136,22 @@ vendored Linux headers promise versus what this kernel implements).
 fanout/TPACKET_V1 rings, `AF_NETLINK/NETLINK_ROUTE` dumps and basic setters,
 and `AF_UNIX` socketpair/named stream sockets are implemented through both
 `socketcall` and direct syscalls; `sendmmsg`/`recvmmsg` work for `mmsghdr`
-arrays.  IPv6 has Ethernet NDP/SLAAC/DHCPv6, while the subsystem still has
+arrays. IPv6 has Ethernet NDP/SLAAC/DHCPv6, while the subsystem still has
 documented compatibility gaps (see [net.md](net.md)). Shared-VM threads,
 shared CLONE_FILES/CLONE_FS/CLONE_SIGHAND objects, `gettid`, `tkill`/`tgkill`,
-`kill` fanout, `rt_tgsigqueueinfo`, `exit_group`, futex WAIT/WAKE/REQUEUE/PI/
-WAKE_OP and `futex_waitv`, robust-list exit walking, rseq registration,
-clone3, unshare/UTS namespaces, exec sibling termination and single-CPU
-affinity stubs are implemented. No System V IPC, POSIX message queues, AIO,
-`epoll`/`eventfd`/`timerfd`/`signalfd`, `inotify`/`fanotify`, `openat2`,
-`seccomp`, `bpf`, `keyctl`, `arch_prctl` or `setns` are implemented. Unknown
-syscall numbers return `-ENOSYS`. `clone` without CLONE_THREAD remains a COW
-process. Full isolation for NEWNET/IPC/PID/USER/CGROUP and PI priority
-boosting remain partial; see [threads.md](threads.md).
-The classic `mmap` syscall (number 90) is not defined; userland uses `mmap2`
-(192). There is no legacy 16-bit uid/gid ABI.
+`kill` fanout, `rt_sigqueueinfo`/`rt_tgsigqueueinfo`, `exit_group`, futex
+WAIT/WAKE/REQUEUE/PI/WAKE_OP and `futex_waitv`, robust-list exit walking, rseq
+registration, clone3, namespaces with `/proc/<pid>/ns` handles and `setns`,
+exec sibling termination and single-CPU affinity stubs are implemented.
+System V IPC, POSIX message queues, AIO, `epoll`/`eventfd`/`timerfd`/
+`signalfd`, `inotify`/`fanotify`, keyctl and cgroupfs are implemented as
+documented in [linux-cap.md](linux-cap.md). Not implemented: `openat2`,
+`seccomp`, `bpf`, `arch_prctl`, io_uring, memfd and other post-baseline
+interfaces; full namespace isolation, mount propagation and cgroup controller
+semantics remain partial. Unknown syscall numbers return `-ENOSYS`.
+`clone` without CLONE_THREAD remains a COW process. The classic `mmap` syscall
+(90) and `mmap2` (192) are both defined. There is no legacy 16-bit uid/gid
+ABI.
 
 ## Syscall table
 
@@ -358,7 +360,7 @@ shown without the `SYS_` prefix.
 
 ## Phase 1–4 dispatch additions
 
-The following numbers were added during the legacy/thread/UAPI completion phases. Their detailed support status (working adapter or explicit subsystem placeholder) is recorded in [syscall-plan.md](syscall-plan.md); entry here means the number is recognized by `syscall_handler` rather than reaching the unknown-syscall path.
+The following numbers were added during the legacy/thread/UAPI completion phases. Remaining gaps for these and baseline calls are tracked in [syscall-plan.md](syscall-plan.md); entry here means the number is recognized by `syscall_handler` rather than reaching the unknown-syscall path.
 
 | Nr | Syscall | Phase-added dispatch |
 | --- | --- | --- |

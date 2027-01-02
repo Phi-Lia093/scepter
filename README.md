@@ -9,8 +9,7 @@ Clang/LLD; it does not invoke CMake, Ninja or Python.  It builds the kernel and
 boot loader, the pinned musl sysroot, static BusyBox, the Scepter-specific
 musl userland, an initramfs, all disk parts, and a bootable 128 MiB disk image.
 
-The current ABI, CPU, boot and hardware plan is in
-[docs/roadmap.md](docs/roadmap.md).  Current implementation references:
+Current implementation references:
 [driver/CPU/memory reference](docs/drivers.md),
 [syscall reference](docs/syscalls.md),
 [Linux UAPI support on x86](docs/linux-cap.md), the
