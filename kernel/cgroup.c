@@ -169,12 +169,15 @@ static int cg_has_children(uint32_t id)
 
 static int cg_has_tasks(uint32_t id)
 {
+    int found = 0;
+    unsigned long tl_flags = tasklist_lock_irqsave();
     list_head_t *pos, *tl = task_list_head();
     list_for_each(pos, tl) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
-        if (t->pid != 0 && t->cgroup_id == id) return 1;
+        if (t->pid != 0 && t->cgroup_id == id) { found = 1; break; }
     }
-    return 0;
+    tasklist_unlock_irqrestore(tl_flags);
+    return found;
 }
 
 /* ---- small string helpers ---- */
@@ -293,6 +296,12 @@ static int cg_generate(cg_node_t *n, int ftype, cgbuf_t *b)
     switch (ftype) {
     case CG_FILE_TASKS:
     case CG_FILE_PROCS: {
+        /* Snapshot ids under the tasklist lock, then format outside it:
+         * cg_putu/cg_reserve may kalloc (allocator lock must not nest inside
+         * the tasklist lock). */
+        uint32_t ids[512];
+        int nids = 0;
+        unsigned long tl_flags = tasklist_lock_irqsave();
         list_head_t *pos, *tl = task_list_head();
         list_for_each(pos, tl) {
             task_struct_t *t = list_entry(pos, task_struct_t, task_list);
@@ -303,7 +312,12 @@ static int cg_generate(cg_node_t *n, int ftype, cgbuf_t *b)
             if (ftype == CG_FILE_PROCS)
                 nr = pidns_tgid_in(t, current->pid_ns);
             if (!nr) continue;
-            cg_putu(b, nr); cg_puts(b, "\n");
+            if (nids < 512)
+                ids[nids++] = nr;
+        }
+        tasklist_unlock_irqrestore(tl_flags);
+        for (int i = 0; i < nids; i++) {
+            cg_putu(b, ids[i]); cg_puts(b, "\n");
         }
         return 0;
     }
@@ -549,12 +563,14 @@ static int cgfs_write(void *fp, const void *buf, size_t count)
             } else {
                 task_struct_t *leader = pidns_find_tgid(current->pid_ns, (int)v);
                 if (!leader) return -ESRCH;
+                unsigned long tl_flags = tasklist_lock_irqsave();
                 list_head_t *pos, *tl = task_list_head();
                 list_for_each(pos, tl) {
                     task_struct_t *t = list_entry(pos, task_struct_t, task_list);
                     if (t->pid != 0 && t->tgid == leader->tgid)
                         t->cgroup_id = n->id;
                 }
+                tasklist_unlock_irqrestore(tl_flags);
             }
         }
         return (int)count;
@@ -621,20 +637,24 @@ static int cgfs_write(void *fp, const void *buf, size_t count)
     if (f->ftype == CG_FILE_FREEZER) {
         if (!strncmp(tmp, "FROZEN", 6)) {
             n->frozen = 1;
+            unsigned long tl_flags = tasklist_lock_irqsave();
             list_head_t *pos, *tl = task_list_head();
             list_for_each(pos, tl) {
                 task_struct_t *t = list_entry(pos, task_struct_t, task_list);
                 if (t->pid != 0 && t->cgroup_id == n->id)
                     t->wait_ticks = 0;
             }
+            tasklist_unlock_irqrestore(tl_flags);
         } else if (!strncmp(tmp, "THAWED", 6)) {
             n->frozen = 0;
+            unsigned long tl_flags = tasklist_lock_irqsave();
             list_head_t *pos, *tl = task_list_head();
             list_for_each(pos, tl) {
                 task_struct_t *t = list_entry(pos, task_struct_t, task_list);
                 if (t->pid != 0 && t->cgroup_id == n->id)
                     t->wait_ticks = 0;
             }
+            tasklist_unlock_irqrestore(tl_flags);
         } else return -EINVAL;
         return (int)count;
     }

@@ -2805,6 +2805,7 @@ int sys_getpriority(int which, int who)
     extern list_head_t *task_list_head(void);
     list_head_t *pos; int found = 0; int best = 20;
     uint32_t target = (uint32_t)(who ? who : (which == 1 ? (int)current->pgid : (int)current->uid));
+    unsigned long tl_flags = tasklist_lock_irqsave();
     list_for_each(pos, task_list_head()) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         if (t->pid == 0) continue;
@@ -2812,6 +2813,7 @@ int sys_getpriority(int which, int who)
         if (which == 2 && t->uid != target) continue;
         found = 1; if (t->priority < best) best = t->priority;
     }
+    tasklist_unlock_irqrestore(tl_flags);
     if (!found) return -ESRCH;
     int v = 20 - best;
     return v < 1 ? 1 : (v > 40 ? 40 : v);
@@ -2851,15 +2853,19 @@ int sys_setpriority(int which, int who, int niceval)
             int any = 0;
             uint32_t pg = who ? (uint32_t)who : current->pgid;
             uint32_t uid = who ? (uint32_t)who : current->uid;
+            int err = 0;
+            unsigned long tl_flags = tasklist_lock_irqsave();
             list_for_each(pos, task_list_head()) {
                 task_struct_t *t = list_entry(pos, task_struct_t, task_list);
                 if (t->pid == 0) continue;
                 if (which == 1 && t->pgid != pg) continue;
                 if (which == 2 && t->uid != uid) continue;
                 int r = setpriority_one(t, niceval);
-                if (r < 0) return r;
+                if (r < 0) { err = r; break; }
                 any = 1;
             }
+            tasklist_unlock_irqrestore(tl_flags);
+            if (err) return err;
             return any ? 0 : -ESRCH;
         }
     }
@@ -3570,11 +3576,13 @@ static int count_user_procs(void)
     int n = 0;
     extern list_head_t *task_list_head(void);
     list_head_t *pos;
+    unsigned long tl_flags = tasklist_lock_irqsave();
     list_for_each(pos, task_list_head()) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         if (t->pid != 0 && t->state != TASK_ZOMBIE)
             n++;
     }
+    tasklist_unlock_irqrestore(tl_flags);
     return n;
 }
 
@@ -5419,16 +5427,19 @@ static int sys_ioprio_set_legacy(int which, int who, int ioprio)
     uint32_t pg = who ? (uint32_t)who : current->pgid;
     uint32_t uid = who ? (uint32_t)who : current->uid;
     list_head_t *pos;
-    int any = 0;
+    int any = 0, err = 0;
+    unsigned long tl_flags = tasklist_lock_irqsave();
     list_for_each(pos, task_list_head()) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         if (t->pid == 0) continue;
         if (which == 2 && t->pgid != pg) continue;
         if (which == 3 && t->uid != uid) continue;
         int r = ioprio_set_one(t, ioprio);
-        if (r < 0) return r;
+        if (r < 0) { err = r; break; }
         any = 1;
     }
+    tasklist_unlock_irqrestore(tl_flags);
+    if (err) return err;
     return any ? 0 : -ESRCH;
 }
 static int ioprio_rank(int ioprio)
@@ -5453,6 +5464,7 @@ static int sys_ioprio_get_legacy(int which, int who)
     uint32_t uid = who ? (uint32_t)who : current->uid;
     list_head_t *pos;
     int found = 0, best = 0, bestrank = 1000;
+    unsigned long tl_flags = tasklist_lock_irqsave();
     list_for_each(pos, task_list_head()) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         if (t->pid == 0) continue;
@@ -5463,6 +5475,7 @@ static int sys_ioprio_get_legacy(int which, int who)
             found = 1; best = t->ioprio; bestrank = r;
         }
     }
+    tasklist_unlock_irqrestore(tl_flags);
     return found ? best : -ESRCH;
 }
 

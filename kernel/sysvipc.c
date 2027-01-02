@@ -464,6 +464,7 @@ static void sem_undo_record(task_struct_t *task, int semid, int num, int op)
 static void sem_clear_undo(int semid, int semnum)
 {
     list_head_t *pos;
+    unsigned long tl_flags = tasklist_lock_irqsave();
     list_for_each(pos, task_list_head()) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         for (int i = 0; i < 8; i++)
@@ -472,6 +473,7 @@ static void sem_clear_undo(int semid, int semnum)
                 else if (semnum < SEM_NSEM) t->sem_undo[i].adj[semnum] = 0;
             }
     }
+    tasklist_unlock_irqrestore(tl_flags);
 }
 struct sembuf_x { uint16_t num, op, flg; };
 
@@ -596,12 +598,14 @@ static int sem_nwait(vsem_t *s, int num, int zero)
 {
     int n = 0;
     list_head_t *pos;
+    unsigned long tl_flags = tasklist_lock_irqsave();
     list_for_each(pos, task_list_head()) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         if (t->sem_wait_id == s->id && t->sem_wait_num == num &&
             t->sem_wait_zero == (uint8_t)zero)
             n++;
     }
+    tasklist_unlock_irqrestore(tl_flags);
     return n;
 }
 int sys_semctl(int id, int semnum, int cmd, unsigned long arg)

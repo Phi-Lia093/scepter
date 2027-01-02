@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# P3.4: waitqueue/scheduler/timer + signal/delivery-state lock coverage (UP, non-preemptible).
+# P3.5: waitqueue/scheduler/timer/signal + task-list reader locks (UP, non-preemptible).
 # Extend this script as later P3 subparts add MM/VFS/IPC/driver lock coverage.
 #
 # Usage: bash tools/test_p3.sh
@@ -108,7 +108,7 @@ if ! build_stress_init; then
 fi
 ok
 
-step "default boot + P3 stress: wait/pipe/signal/ITIMER/kill/RT/frame"
+step "default boot + P3 stress: signals/ITIMER/kill/RT/sysinfo/prio"
 boot_stress "$SCEPTER_BUILD/p3-stress-serial.log" "$SCEPTER_BUILD/p3-stress-run.log"
 grep -aq '\[CONC\] selftest PASS' "$SCEPTER_BUILD/p3-stress-serial.log" || fail "concurrency selftest missing"
 ok
@@ -167,7 +167,7 @@ fi
 ok
 
 {
-    echo "part=P3.4"
+    echo "part=P3.5"
     echo "git_rev=$(git rev-parse HEAD)"
     echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "kernel_sha256=$(sha256sum "$SCEPTER_BUILD/kernel/kernel.elf" | awk '{print $1}')"

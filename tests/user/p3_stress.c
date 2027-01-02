@@ -16,6 +16,8 @@
 #include <sys/mount.h>
 #include <sys/select.h>
 #include <sys/time.h>
+#include <sys/resource.h>
+#include <sys/sysinfo.h>
 #include <sys/reboot.h>
 #include <sys/syscall.h>
 #include <fcntl.h>
@@ -212,6 +214,21 @@ int main(void)
         if (!wait_status(p, 0))
             failures++;
         if (sigprocmask(SIG_UNBLOCK, &set, NULL) != 0)
+            failures++;
+    }
+
+    /* Task-list reader coverage outside the scheduler: sysinfo procs count,
+     * getpriority/setpriority process-group scans. */
+    {
+        struct sysinfo si;
+        memset(&si, 0, sizeof(si));
+        if (sysinfo(&si) != 0 || si.procs == 0)
+            failures++;
+        errno = 0;
+        int pr = getpriority(PRIO_PGRP, 0);
+        if (pr == -1 && errno != 0)
+            failures++;
+        if (setpriority(PRIO_PGRP, 0, 5) != 0)
             failures++;
     }
 

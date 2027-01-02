@@ -280,10 +280,12 @@ static void pi_recompute(void)
 {
     futex_init_once();
     list_head_t *pos;
+    unsigned long tl_flags = tasklist_lock_irqsave();
     list_for_each(pos, task_list_head()) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         if (t->pi_policy >= 0) sched_pi_clear_boost(t);
     }
+    tasklist_unlock_irqrestore(tl_flags);
     for (int iter = 0; iter < 16; iter++) {
         int changed = 0;
         for (int s = 0; s < 64; s++) {

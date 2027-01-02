@@ -52,11 +52,13 @@ static uint64_t timer_now(const posix_timer_t *t)
     } else {
         extern list_head_t *task_list_head(void);
         list_head_t *tl = task_list_head(), *p;
+        unsigned long tl_flags = tasklist_lock_irqsave();
         list_for_each(p, tl) {
             task_struct_t *u = list_entry(p, task_struct_t, task_list);
             if (u->pid != 0 && u->tgid == t->owner_tgid)
                 ticks += (uint64_t)u->uticks + u->sticks;
         }
+        tasklist_unlock_irqrestore(tl_flags);
     }
     return ticks * 10000000ULL;
 }

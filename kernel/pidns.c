@@ -267,6 +267,9 @@ void pidns_mark_dead(uint32_t ns)
 
 void pidns_kill_all(uint32_t ns, task_struct_t *except)
 {
+    uint32_t targets[1024];
+    int n = 0;
+    unsigned long flags = tasklist_lock_irqsave();
     list_head_t *pos, *tl = task_list_head();
     list_for_each(pos, tl) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
@@ -274,6 +277,10 @@ void pidns_kill_all(uint32_t ns, task_struct_t *except)
             continue;
         if (pidns_nr_in(t, ns) == 0)
             continue;
-        (void)send_signal_info(t->pid, SIGKILL, NULL);
+        if (n < 1024)
+            targets[n++] = t->pid;
     }
+    tasklist_unlock_irqrestore(flags);
+    for (int i = 0; i < n; i++)
+        (void)send_signal_info(targets[i], SIGKILL, NULL);
 }

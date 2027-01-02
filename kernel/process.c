@@ -288,12 +288,14 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags,
     /* RLIMIT_NPROC: cap the number of processes for this real UID. */
     if (parent->rlimit_cur[RLIMIT_NPROC] != RLIM_INFINITY) {
         unsigned long n = 0;
+        unsigned long tl_flags = tasklist_lock_irqsave();
         list_head_t *pos, *tl = task_list_head();
         list_for_each(pos, tl) {
             task_struct_t *t = list_entry(pos, task_struct_t, task_list);
             if (t->pid != 0 && t->uid == parent->uid)
                 n++;
         }
+        tasklist_unlock_irqrestore(tl_flags);
         if (n >= parent->rlimit_cur[RLIMIT_NPROC])
             return -EAGAIN;
     }
@@ -577,12 +579,14 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
         return -EINVAL;
     if (parent->rlimit_cur[RLIMIT_NPROC] != RLIM_INFINITY) {
         unsigned long n = 0;
+        unsigned long tl_flags = tasklist_lock_irqsave();
         list_head_t *tl = task_list_head(), *lp;
         list_for_each(lp, tl) {
             task_struct_t *t = list_entry(lp, task_struct_t, task_list);
             if (t->pid != 0 && t->uid == parent->uid)
                 n++;
         }
+        tasklist_unlock_irqrestore(tl_flags);
         if (n >= parent->rlimit_cur[RLIMIT_NPROC])
             return -EAGAIN;
     }
@@ -2003,14 +2007,16 @@ int process_group_in_session(int pgid, int sid)
 {
     list_head_t *head = task_list_head();
     list_head_t *pos;
+    int found = 0;
     if (pgid <= 0)
         return 0;
+    unsigned long tl_flags = tasklist_lock_irqsave();
     list_for_each(pos, head) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
-        if ((int)t->pgid == pgid && (int)t->sid == sid)
-            return 1;
+        if ((int)t->pgid == pgid && (int)t->sid == sid) { found = 1; break; }
     }
-    return 0;
+    tasklist_unlock_irqrestore(tl_flags);
+    return found;
 }
 
 /* ============================================================================

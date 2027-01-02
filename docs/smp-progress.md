@@ -25,7 +25,7 @@ last verified mode (UP, non-preemptible) until its own gate says otherwise.
 | P0 | baseline, config scaffolding (`ARCH`, `CONFIG_*`, `QEMU_SMP`/`MACHINE`), P0 test | **done** | `d5b3fb8` | `bash tools/test_p0.sh` (+ `P0_MATRIX=1`) |
 | P1 | mechanical `/arch/ia32` split (no behaviour change) | **done** | `ba91784` | `bash tools/test_p1.sh` (+ `P1_MATRIX=1`) |
 | P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | **done** | `f38f1a6` | `bash tools/test_p2.sh` (+ `P2_MATRIX=1 P2_DEBUG_MATRIX=1`) |
-| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.4 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
+| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.5 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
 | P4 | UP preemption (voluntary then tick) | pending | | |
 | P5 | per-CPU model, still CPU0 online | pending | | |
 | P6 | AP trampoline/INIT-SIPI, parked APs, IPIs/TLB shootdown | pending | | |
@@ -518,7 +518,56 @@ delivery path).
 * No new stress phase was needed for P3.4 (the existing signal handler /
   sigtimedwait phases cover the delivery path); the init hash is unchanged.
 
-## P3.5–P8 — pending
+### P3.5 — remaining read-mostly task-list readers (done)
+
+Delivered in the P3.5 commit:
+
+* **cgroup:** `cg_has_tasks`, tasks/procs generation (snapshots ids under the
+  tasklist lock, formats/allocates outside it), `cgroup.procs` migration and
+  freezer wait-tick resets take the tasklist lock around task-list walks.
+* **POSIX timers / SysV IPC / futex PI:** `posix_timer_owner_ticks` aggregate
+  scan, `sem_clear_undo`, SysV sem waiters count and `futex` `pi_recompute`
+  boost scan take the tasklist lock.
+* **syscall/process readers:** `sys_getpriority`, `sys_setpriority` pgrp/uid
+  loops, legacy `ioprio_set/get` loops, `count_user_procs`, fork/clone
+  RLIMIT_NPROC counts and `process_group_in_session` take the tasklist lock.
+* **pidns kill-all:** `pidns_kill_all` snapshots target pids under the
+  tasklist lock and sends SIGKILL after dropping it.
+* **Stress:** `tests/user/p3_stress.c` adds `sysinfo()` procs count and
+  `getpriority(PRIO_PGRP)`/`setpriority(PRIO_PGRP)` calls, exercising the
+  converted syscall/process readers in addition to all prior signal/timer/
+  wait/pipe phases.
+
+### P3.5 verification record
+
+Run: `P3_MATRIX=1 P3_DEBUG_MATRIX=1 bash tools/test_p3.sh` — **PASS (9
+checks)**.
+
+* Default and DEBUG_LOCKS stress: `P3STRESS PASS (0 failures)`.
+* DEBUG_LOCKS: `[LOCKDEP] order selftest PASS (violations=1)`; no lock
+  warnings or `[ATOMIC]` reports across the new task-list reader paths.
+* Default and DEBUG_LOCKS model matrices: all five models PASS.
+* Kernel SHA-256 `6840c3c2f34240cd246a868c788cd17066c107bcc09603c07c3f4ca5a3bd840f`,
+  image SHA-256 `f38f4089dd56373c42aafc4bb314e20a669d3addeaf2062c7939237d63a23d2b`,
+  stress init SHA-256 `b289ffca34ff26811fd73b9a936f191bdadb4555da4f38be688959ed9cb7d38a`
+  (`build/p3-baseline.txt`; logs `build/p3-*`).
+
+### P3.5 deviations / remaining P3 work
+
+* The two task-list walks in `do_exit_common` (exit_group thread teardown and
+  fatal-signal/thread-group teardown) still iterate without the tasklist lock
+  because their bodies perform `robust_list_walk`, user copies, mm puts and
+  wakeups; exit/reap handshake + children-list/wait4/waitid locking is P3.6.
+* `task_list_head()` is now used under a lock everywhere except those exit
+  loops; remaining readers of `task->children` (wait4/waitid, exit reparent)
+  and `pidns_table` state are P3.6.
+* Task lookups still return unpinned pointers (P5 refs); scheduler state
+  transitions (STOP/READY/ZOMBIE) need consistent sched-lock coverage in
+  P3.6/P5.
+* MM/VMA/pagecache/swap, VFS/files/events/block, IPC/AIO/net/futex/PI/
+  ptrace and remaining drivers/console/panic are still pending (P3.7+).
+
+## P3.6–P8 — pending
 
 Each Part's exact deliverables, gates and risks are in the audit plan:
 §7 (P0–P8), §6.5/§6.6 (memory/AP boot), §6.8/§6.9 (locking/transitional
