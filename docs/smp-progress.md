@@ -25,7 +25,7 @@ last verified mode (UP, non-preemptible) until its own gate says otherwise.
 | P0 | baseline, config scaffolding (`ARCH`, `CONFIG_*`, `QEMU_SMP`/`MACHINE`), P0 test | **done** | `d5b3fb8` | `bash tools/test_p0.sh` (+ `P0_MATRIX=1`) |
 | P1 | mechanical `/arch/ia32` split (no behaviour change) | **done** | `ba91784` | `bash tools/test_p1.sh` (+ `P1_MATRIX=1`) |
 | P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | **done** | `f38f1a6` | `bash tools/test_p2.sh` (+ `P2_MATRIX=1 P2_DEBUG_MATRIX=1`) |
-| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.6 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
+| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.7 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
 | P4 | UP preemption (voluntary then tick) | pending | | |
 | P5 | per-CPU model, still CPU0 online | pending | | |
 | P6 | AP trampoline/INIT-SIPI, parked APs, IPIs/TLB shootdown | pending | | |
@@ -627,7 +627,63 @@ checks)**.
   the busybox echo child in this initramfs can return non-zero; exec itself
   runs and the parent reaps it normally.
 
-## P3.7–P8 — pending
+### P3.7 — children-list lock and exit/reap/children handshake (done)
+
+Delivered in the P3.7 commit:
+
+* **Per-parent `children_lock`** (`LOCK_CLASS_CHILDREN=6`, outermost):
+  added to `task_struct_t`, initialized for the kernel task and every
+  allocated task.  `task_children_add()` / `task_children_del()` wrap
+  sibling-list insertion/removal under the parent's lock.
+* **Exit/reparent:** `do_exit_common()` snapshots its children under
+  `task->children_lock`, then (outside the lock) handles ptrace detach,
+  auto-reaps zombie children, sends pdeathsig, finds init/subreaper and moves
+  surviving children with `task_children_del`/`task_children_add`; the exiting
+  leader removes itself from its parent's children list under the parent's
+  lock.  Reparenting now links into the reaper's list atomically with its
+  `children_lock`.
+* **Wait/reap:** `sys_wait4()` and `sys_waitid()` snapshot `parent->children`
+  under the children lock each loop iteration (cap 512), scan the snapshot,
+  and reap through `task_children_del` + `remove_task` + `free_task` outside
+  the children lock.  `fork` adds children through `task_children_add`;
+  `fork_cleanup_failed` removes via the parent helper.
+* **Ptrace:** trace-child, attach and restore-parent sibling moves use the
+  parent helpers (no raw `list_del/list_add_tail` on task children lists).
+* **Stress additions:** two orphan rounds (child exits, grandchild reparented
+  to PID 1 and reaped by `waitpid(-1)` with status 42) and two zombie
+  auto-reap rounds (grandchild exits before its parent; parent exit reaps the
+  zombie; `waitpid(-1, WNOHANG)` returns ECHILD), plus all prior phases.
+
+### P3.7 verification record
+
+Run: `P3_MATRIX=1 P3_DEBUG_MATRIX=1 bash tools/test_p3.sh` — **PASS (9
+checks)**.
+
+* Default and DEBUG_LOCKS stress: `P3STRESS PASS (0 failures)` including
+  reparent/auto-reap and exec/exit_group.
+* DEBUG_LOCKS: `[LOCKDEP] order selftest PASS (violations=1)`; no lock
+  warnings or `[ATOMIC]` reports.
+* Default and DEBUG_LOCKS model matrices: all five models PASS.
+* Kernel SHA-256 `15b157f634e62bb34d8c8bd7c3c1c8ec3d6cc2687468053f264710ec47cdb785`,
+  image SHA-256 `e82c401ec7e351123dbad43f60fd4e66a26599e510c8bdf6f858e89108d21bdc`,
+  stress init SHA-256 `bc62c1128089784f44595654bf0f543d7c2d4ad3d5e35fe405ba8b0f159f1ecc`
+  (`build/p3-baseline.txt`; logs `build/p3-*`).
+
+### P3.7 deviations / remaining P3 work
+
+* Children/wait snapshots return unpinned `task_struct` pointers (safe on
+  UP/IF=0; P5 must add task refs/pinning and revalidate after sleeping).
+  Snapshot caps are 256 (exit) / 512 (wait); larger sets are not fully
+  handled in one pass.
+* `pidns_table` state (`pidns_create`/`parent`/`alloc_nr`/`mark_dead`) is
+  still unlocked; `sys_tkill`/`tgkill`/`rt_sigqueueinfo` task reads are not
+  pinned; wait stop/continue flag updates still use direct task writes.
+  P3.8 covers pidns/task-state leftovers.
+* `mm/highmem.c` retains nested irq_save kmap slots (needs per-CPU kmap in
+  P5/P6); AHCI/driver state, pagecache/VMA/swap, VFS/files/events, IPC/AIO/
+  net/futex PI/ptrace and console/panic remain P3.8+.
+
+## P3.8–P8 — pending
 
 Each Part's exact deliverables, gates and risks are in the audit plan:
 §7 (P0–P8), §6.5/§6.6 (memory/AP boot), §6.8/§6.9 (locking/transitional

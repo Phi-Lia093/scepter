@@ -161,33 +161,39 @@ static void do_exit_common(int status, int group)
     
     /* Reparent children to init (PID 1) or auto-reap them.  Non-leader
      * threads never own a child list entry of their own. */
-    if (is_leader && !list_empty(&task->children)) {
-        
-        list_for_each_safe(pos, tmp, &task->children) {
-            task_struct_t *child = list_entry(pos, task_struct_t, sibling);
-            
+    if (is_leader) {
+        task_struct_t *kids[256];
+        int nkids = 0;
+        unsigned long cl_flags = spin_lock_irqsave(&task->children_lock);
+        list_for_each(pos, &task->children) {
+            if (nkids < 256)
+                kids[nkids++] = list_entry(pos, task_struct_t, sibling);
+        }
+        spin_unlock_irqrestore(&task->children_lock, cl_flags);
+
+        for (int ki = 0; ki < nkids; ki++) {
+            task_struct_t *child = kids[ki];
             if (child->ptrace_traced && child->ptracer_pid == task->pid)
                 ptrace_tracer_exit(task, child);
 
             if (child->state == TASK_ZOMBIE) {
                 /* Auto-reap zombie children */
-                list_del(&child->sibling);
+                task_children_del(task, child);
                 remove_task(child);
                 free_task(child);
             } else {
                 if (child->pdeathsig > 0 && child->pdeathsig < NSIG)
                     send_signal(child->pid, child->pdeathsig);
-                /* Reparent to init (PID 1): actually link the child into
-                 * init's children list so it can be reaped later */
+                /* Reparent to init (PID 1) or subreaper, linking into the
+                 * new parent's children list so it can be reaped later. */
                 task_struct_t *init_task = find_task_by_pid(1);
                 task_struct_t *reaper = find_subreaper_ancestor(task);
                 if (!reaper) reaper = init_task;
-                list_del(&child->sibling);
+                task_children_del(task, child);
                 if (reaper && reaper != task) {
                     child->ppid = reaper->pid;
-                    list_add_tail(&child->sibling, &reaper->children);
+                    task_children_add(reaper, child);
                 } else {
-                    /* No init yet (or init itself is exiting): orphan it */
                     child->ppid = 1;
                 }
             }
@@ -206,8 +212,9 @@ static void do_exit_common(int status, int group)
     sched_mark_zombie(task,
         (task->pid != task->tgid || task->exit_signal == 0) ? 1 : 0);
     if (is_leader && task->exit_signal == 0) {
-        if (task->sibling.next && task->sibling.next != &task->sibling)
-            list_del(&task->sibling);
+        task_struct_t *parent = find_task_by_pid(task->ppid);
+        if (parent)
+            task_children_del(parent, task);
         INIT_LIST_HEAD(&task->sibling);
     }
     
@@ -271,8 +278,9 @@ static void fork_cleanup_failed(task_struct_t *child)
     if (!child) return;
     
     /* Unlink from parent's children list (if still linked) */
-    if (child->sibling.next != NULL) {
-        list_del(&child->sibling);
+    {
+        task_struct_t *p = find_task_by_pid(child->ppid);
+        if (p) task_children_del(p, child);
     }
     
     /* free_task frees user pages, page tables, kernel stack + task struct */
@@ -425,7 +433,7 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags,
     child->ioprio = parent->ioprio;
     
     /* Add child to its parent's (or CLONE_PARENT grandparent's) child list. */
-    list_add_tail(&child->sibling, &list_parent->children);
+    task_children_add(list_parent, child);
     
     /* Duplicate file descriptors, unless CLONE_FILES shares the table. */
     list_head_t *pos;
@@ -1002,9 +1010,17 @@ int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
     for (;;) {
         int found_child = 0;
         int found_live = 0;
-        list_head_t *pos, *tmp;
-        list_for_each_safe(pos, tmp, &parent->children) {
-            task_struct_t *child = list_entry(pos, task_struct_t, sibling);
+        task_struct_t *kids[512];
+        int nkids = 0;
+        unsigned long cl_flags = spin_lock_irqsave(&parent->children_lock);
+        list_head_t *pos;
+        list_for_each(pos, &parent->children) {
+            if (nkids < 512)
+                kids[nkids++] = list_entry(pos, task_struct_t, sibling);
+        }
+        spin_unlock_irqrestore(&parent->children_lock, cl_flags);
+        for (int ki = 0; ki < nkids; ki++) {
+            task_struct_t *child = kids[ki];
             int child_pid_ns = (int)pidns_tgid_in(child, pidns_own_ns(parent));
             if (pid > 0 && child_pid_ns != pid) continue;
             if (pid == 0 && child->pgid != parent->pgid) continue;
@@ -1025,7 +1041,7 @@ int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
                         return -EFAULT;
                 }
                 wait_account_child(parent, child);
-                list_del(&child->sibling);
+                task_children_del(parent, child);
                 remove_task(child);
                 free_task(child);
                 return cpid;
@@ -1108,9 +1124,17 @@ int sys_waitid(int which, int pid, void *uinfo, int options, void *rusage)
     for (;;) {
         int found_live = 0;
         int any = 0;
-        list_head_t *pos, *tmp;
-        list_for_each_safe(pos, tmp, &parent->children) {
-            task_struct_t *child = list_entry(pos, task_struct_t, sibling);
+        task_struct_t *kids[512];
+        int nkids = 0;
+        unsigned long cl_flags = spin_lock_irqsave(&parent->children_lock);
+        list_head_t *pos;
+        list_for_each(pos, &parent->children) {
+            if (nkids < 512)
+                kids[nkids++] = list_entry(pos, task_struct_t, sibling);
+        }
+        spin_unlock_irqrestore(&parent->children_lock, cl_flags);
+        for (int ki = 0; ki < nkids; ki++) {
+            task_struct_t *child = kids[ki];
             int child_pid_ns = (int)pidns_tgid_in(child, pidns_own_ns(parent));
             if (which == 1 && child_pid_ns != pid) continue;
             if (which == 2 && child->pgid !=
@@ -1139,12 +1163,12 @@ int sys_waitid(int which, int pid, void *uinfo, int options, void *rusage)
                     wait_fill_rusage(child, &wru);
                     if (!valid_user_pointer(rusage, sizeof(wru)) ||
                         copy_to_user(rusage, &wru, sizeof(wru)) < 0) {
-                        list_del(&child->sibling); remove_task(child); free_task(child);
+                        task_children_del(parent, child); remove_task(child); free_task(child);
                         return -EFAULT;
                     }
                 }
                 wait_account_child(parent, child);
-                list_del(&child->sibling);
+                task_children_del(parent, child);
                 remove_task(child);
                 free_task(child);
                 return 0;

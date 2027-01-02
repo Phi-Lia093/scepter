@@ -357,9 +357,9 @@ void ptrace_fork_event(task_struct_t *parent, task_struct_t *child,
     child->ptrace_syscall_trace = 0;
     signal_raise_pending(child, SIGSTOP);
     if (tracer && tracer != child && tracer != parent) {
-        list_del(&child->sibling);
+        task_children_del(parent, child);
         child->ppid = tracer->pid;
-        list_add_tail(&child->sibling, &tracer->children);
+        task_children_add(tracer, child);
     }
     parent->ptrace_orig_eax = parent->syscall_active ? parent->syscall_nr : 0xffffffffu;
     ptrace_stop_common(parent, SIGTRAP, PTRACE_STOP_EVENT, child->pid,
@@ -437,8 +437,8 @@ static void ptrace_restore_parent(task_struct_t *t)
         return;
     task_struct_t *oldp = find_task_by_pid(t->ptrace_saved_ppid);
     if (oldp && oldp != current) {
-        list_del(&t->sibling);
-        list_add_tail(&t->sibling, &oldp->children);
+        task_children_del(current, t);
+        task_children_add(oldp, t);
         t->ppid = oldp->pid;
     }
     t->ptrace_saved_ppid = 0;
@@ -473,8 +473,8 @@ int sys_ptrace(int request, int pid, void *addr, void *data)
             return -EPERM;
         task_struct_t *oldp = find_task_by_pid(t->ppid);
         if (oldp) {
-            list_del(&t->sibling);
-            list_add_tail(&t->sibling, &current->children);
+            task_children_del(oldp, t);
+            task_children_add(current, t);
         }
         t->ptrace_saved_ppid = t->ppid;
         t->ppid = current->pid;

@@ -231,6 +231,7 @@ typedef struct task_struct {
     /* ---- Scheduler Links ---- */
     list_head_t   task_list;     /* Node in global task list */
     list_head_t   children;      /* Head of children list */
+    spinlock_t    children_lock; /* Protects children/sibling links */
     list_head_t   sibling;       /* Node in parent's children list */
     wait_queue_head_t wait;      /* Wait queue (for wait()/blocking) */
     void         *wait_node;     /* stack wait_queue_t while blocked */
@@ -514,6 +515,10 @@ void sched_block_current(void);
 void sched_set_state(task_struct_t *task, task_state_t state);
 void sched_mark_zombie(task_struct_t *task, int thread_reap);
 void sched_set_exit_code(task_struct_t *task, int exit_code);
+
+/* P3.7: parent->children list operations (class CHILDREN=6). */
+void task_children_add(task_struct_t *parent, task_struct_t *child);
+void task_children_del(task_struct_t *parent, task_struct_t *child);
 
 /* P3.2 raw task-list walk helpers (same lock as sched_lock for now; do not
  * call lookup/send/schedule helpers while holding it). */

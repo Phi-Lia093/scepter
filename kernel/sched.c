@@ -430,6 +430,7 @@ task_struct_t *alloc_task(void)
     /* Initialize lists and the private fd table. */
     INIT_LIST_HEAD(&task->task_list);
     INIT_LIST_HEAD(&task->children);
+    spin_lock_init(&task->children_lock, "children", LOCK_CLASS_CHILDREN);
     INIT_LIST_HEAD(&task->sibling);
     INIT_LIST_HEAD(&task->sigqueue);
     task->files = files_struct_alloc();
@@ -608,6 +609,25 @@ unsigned long tasklist_lock_irqsave(void)
 void tasklist_unlock_irqrestore(unsigned long flags)
 {
     spin_unlock_irqrestore(&sched_lock, flags);
+}
+
+void task_children_add(task_struct_t *parent, task_struct_t *child)
+{
+    if (!parent || !child) return;
+    unsigned long flags = spin_lock_irqsave(&parent->children_lock);
+    INIT_LIST_HEAD(&child->sibling);
+    list_add_tail(&child->sibling, &parent->children);
+    spin_unlock_irqrestore(&parent->children_lock, flags);
+}
+
+void task_children_del(task_struct_t *parent, task_struct_t *child)
+{
+    if (!parent || !child) return;
+    unsigned long flags = spin_lock_irqsave(&parent->children_lock);
+    if (child->sibling.next && child->sibling.prev &&
+        child->sibling.next != &child->sibling)
+        list_del(&child->sibling);
+    spin_unlock_irqrestore(&parent->children_lock, flags);
 }
 
 /* ============================================================================
@@ -1221,6 +1241,7 @@ void sched_init(void)
     /* Initialize lists */
     INIT_LIST_HEAD(&kernel_task.task_list);
     INIT_LIST_HEAD(&kernel_task.children);
+    spin_lock_init(&kernel_task.children_lock, "children", LOCK_CLASS_CHILDREN);
     INIT_LIST_HEAD(&kernel_task.sibling);
     INIT_LIST_HEAD(&kernel_task.sigqueue);
     kernel_task.files = files_struct_alloc();

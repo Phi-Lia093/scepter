@@ -140,7 +140,10 @@ lock (`signal_lock_irqsave`, class 112) for send/pending/sigqueue/signal
 syscalls; P3.4 extends it to do_signal pending consumption/action snapshots and
 external pending consumers via `signal_take_*`/`signal_raise_pending()`;
 RT siginfo allocation/free, user copies, do_exit and schedule happen outside
-it.  P3.6 adds scheduler task-state helpers (`sched_set_state`/`sched_mark_zombie`/
+it.  P3.7 adds a per-parent children lock (class 6) for `children`/`sibling` list
+operations: exit reparent/auto-reap, fork add, ptrace moves, and wait4/waitid
+children snapshots (reaping through helpers; destructors outside lock).
+P3.6 adds scheduler task-state helpers (`sched_set_state`/`sched_mark_zombie`/
 `sched_set_exit_code`), exit-group/exec task-list snapshots with destructors
 outside the lock, and resource (100)/DMA (76) irqsave spinlocks.  P3.5
 converts the remaining read-mostly task-list walks (cgroup, posix

@@ -251,6 +251,41 @@ int main(void)
         }
     }
 
+    /* Orphan reparent + zombie child auto-reap (exit children handshake). */
+    for (int round = 0; round < 2; round++) {
+        pid_t p = fork();
+        if (p == 0) {
+            pid_t g = fork();
+            if (g == 0) {
+                usleep(5000);
+                _exit(42);
+            }
+            _exit(0);
+        }
+        if (!wait_status(p, 0))
+            failures++;
+        int st = 0;
+        pid_t w;
+        do { w = waitpid(-1, &st, 0); } while (w < 0 && errno == EINTR);
+        if (w <= 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 42)
+            failures++;
+    }
+    for (int round = 0; round < 2; round++) {
+        pid_t p = fork();
+        if (p == 0) {
+            pid_t g = fork();
+            if (g == 0)
+                _exit(43);
+            usleep(20000);
+            _exit(0);
+        }
+        if (!wait_status(p, 0))
+            failures++;
+        int st = 0;
+        if (waitpid(-1, &st, WNOHANG) != -1 || errno != ECHILD)
+            failures++;
+    }
+
     /* select(0) timer waits and longer nanosleeps. */
     for (int i = 0; i < 8; i++) {
         struct timeval tv;
