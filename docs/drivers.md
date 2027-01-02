@@ -5,7 +5,9 @@ management, storage stack and their fallback chains as implemented in this
 tree. Driver behavior was checked against the source rather than only the
 comments. `driver/interface.txt` is a historical overview from an earlier
 revision (it still describes older AHCI/PIO defaults and removed network
-syscalls); use this document for the current behavior.
+syscalls); use this document for the current behavior.  Planned UAPI parity work is in
+[driver-plan.md](driver-plan.md), with [procfs-plan.md](procfs-plan.md) and
+[sysfs-plan.md](sysfs-plan.md) for the Linux procfs/sysfs interfaces.
 
 ## 1. Boot and initialization order
 

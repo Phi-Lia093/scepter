@@ -14,7 +14,9 @@ Current implementation references:
 [syscall reference](docs/syscalls.md),
 [Linux UAPI support on x86](docs/linux-cap.md), the
 [networking chapter](docs/net.md) and the
-[threading chapter](docs/threads.md).
+[threading chapter](docs/threads.md), the
+[driver UAPI parity plan](docs/driver-plan.md) with
+[procfs](docs/procfs-plan.md) and [sysfs](docs/sysfs-plan.md) plans.
 
 ## Requirements
 
