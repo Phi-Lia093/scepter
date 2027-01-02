@@ -23,6 +23,9 @@
 #define VM_IO        0x20  /* Device memory (framebuffer/MMIO) mapping */
 #define VM_LOCKED    0x40  /* mlock()ed: pages must stay resident */
 #define VM_DONTCOPY  0x80  /* MADV_DONTFORK: excluded from fork */
+#define VM_HUGEPAGE  0x100 /* MADV_HUGEPAGE policy hint */
+#define VM_NOHUGEPAGE 0x200 /* MADV_NOHUGEPAGE policy hint */
+#define VM_DONTDUMP  0x400 /* MADV_DONTDUMP policy flag */
 
 /* VMA structure */
 typedef struct vma {

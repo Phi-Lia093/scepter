@@ -149,6 +149,7 @@ static int elf_load_common(struct task_struct *task, int fd,
                 kfree(regions);
                 return -ENOMEM;
             }
+            task->mm->total_vm += PAGE_SIZE;
 
             /* Zero the whole page: this fills the pre-segment gap, the
              * p_filesz..p_memsz holes (.bss) and any unused tail. */

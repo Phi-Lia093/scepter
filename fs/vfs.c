@@ -5,6 +5,7 @@
 #include "kernel/event.h"
 #include "kernel/inotify.h"
 #include "mm/slab.h"
+#include "mm/pagecache.h"
 #include "lib/printk.h"
 #include "lib/string.h"
 #include "errno.h"
@@ -1279,6 +1280,24 @@ fs_ops_t *fs_get_ops(int fs_id)
     return &fs_drivers[fs_id].ops;
 }
 
+const char *fs_get_name(int fs_id)
+{
+    if (fs_id < 0 || fs_id >= MAX_MOUNT_POINTS || !fs_drivers[fs_id].in_use)
+        return NULL;
+    return fs_drivers[fs_id].fs_name;
+}
+
+int fs_file_punch_hole(open_file_t *file, uint32_t off, uint32_t len)
+{
+    if (!file || file->pipe || file->fs_id < 0 ||
+        file->fs_id >= MAX_MOUNT_POINTS)
+        return -EINVAL;
+    fs_ops_t *ops = &fs_drivers[file->fs_id].ops;
+    if (!ops->punch_hole)
+        return -EOPNOTSUPP;
+    return ops->punch_hole(file->file_private, off, len);
+}
+
 int fs_pipe(int fds[2])
 {
     if (!fds) return -1;
@@ -1387,6 +1406,13 @@ int fs_read(int fd, void *buf, size_t count)
         return sock_read(file->socket, buf, count, sf);
     }
 
+    if (pagecache_file_eligible(file)) {
+        int n = pagecache_file_read(file, buf, count);
+        if (n > 0)
+            inotify_notify(file->path, IN_ACCESS, NULL);
+        return n;
+    }
+
     int n = -1;
     if (fs_drivers[file->fs_id].ops.read) {
         n = fs_drivers[file->fs_id].ops.read(file->file_private, buf, count);
@@ -1432,6 +1458,13 @@ int fs_write(int fd, const void *buf, size_t count)
     if (file->socket) {
         int sf = (file->flags & O_NONBLOCK) ? MSG_DONTWAIT : 0;
         return sock_write(file->socket, buf, count, sf);
+    }
+
+    if (pagecache_file_eligible(file)) {
+        int n = pagecache_file_write(file, buf, count);
+        if (n > 0)
+            inotify_notify(file->path, IN_MODIFY, NULL);
+        return n;
     }
 
     int n = -1;
@@ -1497,8 +1530,12 @@ int fs_truncate(int fd, uint32_t length)
         return -EROFS;
     if ((file->flags & O_ACCMODE) == O_RDONLY) return -1;
 
-    if (fs_drivers[file->fs_id].ops.truncate)
-        return fs_drivers[file->fs_id].ops.truncate(file->file_private, length);
+    if (fs_drivers[file->fs_id].ops.truncate) {
+        int r = fs_drivers[file->fs_id].ops.truncate(file->file_private, length);
+        if (r == 0)
+            pagecache_truncate(file);
+        return r;
+    }
 
     return -1;  /* FS driver does not support truncate */
 }
@@ -1703,6 +1740,7 @@ int fs_unlink(const char *path)
     }
     int ur = fs_drivers[fs_id].ops.unlink(mp->fs_private, rel);
     if (ur == 0) {
+        pagecache_invalidate_path(abs, 1);
         xattr_remove_path(abs);
         inotify_notify(abs, IN_DELETE, NULL);
     }
@@ -1742,6 +1780,8 @@ int fs_rename(const char *old_path, const char *new_path)
     }
     int rr = fs_drivers[fs_id].ops.rename(mp_old->fs_private, rel_old, rel_new);
     if (rr == 0) {
+        pagecache_invalidate_path(abs_old, 1);
+        pagecache_invalidate_path(abs_new, 1);
         xattr_rename_path(abs_old, abs_new);
         inotify_notify_move(abs_old, abs_new);
     }

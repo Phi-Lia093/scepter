@@ -31,6 +31,7 @@
 #include "linux/mman.h"
 #include "linux/time.h"
 #include "mm/vma.h"
+#include "mm/pagecache.h"
 #include "mm/buddy.h"
 #include "mm/pagefault.h"
 #include "mm/swap.h"
@@ -579,65 +580,91 @@ static int sys_fstatfs64(int fd, size_t size,
  * @param addr New heap end address (0 = query current)
  * @return New heap end on success, -1 on error
  */
+static int mm_lock_vma(task_struct_t *task, vma_t *vma, int lock);
+static int mm_unmap_range(task_struct_t *task, uint32_t start, uint32_t end);
+
 static int sys_brk(uint32_t addr)
 {
     task_struct_t *task = current;
-    
-    /* Query current brk */
-    if (addr == 0) {
+
+    if (addr == 0)
         return (int)task->mm->brk_end;
-    }
-    
-    /* Validate address is in heap region */
-    if (addr < task->mm->brk_start) {
+    if (addr < task->mm->brk_start)
         return -ENOMEM;
-    }
-    
-    /* Don't allow heap to grow into mmap region */
-    if (addr >= task->mm->mmap_base) {
+    if (addr >= task->mm->mmap_base)
         return -ENOMEM;
-    }
-    
-    /* Enforce RLIMIT_AS (address space limit). */
     if (task->rlimit_cur[RLIMIT_AS] != RLIM_INFINITY &&
         addr - USER_TEXT_START > task->rlimit_cur[RLIMIT_AS])
         return -ENOMEM;
-    
-    /* Find or create heap VMA */
+
+    uint32_t old_brk = (uint32_t)task->mm->brk_end;
+    uint32_t new_end = (addr + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     vma_t *heap_vma = NULL;
     list_head_t *pos;
     list_for_each(pos, &task->mm->vma_list) {
-        vma_t *vma = list_entry(pos, vma_t, list);
-        if (vma->vm_type == VMA_HEAP) {
-            heap_vma = vma;
-            break;
-        }
+        vma_t *v = list_entry(pos, vma_t, list);
+        if (v->vm_type == VMA_HEAP) { heap_vma = v; break; }
     }
-    
-    /* Create heap VMA if it doesn't exist */
+
     if (!heap_vma) {
-        heap_vma = vma_create(task->mm->brk_start, addr,
-                              VM_READ | VM_WRITE |
-                              (task->mm->mlock_future ? VM_LOCKED : 0),
-                              VMA_HEAP);
-        if (!heap_vma) {
-            return -ENOMEM;
+        if (addr <= task->mm->brk_start) {
+            task->mm->brk_end = addr;
+            return (int)addr;
         }
+        heap_vma = vma_create(task->mm->brk_start, new_end,
+                              VM_READ | VM_WRITE, VMA_HEAP);
+        if (!heap_vma)
+            return -ENOMEM;
         vma_insert(task, heap_vma);
-    } else {
-        /* Expand existing heap VMA */
-        if (vma_expand(heap_vma, addr) < 0) {
-            return -ENOMEM;
+        task->mm->total_vm += new_end - task->mm->brk_start;
+        task->mm->brk_end = addr;
+        if (task->mm->mlock_future) {
+            if (mm_lock_vma(task, heap_vma, 1) < 0) {
+                (void)mm_unmap_range(task, heap_vma->vm_start,
+                                     heap_vma->vm_end);
+                task->mm->brk_end = old_brk;
+                return -ENOMEM;
+            }
         }
-        if (task->mm->mlock_future)
-            heap_vma->vm_flags |= VM_LOCKED;
+        return (int)addr;
     }
-    
-    /* Update brk_end */
+
+    uint32_t old_end = (uint32_t)heap_vma->vm_end;
+    if (new_end > old_end) {
+        if (vma_expand(heap_vma, new_end) < 0)
+            return -ENOMEM;
+        task->mm->total_vm += new_end - old_end;
+        task->mm->brk_end = addr;
+        if (task->mm->mlock_future) {
+            if (mm_lock_vma(task, heap_vma, 1) < 0) {
+                heap_vma->vm_end = old_end;
+                if (task->mm->total_vm >= new_end - old_end)
+                    task->mm->total_vm -= new_end - old_end;
+                task->mm->brk_end = old_brk;
+                return -ENOMEM;
+            }
+        }
+        return (int)addr;
+    }
+
+    if (new_end < old_end) {
+        if (new_end < heap_vma->vm_start)
+            new_end = (uint32_t)heap_vma->vm_start;
+        mmu_free_user_pages(task, new_end, old_end);
+        uint64_t bytes = old_end - new_end;
+        if (task->mm->total_vm >= bytes)
+            task->mm->total_vm -= bytes;
+        else
+            task->mm->total_vm = 0;
+        if (heap_vma->vm_flags & VM_LOCKED) {
+            if (task->mm->locked_vm >= bytes)
+                task->mm->locked_vm -= bytes;
+            else
+                task->mm->locked_vm = 0;
+        }
+        heap_vma->vm_end = new_end;
+    }
     task->mm->brk_end = addr;
-    
-    /* Pages will be allocated on-demand via page fault handler */
-    
     return (int)addr;
 }
 
@@ -651,6 +678,8 @@ static int sys_brk(uint32_t addr)
  * @param offset File offset (must be 0 for anonymous)
  * @return Mapped address on success, -1 on error
  */
+static int mm_lock_vma(task_struct_t *task, vma_t *vma, int lock);
+
 /* Remove all mappings in [start, end), splitting VMAs at the boundaries. */
 static int mm_unmap_range(task_struct_t *task, uint32_t start, uint32_t end)
 {
@@ -682,15 +711,10 @@ static int mm_unmap_range(task_struct_t *task, uint32_t start, uint32_t end)
 
         if (vma->vm_file && vma->vm_shared &&
             !(vma->vm_flags & VM_IO)) {
-            for (uint32_t a = vma->vm_start; a < vma->vm_end; a += 0x1000) {
-                if (mmu_user_present(task, a)) {
-                    uint32_t file_off =
-                        vma->vm_file_off + (a - vma->vm_start);
-                    char page[0x1000];
-                    if (copy_from_user(page, (void *)a, 0x1000) == 0)
-                        fs_pwrite_file(vma->vm_file, page, 0x1000, file_off);
-                }
-            }
+            uint32_t foff = (uint32_t)vma->vm_file_off;
+            uint32_t flen = (uint32_t)(vma->vm_end - vma->vm_start);
+            (void)pagecache_writeback_file(vma->vm_file, foff,
+                                           foff + flen);
         }
 
         if (vma->vm_flags & VM_IO)
@@ -698,6 +722,19 @@ static int mm_unmap_range(task_struct_t *task, uint32_t start, uint32_t end)
         else
             mmu_free_user_pages(task, vma->vm_start, vma->vm_end);
 
+        {
+            uint64_t bytes = (uint64_t)(vma->vm_end - vma->vm_start);
+            if (task->mm->total_vm >= bytes)
+                task->mm->total_vm -= bytes;
+            else
+                task->mm->total_vm = 0;
+            if (vma->vm_flags & VM_LOCKED) {
+                if (task->mm->locked_vm >= bytes)
+                    task->mm->locked_vm -= bytes;
+                else
+                    task->mm->locked_vm = 0;
+            }
+        }
         vma_destroy(vma);
     }
     return 0;
@@ -727,16 +764,27 @@ static int mm_protect_range(task_struct_t *task, uint32_t start, uint32_t end,
                 return -ENOMEM;
         }
 
-        vma->vm_flags = (vma->vm_flags &
-                         (VM_SHARED | VM_GROWSDOWN | VM_IO | VM_LOCKED)) |
+        vma->vm_flags = (vma->vm_flags & ~(VM_READ | VM_WRITE | VM_EXEC)) |
                         vm_flags;
         for (uint32_t a = vma->vm_start; a < vma->vm_end; a += 0x1000) {
-            if (mmu_user_present(task, a)) {
+            uint64_t pphys = 0;
+            uint32_t pflags = 0;
+            if (!mmu_user_lookup(task, a, &pphys, &pflags))
+                continue;
+            if (vma->vm_shared) {
+                /* Shared pages stay writable even when another mapping (or
+                 * the page cache itself) holds a reference. */
+                pflags = (pflags & ~0x2u) |
+                         ((vm_flags & VM_WRITE) ? 0x2u : 0);
+                (void)mmu_user_update(task, a, pphys, pflags);
+                if ((vm_flags & VM_WRITE) && vma->vm_file)
+                    pagecache_mark_dirty_phys(pphys);
+            } else {
                 mmu_set_user_writable(task, a,
                                       (vm_flags & VM_WRITE) != 0);
-                mmu_set_user_executable(task, a,
-                                        (vm_flags & VM_EXEC) != 0);
             }
+            mmu_set_user_executable(task, a,
+                                    (vm_flags & VM_EXEC) != 0);
         }
 
         if (vma->vm_end <= cur)
@@ -810,7 +858,6 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
     if (prot & LINUX_PROT_EXEC)  vm_flags |= VM_EXEC;
     if (flags & LINUX_MAP_SHARED) vm_flags |= VM_SHARED;
     if (flags & LINUX_MAP_GROWSDOWN) vm_flags |= VM_GROWSDOWN;
-    if (flags & LINUX_MAP_LOCKED) vm_flags |= VM_LOCKED;
 
     vma_t *vma = vma_create(map_addr, map_addr + page_len, vm_flags,
                             VMA_MMAP);
@@ -841,22 +888,16 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
     }
 
     vma_insert(task, vma);
-
-    if (task->mm->mlock_future)
-        vma->vm_flags |= VM_LOCKED;
-
-    if (flags & LINUX_MAP_LOCKED) {
-        for (uintptr_t a = map_addr; a < map_addr + page_len;
-             a += PAGE_SIZE) {
-            if (mm_fault_in_page((uint32_t)a) < 0) {
-                mm_unmap_range(task, map_addr, map_addr + page_len);
-                return -ENOMEM;
-            }
-        }
-        vma->vm_flags |= VM_LOCKED;
-    }
-
     task->mm->total_vm += page_len;
+
+    /* MAP_LOCKED and an active mlockall(MCL_FUTURE) lock the new mapping:
+     * charge RLIMIT_MEMLOCK and fault every page resident. */
+    if ((flags & LINUX_MAP_LOCKED) || task->mm->mlock_future) {
+        if (mm_lock_vma(task, vma, 1) < 0) {
+            (void)mm_unmap_range(task, map_addr, map_addr + page_len);
+            return -ENOMEM;
+        }
+    }
 
     /* Other pages are allocated on-demand via the page fault handler. */
     return (int)map_addr;
@@ -1494,10 +1535,16 @@ static int sys_truncate64(const char *user_path, uint32_t lo, uint32_t hi)
 
 static int sys_fsync(int fd)
 {
-    /* minix3 writes are synchronous; nothing to flush. */
     if (!fs_fd_valid(fd))
         return -EBADF;
-    return 0;
+    open_file_t *f = fs_get_file(fd);
+    if (!f)
+        return -EBADF;
+    int r = 0;
+    if (pagecache_file_eligible(f))
+        r = pagecache_writeback_path(f->path, 1);
+    fs_file_put(f);
+    return r;
 }
 
 static int sys_fdatasync(int fd)
@@ -1818,6 +1865,7 @@ int sys_sync(void)
 {
     extern int cache_flush(void);
     cache_flush();
+    (void)pagecache_flush_all();
     return 0;
 }
 
@@ -3700,17 +3748,15 @@ static int mm_lock_range(task_struct_t *task, uintptr_t start, uintptr_t end,
     if (start >= end)
         return 0;
 
-    /* mlock() requires the whole range to be mapped. */
-    if (lock) {
-        a = start;
-        while (a < end) {
-            vma_t *v = vma_find(task, a);
-            if (!v || a < v->vm_start || a >= v->vm_end)
-                return -ENOMEM;
-            if (v->vm_end > end)
-                break;
-            a = v->vm_end;
-        }
+    /* mlock()/munlock() require the whole range to be mapped. */
+    a = start;
+    while (a < end) {
+        vma_t *v = vma_find(task, a);
+        if (!v || a < v->vm_start || a >= v->vm_end)
+            return -ENOMEM;
+        if (v->vm_end > end)
+            break;
+        a = v->vm_end;
     }
 
     a = start;
@@ -3807,6 +3853,7 @@ int sys_munlockall(void)
         vma_t *vma = list_entry(pos, vma_t, list);
         vma->vm_flags &= ~VM_LOCKED;
     }
+    task->mm->locked_vm = 0;
     task->mm->mlock_future = 0;
     return 0;
 }
@@ -4245,12 +4292,74 @@ static int sys_msync_legacy(uint32_t start, uint32_t len, int flags)
 {
     if ((start & 0xFFF) || (flags & ~0x07) || !(flags & 0x05))
         return -EINVAL;
+    if ((flags & 0x05) == 0x05)        /* MS_ASYNC|MS_SYNC together */
+        return -EINVAL;
     if (!len)
         return 0;
-    if ((uint64_t)start + len > (uint64_t)USER_STACK_TOP)
+    uint64_t end64 = (uint64_t)start + len;
+    if (end64 > (uint64_t)USER_STACK_TOP)
         return -ENOMEM;
-    extern void mm_writeback_shared(task_struct_t *task);
-    mm_writeback_shared(current);
+    uint32_t end = (uint32_t)((end64 + 0xFFF) & ~0xFFFULL);
+
+    /* Every page in the range must be mapped. */
+    for (uint32_t p = start; p < end; p += PAGE_SIZE) {
+        if (!vma_find(current, p))
+            return -ENOMEM;
+    }
+
+    uint32_t a = start;
+    while (a < end) {
+        vma_t *v = vma_find(current, a);
+        if (!v)
+            return -ENOMEM;
+        uint32_t seg_end = (uint32_t)v->vm_end;
+        if (seg_end > end) seg_end = end;
+        if (v->vm_file && v->vm_shared && !(v->vm_flags & VM_IO)) {
+            uint32_t foff = (uint32_t)(v->vm_file_off + (a - v->vm_start));
+            uint32_t flen = seg_end - a;
+            int r = pagecache_writeback_file(v->vm_file, foff, foff + flen);
+            if (r < 0) return r;
+            if (flags & 0x02 /* MS_INVALIDATE */) {
+                /* Drop cached copies for this shared file mapping.  The page
+                 * cache itself stays authoritative and is reloaded on the
+                 * next fault. */
+                for (uint32_t p = a; p < seg_end; p += PAGE_SIZE) {
+                    uint64_t phys = 0;
+                    if (mmu_user_lookup(current, p, &phys, NULL)) {
+                        (void)mmu_user_update(current, p, 0, 0);
+                        page_free_phys(phys);
+                        if (page_ref_count(phys) <= 1)
+                            pagecache_mark_clean_phys(phys);
+                    }
+                }
+            }
+        }
+        a = seg_end;
+    }
+    return 0;
+}
+
+static int mm_advice_range_flags(task_struct_t *task, uint32_t start,
+                                 uint32_t end, uint32_t set, uint32_t clear)
+{
+    uint32_t a = start;
+    while (a < end) {
+        vma_t *v = vma_find(task, a);
+        if (!v)
+            return -ENOMEM;
+        if (v->vm_start < a) {
+            if (vma_split_at(task, v, a) < 0) return -ENOMEM;
+            v = vma_find(task, a);
+            if (!v) return -ENOMEM;
+        }
+        if (v->vm_end > end) {
+            if (vma_split_at(task, v, end) < 0) return -ENOMEM;
+        }
+        v->vm_flags |= set;
+        v->vm_flags &= ~clear;
+        if (v->vm_end <= a) return -ENOMEM;
+        a = (uint32_t)v->vm_end;
+    }
     return 0;
 }
 
@@ -4258,50 +4367,85 @@ static int sys_madvise_legacy(uint32_t addr, uint32_t len, int advice)
 {
     if (addr & 0xFFF) return -EINVAL;
     if (!len) return 0;
-    if ((uint64_t)addr + len > (uint64_t)USER_STACK_TOP) return -ENOMEM;
+    uint64_t end64 = (uint64_t)addr + len;
+    if (end64 > (uint64_t)USER_STACK_TOP) return -ENOMEM;
+    uint32_t end = (uint32_t)((end64 + 0xFFF) & ~0xFFFULL);
+    if (end <= addr) return -EINVAL;
+
     switch (advice) {
-    case 9: return -EINVAL; /* MADV_REMOVE unsupported on this VFS */
-    case 12: case 13: return 0; /* hugepage hints */
-    case 10: case 11: {
-        uint32_t a = addr, end = (uint32_t)(((uint64_t)addr + len + 0xFFF) & ~0xFFFULL);
-        list_head_t *pos;
-        uint32_t flag = (advice == 10) ? VM_DONTCOPY : 0;
-        for (pos = current->mm->vma_list.next; pos != &current->mm->vma_list; pos = pos->next) {
-            vma_t *v = list_entry(pos, vma_t, list);
-            if (v->vm_end <= a || v->vm_start >= end) continue;
-            if (advice == 10) v->vm_flags |= flag;
-            else v->vm_flags &= ~VM_DONTCOPY;
+    case 0:  /* MADV_NORMAL */
+    case 1:  /* MADV_RANDOM */
+    case 2:  /* MADV_SEQUENTIAL */
+    case 8:  /* MADV_FREE (deferred) */
+        return 0;
+    case 12: /* MADV_MERGEABLE (KSM not configured: advisory no-op) */
+    case 13: /* MADV_UNMERGEABLE */
+        return 0;
+    case 14: /* MADV_HUGEPAGE */
+        return mm_advice_range_flags(current, addr, end,
+                                     VM_HUGEPAGE, VM_NOHUGEPAGE);
+    case 15: /* MADV_NOHUGEPAGE */
+        return mm_advice_range_flags(current, addr, end,
+                                     VM_NOHUGEPAGE, VM_HUGEPAGE);
+    case 16: /* MADV_DONTDUMP */
+        return mm_advice_range_flags(current, addr, end, VM_DONTDUMP, 0);
+    case 17: /* MADV_DODUMP */
+        return mm_advice_range_flags(current, addr, end, 0, VM_DONTDUMP);
+    case 10: /* MADV_DONTFORK */
+        return mm_advice_range_flags(current, addr, end, VM_DONTCOPY, 0);
+    case 11: /* MADV_DOFORK */
+        return mm_advice_range_flags(current, addr, end, 0, VM_DONTCOPY);
+    case 3: { /* MADV_WILLNEED: fault file pages into the page cache */
+        uint32_t a = addr;
+        while (a < end) {
+            vma_t *v = vma_find(current, a);
+            if (!v) return -ENOMEM;
+            uint32_t seg_end = (uint32_t)v->vm_end;
+            if (seg_end > end) seg_end = end;
+            if (v->vm_file && !(v->vm_flags & VM_IO)) {
+                uint32_t foff = (uint32_t)(v->vm_file_off + (a - v->vm_start));
+                (void)pagecache_readahead(v->vm_file, foff, seg_end - a);
+            }
+            a = seg_end;
         }
         return 0;
     }
-    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
-        if (advice == LEGACY_MADV_DONTNEED) {
-            uint32_t end = addr + ((len + 0xFFF) & ~0xFFFu);
-            if (end < addr) return -EINVAL;
-            for (uint32_t p = addr; p < end; p += 4096) {
-                vma_t *v = vma_find(current, p);
-                if (!v) return -ENOMEM;
-                if (v->vm_file) {
-                    if (!mmu_user_present(current, p)) continue;
-                    uint8_t page[4096];
-                    int rr = fs_pread_file(v->vm_file, page, sizeof(page),
-                                           v->vm_file_off + (p - v->vm_start));
-                    if (rr < 0) return rr;
-                    if (rr < (int)sizeof(page))
-                        memset(page + rr, 0, sizeof(page) - (size_t)rr);
-                    if (copy_to_user((void *)p, page, sizeof(page)) < 0)
-                        return -EFAULT;
-                    continue;
-                }
-                if (!mmu_user_present(current, p)) continue;
-                uint8_t zeros[256];
-                memset(zeros, 0, sizeof(zeros));
-                for (uint32_t o = 0; o < 4096; o += sizeof(zeros))
-                    if (copy_to_user((void *)(p + o), zeros, sizeof(zeros)) < 0)
-                        return -EFAULT;
-            }
+    case 4: { /* MADV_DONTNEED: zap PTEs; file cache stays authoritative */
+        uint32_t a = addr;
+        while (a < end) {
+            vma_t *v = vma_find(current, a);
+            if (!v) return -ENOMEM;
+            uint32_t seg_end = (uint32_t)v->vm_end;
+            if (seg_end > end) seg_end = end;
+            mmu_free_user_pages(current, a, seg_end);
+            a = seg_end;
         }
         return 0;
+    }
+    case 9: { /* MADV_REMOVE: punch a hole in a shared writable file mapping */
+        uint32_t a = addr;
+        while (a < end) {
+            vma_t *v = vma_find(current, a);
+            if (!v) return -ENOMEM;
+            if (!(v->vm_flags & VM_SHARED) || !(v->vm_flags & VM_WRITE))
+                return -EINVAL;
+            if (v->vm_flags & VM_IO)
+                return -EINVAL;
+            uint32_t seg_end = (uint32_t)v->vm_end;
+            if (seg_end > end) seg_end = end;
+            uint32_t seg_len = seg_end - a;
+            if (v->vm_file) {
+                uint32_t foff = (uint32_t)(v->vm_file_off + (a - v->vm_start));
+                int pr = fs_file_punch_hole(v->vm_file, foff, seg_len);
+                if (pr < 0)
+                    return pr;
+                pagecache_punch_hole(v->vm_file, foff, seg_len);
+            }
+            mmu_free_user_pages(current, a, seg_end);
+            a = seg_end;
+        }
+        return 0;
+    }
     default:
         return -EINVAL;
     }
@@ -4310,15 +4454,47 @@ static int sys_madvise_legacy(uint32_t addr, uint32_t len, int advice)
 static int sys_mincore_legacy(uint32_t addr, uint32_t len, unsigned char *vec)
 {
     if ((addr & 0xFFF) || !len) return -EINVAL;
-    uint32_t pages = (len + 0xFFF) >> 12;
+    uint64_t pages64 = ((uint64_t)len + 0xFFF) >> 12;
+    if (pages64 > 0xFFFFFFFFULL) return -ENOMEM;
+    uint32_t pages = (uint32_t)pages64;
     if (!vec || !valid_user_pointer(vec, pages)) return -EFAULT;
-    uint32_t end = addr + pages * 4096;
-    if (end < addr || end > USER_STACK_TOP) return -ENOMEM;
+    uint64_t end64 = (uint64_t)addr + (uint64_t)pages * 4096;
+    if (end64 > (uint64_t)USER_STACK_TOP) return -ENOMEM;
+    uint32_t end = (uint32_t)end64;
+    for (uint32_t p = addr; p < end; p += PAGE_SIZE) {
+        if (!vma_find(current, p)) return -ENOMEM;
+    }
     for (uint32_t i = 0; i < pages; i++) {
-        unsigned char v = mmu_user_present(current, addr + i * 4096) ? 1 : 0;
-        if (copy_to_user(vec + i, &v, 1) < 0) return -EFAULT;
+        uint32_t p = addr + i * 4096;
+        vma_t *v = vma_find(current, p);
+        unsigned char val = 0;
+        if (v) {
+            if (mmu_user_present(current, p))
+                val = 1;
+            else if (v->vm_file && !(v->vm_flags & VM_IO)) {
+                uint32_t foff = (uint32_t)(v->vm_file_off + (p - v->vm_start));
+                if (pagecache_mincore(v->vm_file, foff))
+                    val = 1;
+            }
+        }
+        if (copy_to_user(vec + i, &val, 1) < 0) return -EFAULT;
     }
     return 0;
+}
+
+static int sys_readahead_legacy(int fd, uint32_t offset, uint32_t count)
+{
+    if (!fs_fd_valid(fd)) return -EBADF;
+    open_file_t *f = fs_get_file(fd);
+    if (!f) return -EBADF;
+    int r = 0;
+    if (f->pipe || f->socket || f->event) {
+        r = -EINVAL;
+    } else if (pagecache_file_eligible(f)) {
+        r = pagecache_readahead(f, offset, count);
+    }
+    fs_file_put(f);
+    return r;
 }
 
 static int sys_mremap_legacy(uint32_t old_addr, uint32_t old_size,
@@ -4397,13 +4573,36 @@ static int sys_fallocate_legacy(int fd, int mode, uint32_t off_lo,
                                 uint32_t off_hi, uint32_t len_lo, uint32_t len_hi)
 {
     if (!fs_fd_valid(fd)) return -EBADF;
-    if (mode & ~LEGACY_FALLOC_FL_KEEP_SIZE) return -EOPNOTSUPP;
+    if (mode & ~(0x01 | 0x02 | 0x10)) return -EOPNOTSUPP;
+    if ((mode & 0x02) && !(mode & 0x01)) return -EINVAL;
+    if ((mode & 0x02) && (mode & 0x10)) return -EINVAL;
     if (off_hi || len_hi) return -EFBIG;
-    if (!(mode & LEGACY_FALLOC_FL_KEEP_SIZE)) {
-        stat_t st;
-        if (fs_fstat(fd, &st) < 0) return -EBADF;
-        uint64_t end = (uint64_t)off_lo + len_lo;
-        if (end > 0xFFFFFFFFULL) return -EFBIG;
+    uint64_t end = (uint64_t)off_lo + len_lo;
+    if (end > 0xFFFFFFFFULL) return -EFBIG;
+    stat_t st;
+    if (fs_fstat(fd, &st) < 0) return -EBADF;
+
+    if (mode & (0x02 | 0x10)) {
+        open_file_t *f = fs_get_file(fd);
+        if (!f) return -EBADF;
+        int r = 0;
+        if (!pagecache_file_eligible(f)) {
+            r = -EOPNOTSUPP;
+        } else {
+            r = fs_file_punch_hole(f, off_lo, len_lo);
+            if (r == 0) {
+                pagecache_punch_hole(f, off_lo, len_lo);
+                if (!(mode & 0x01) && end > st.size) {
+                    int tr = fs_truncate(fd, (uint32_t)end);
+                    if (tr < 0) r = tr;
+                }
+            }
+        }
+        fs_file_put(f);
+        return r;
+    }
+
+    if (!(mode & 0x01)) {
         if (end > st.size) {
             int r = fs_truncate(fd, (uint32_t)end);
             if (r < 0) return r;
@@ -5821,7 +6020,7 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_MREMAP: return sys_mremap_legacy(arg1, arg2, arg3, (int)arg4, arg5);
         case SYS_MINCORE: return sys_mincore_legacy(arg1, arg2, (unsigned char *)arg3);
         case SYS_MADVISE1: return sys_madvise_legacy(arg1, arg2, (int)arg3);
-        case SYS_READAHEAD: if (!fs_fd_valid((int)arg1)) return -EBADF; return 0;
+        case SYS_READAHEAD: return sys_readahead_legacy((int)arg1, arg2, arg3);
         case SYS_SETXATTR: return sys_xattr_legacy(-100, (const char *)arg1, (const char *)arg2, (void *)arg3, arg4, (int)arg5, 0);
         case SYS_LSETXATTR: return sys_xattr_legacy(-100, (const char *)arg1, (const char *)arg2, (void *)arg3, arg4, (int)arg5, 1);
         case SYS_FSETXATTR: return sys_xattr_legacy((int)arg1, NULL, (const char *)arg2, (void *)arg3, arg4, (int)arg5, 2);

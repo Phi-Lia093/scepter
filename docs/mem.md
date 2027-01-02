@@ -4,7 +4,7 @@ This chapter was split out of [drivers.md](drivers.md). It covers the x86
 physical-memory model, virtual address split, allocators, highmem, DMA,
 swapping and the block-device page cache.
 
-Last updated: 2026-12-30.
+Last updated: 2027-01-02.
 
 ## 1. Runtime layout descriptor (single source of truth)
 
@@ -90,10 +90,46 @@ dropped after the far jump.
   write-protect, mlock and NX faults; `mm/vma.c` manages per-process regions.
 - **mlock:** `mlock`/`munlock` split VMAs, mark `VM_LOCKED` and fault pages
   resident; `mlockall` supports `MCL_CURRENT`/`MCL_FUTURE`; `MAP_LOCKED`
-  populates on mmap. Fork clears locks/MCL_FUTURE; exec clears them. There is
-  no RLIMIT_MEMLOCK charging.
+  populates on mmap.  `RLIMIT_MEMLOCK` is enforced through the per-mm
+  `locked_vm` accounting (including `MAP_LOCKED` and `MCL_FUTURE` mappings);
+  unmapping/munlock/munlockall and exec release the charge.  As on Linux,
+  memory locks and `MCL_FUTURE` are not inherited by fork and are cleared on
+  exec.
+- **Hugepages:** `MADV_HUGEPAGE`/`MADV_NOHUGEPAGE` set per-VMA policy flags
+  (`VM_HUGEPAGE`/`VM_NOHUGEPAGE`).  A page fault inside a VMA-aligned hugepage
+  range allocates a physically contiguous buddy block (2 MiB order-9 with PAE,
+  4 MiB order-10 otherwise), zeroes it and maps all 4 KiB subpages; the block
+  is tracked by `mm/hugepage.c`, participates in fork/COW/munmap/mprotect and
+  is reported in `/proc/meminfo` as `AnonHugePages`/`Hugepagesize`.
+  `MADV_HUGEPAGE` is advisory; already-faulted pages are not collapsed.
 
-## 4. Block-device page cache
+## 4. File page cache and block-device page cache
+
+### Unified file page cache
+
+`mm/pagecache.c` implements a unified regular-file page cache keyed by
+`(fs_id, absolute path, page-aligned file offset)` over the block-backed
+filesystems plus tmpfs/initramfs (up to 2048 cached 4 KiB pages, LRU
+eviction of unmapped entries).  A cache entry owns one buddy reference and
+every user PTE mapping owns another.  `MAP_SHARED` file mappings map the
+cache page directly, so writes are immediately visible to `read`/`pread` and
+to other mappings of the same file; `MAP_PRIVATE` file faults copy into an
+anonymous page so COW and fork isolation are preserved.  Fork shares present
+shared pages (including cache pages) with reference-counted COW for private
+pages; untouched shared file pages are populated from the cache.
+
+Dirty cache pages are written back by `msync`, `fsync`/`fdatasync`, `sync`,
+`sync_file_range`, on unmapping a shared VMA, on LRU eviction, and when an
+inode is truncated/unlinked/renamed.  `MADV_DONTNEED` zaps PTEs while keeping
+file-cache contents (so dirty shared writes survive and private mappings
+reload the latest cache data); `MADV_WILLNEED` and `readahead` populate the
+cache; `mincore` reports mapped or cached pages.  `MADV_REMOVE` and
+`FALLOC_FL_PUNCH_HOLE|ZERO_RANGE` punch holes through the filesystem hook
+(tmpfs) and zero/drop affected cache pages.  `fsync` flushes the path's dirty
+cache pages before returning, and `MADV_HUGEPAGE`/`NOHUGEPAGE` policies and
+other madvise flags (DONTFORK/DOFORK, DONTDUMP/DODUMP) are applied per VMA.
+
+### Block-device cache
 
 `driver/block/cache.c` is a 512-byte block LRU cache with dirty write-back.
 The number of cache entries is sized at boot from detected memory
@@ -103,7 +139,21 @@ The number of cache entries is sized at boot from detected memory
 allocated on demand (not preallocated), so an idle cache costs no pages.
 `cache_flush()` writes dirty entries; `cache_invalidate()` drops one entry.
 
-## 5. Swap
+## 5. Hugepage backing
+
+`mm/hugepage.c` tracks physically contiguous hugepage blocks for private
+anonymous mappings whose VMA carries `VM_HUGEPAGE` (set via `MADV_HUGEPAGE`).
+Eligible faults allocate an order-9 (2 MiB, PAE) or order-10 (4 MiB, non-PAE)
+buddy block, zero it and map its 4 KiB subpages through the ordinary page
+tables.  The block registry counts every mapping reference; fork adds mapping
+references and write faults perform per-4 KiB copy-on-write, unmapping the
+last subpage returns the whole block to the buddy allocator.  Swap reclaim
+skips hugepage subpages.  `MADV_NOHUGEPAGE` clears the policy; already-present
+pages are not collapsed.  This is a contiguous hugepage backing/allocator
+implementation (no PMD-level huge TLB entries or background khugepaged).
+`/proc/meminfo` reports `AnonHugePages` and `Hugepagesize`.
+
+## 6. Swap
 
 `sys_swapon()` / `sys_swapoff()` (SYS_SWAPON 172 / SYS_SWAPOFF 173 in the
 x86 table) configure swap. Two backing types are supported:
@@ -127,7 +177,7 @@ restores the page (and frees the slot). `swapoff` refuses while slots are in
 use, otherwise releases the area. There is no swap cache or priority/eviction
 policy beyond the slot-bitmap allocator.
 
-## 6. Initramfs (initial root)
+## 7. Initramfs (initial root)
 
 The boot loader hands a gzip-compressed newc cpio archive to the kernel as the
 initramfs (`boot_info.initramfs_addr/size`).  On disk the archive is the
@@ -161,7 +211,7 @@ Without an initramfs the disk root is mounted at `/` exactly as before.
 (`/dev/hdb1`, type 0x82, `SWAPSPACE2` signature), and boots the 128 MiB
 maximum-feature matrix for `486`, `pentium`, `pentium3`, `qemu32` and `max`
 (initramfs root → disk chroot → `swapon`/`swapoff` from the disk root).
-## 7. Verification and limits
+## 8. Verification and limits
 
 - Memory tests are `tests/` kmods (`memsmoke`, `mmstress`) which call the
   exported buddy API through KALLSYMS; they are built by
@@ -170,7 +220,12 @@ maximum-feature matrix for `486`, `pentium`, `pentium3`, `qemu32` and `max`
   kmap nesting, above-4-GiB mapping, randomized allocate/free) was removed
   from the kernel; the buddy self-test code no longer ships in the kernel.
 - `memstress` maps/touches 256 MiB and forks a 64 MiB COW region.
-- `mlocktest` verified mlock/munlock/unmapped ENOMEM/MAP_LOCKED/mlockall.
+- `mlocktest` verified mlock/munlock/unmapped ENOMEM/MAP_LOCKED/mlockall;
+  `tests/user/mem_test.c` verifies RLIMIT_MEMLOCK accounting, non-inheritance
+  across fork/exec, page-cache coherence (read/write/pread/pwrite vs shared
+  and private mappings, fork sharing, msync/fsync, DONTNEED, MADV_REMOVE,
+  fallocate punch-hole, readahead/mincore), madvise flags, RLIMIT_AS
+  accounting and MADV_HUGEPAGE block allocation/COW/unmap.
 - Swap is exercised from userland: swapon/swapoff use Linux i386 syscall
   numbers 87/115; `make matrix` attaches the
   2 MiB Linux-swap partition `/dev/hdb1` on a second disk and the disk
@@ -198,8 +253,12 @@ sites (`buddy_dump_alloc_sites`) when run with mmtest.
 
 Known limits: no swap on non-anonymous/shared mappings; swap is single-area
 at a time; no swap cache; no migration-based high-order compaction (only
-reclaim retry); no slab poisoning/redzones or NUMA/hotplug; initramfs images
-are gzip-only (decompression is dispatched through a small table so other
-codecs can be added). The `mm_layout` descriptor currently centralizes the
-region plan and named caps; the physical E820 metadata placement remains
-computed as before.
+reclaim retry); no slab poisoning/redzones or NUMA/hotplug; **NUMA/SMP memory
+policy is intentionally not implemented** (single CPU/node; `mbind`,
+`get_mempolicy`, `set_mempolicy`, `migrate_pages` and `move_pages` are
+excluded); hugepage backing uses contiguous blocks mapped through 4 KiB PTEs
+without PMD huge mappings or background collapse; initramfs images are
+gzip-only (decompression is dispatched through a small table so other codecs
+can be added). The `mm_layout` descriptor currently centralizes the region
+plan and named caps; the physical E820 metadata placement remains computed as
+before.

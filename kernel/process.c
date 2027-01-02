@@ -435,7 +435,17 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
         return -1;
     }
     
-    /* Copy memory region info */
+    /* Copy memory region info and address-space accounting.  Locks are not
+     * inherited by fork (VM_LOCKED was cleared above and locked_vm is 0). */
+    child->mm->total_vm = 0;
+    {
+        list_head_t *mp;
+        list_for_each(mp, &child->mm->vma_list) {
+            vma_t *v = list_entry(mp, vma_t, list);
+            child->mm->total_vm += v->vm_end - v->vm_start;
+        }
+    }
+    child->mm->locked_vm = 0;
     child->mm->code_start = parent->mm->code_start;
     child->mm->code_end = parent->mm->code_end;
     child->mm->brk_start = parent->mm->brk_start;
@@ -1322,6 +1332,8 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
         vma_destroy(vma);
     }
     task->mm->mlock_future = 0;
+    task->mm->locked_vm = 0;
+    task->mm->total_vm = 0;
     
     /* Free all user page tables (also clears the user half of pgdir) */
     mmu_free_user_tables(task);
@@ -1442,6 +1454,7 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
                                    VM_READ | VM_WRITE | VM_GROWSDOWN, VMA_STACK);
     if (stack_vma) {
         vma_insert(task, stack_vma);
+        task->mm->total_vm += stack_vma->vm_end - stack_vma->vm_start;
     }
 
     /* Close every fd marked FD_CLOEXEC (POSIX exec semantics). */

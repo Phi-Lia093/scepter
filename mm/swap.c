@@ -14,6 +14,7 @@
 
 #include "mm/swap.h"
 #include "mm/buddy.h"
+#include "mm/hugepage.h"
 #include "mm/highmem.h"
 #include "mm/mm.h"
 #include "mm/vma.h"
@@ -395,8 +396,8 @@ int swap_reclaim_one_page(void)
 
             if (!mmu_user_lookup(task, a, &phys, &flags))
                 continue;
-            if (page_ref_count(phys) != 1)
-                continue;             /* shared/COW: skip */
+            if (page_ref_count(phys) != 1 || hugepage_is_phys(phys))
+                continue;             /* shared/COW/hugepage: skip */
             slot = slot_alloc();
             if (slot < 0)
                 goto out;

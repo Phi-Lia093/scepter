@@ -216,6 +216,8 @@ typedef struct fs_ops {
     int (*futime_ns)(void *file_private,
                      uint64_t atime, uint32_t atime_nsec,
                      uint64_t mtime, uint32_t mtime_nsec);
+    /* Optional hole-punch/zero-range hook (tmpfs and other sparse filesystems). */
+    int (*punch_hole)(void *file_private, uint32_t offset, uint32_t length);
 } fs_ops_t;
 
 /* Filled by fs_probe_volume() and filesystem probe callbacks. */
@@ -488,6 +490,8 @@ int fs_utime(const char *path, uint64_t atime, uint64_t mtime);
 int fs_futime(int fd, uint64_t atime, uint64_t mtime);
 int fs_utime_ns(const char *path, uint64_t atime, uint32_t atime_nsec,
                 uint64_t mtime, uint32_t mtime_nsec);
+const char *fs_get_name(int fs_id);
+int fs_file_punch_hole(open_file_t *file, uint32_t off, uint32_t len);
 int fs_futime_ns(int fd, uint64_t atime, uint32_t atime_nsec,
                  uint64_t mtime, uint32_t mtime_nsec);
 

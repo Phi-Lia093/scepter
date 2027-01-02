@@ -28,6 +28,8 @@
 #include "kernel/nsfs.h"
 #include "kernel/userns.h"
 #include "mm/buddy.h"
+#include "mm/hugepage.h"
+#include "mm/pagecache.h"
 #include "mm/slab.h"
 #include "lib/string.h"
 #include "lib/printk.h"
@@ -229,7 +231,12 @@ static void gen_meminfo(procbuf_t *pb)
     pb_printf(pb, "MemFree:       %8u kB\n", free_kb);
     pb_printf(pb, "MemAvailable:  %8u kB\n", free_kb);
     pb_printf(pb, "Buffers:       %8u kB\n", 0);
-    pb_printf(pb, "Cached:        %8u kB\n", 0);
+    pb_printf(pb, "Cached:        %8u kB\n",
+              pagecache_pages() * 4);
+    pb_printf(pb, "AnonHugePages: %8u kB\n",
+              hugepage_total_pages() * 4);
+    pb_printf(pb, "Hugepagesize:  %8u kB\n",
+              hugepage_size() / 1024);
     pb_printf(pb, "SwapTotal:     %8u kB\n", 0);
     pb_printf(pb, "SwapFree:      %8u kB\n", 0);
 }

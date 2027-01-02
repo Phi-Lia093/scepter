@@ -19,6 +19,8 @@
 #include "mm/buddy.h"
 #include "mm/highmem.h"
 #include "mm/vma.h"
+#include "mm/pagecache.h"
+#include "mm/hugepage.h"
 #include "fs/fs.h"
 #include "lib/printk.h"
 #include "lib/string.h"
@@ -604,6 +606,7 @@ int mmu_map_user(struct task_struct *task, uintptr_t vaddr, uint64_t phys,
         ((uint64_t *)mmu->page_tables[tidx])[pti] =
             pte64_phys_flags(phys, flags);
         invlpg(vaddr);
+        hugepage_add_ref_phys(phys);
         return 0;
     }
 
@@ -630,6 +633,7 @@ int mmu_map_user(struct task_struct *task, uintptr_t vaddr, uint64_t phys,
         mmu->page_tables[pdi][pti] = ((uint32_t)phys & ~0xFFFu) |
                                       (flags & 0xFFFu);
         invlpg(vaddr);
+        hugepage_add_ref_phys(phys);
         return 0;
     }
 }
@@ -712,6 +716,15 @@ int mmu_user_update(struct task_struct *task, uintptr_t vaddr,
 {
     if (!task || !user_index_ok(vaddr))
         return -1;
+
+    {
+        uint64_t old_phys = 0;
+        int had = mmu_user_lookup(task, vaddr, &old_phys, NULL);
+        if (had && old_phys != phys && hugepage_is_phys(old_phys))
+            (void)hugepage_release_phys(old_phys);
+        if (phys && (!had || old_phys != phys) && hugepage_is_phys(phys))
+            hugepage_add_ref_phys(phys);
+    }
 
     if (paging_use_pae) {
         uint64_t *pte = user_pte64(task, vaddr);
@@ -801,9 +814,10 @@ void mmu_free_user_pages(struct task_struct *task, uintptr_t start,
         uint64_t phys;
         if (!mmu_user_lookup(task, a, &phys, NULL))
             continue;
+        int was_huge = hugepage_is_phys(phys);
         (void)mmu_user_update(task, a, 0, 0);
         vma_t *mv = vma_find(task, (uint32_t)a);
-        if (!(mv && mv->vm_shm_id))
+        if (!(mv && mv->vm_shm_id) && !was_huge)
             page_free_phys(phys);
     }
 }
@@ -862,33 +876,36 @@ int mmu_copy_user(struct task_struct *parent, struct task_struct *child)
             continue;
         if (!mmu_user_lookup(parent, vaddr, &phys, &flags)) {
             if (vma && vma->vm_shared && !(vma->vm_flags & VM_IO)) {
-                /* Populate untouched shared pages (anonymous or file-backed)
-                 * so both address spaces share the same physical page after
-                 * fork. */
-                uint64_t np = page_alloc_user_page();
-                if (!np) return -1;
+                /* Populate untouched shared pages so both address spaces
+                 * share the same physical page after fork.  File-backed
+                 * pages come from the unified cache; anonymous shared pages
+                 * keep the eager zero/shared behaviour. */
+                uint32_t pf = 0x01 | 0x04 | ((vma->vm_flags & VM_WRITE) ? 0x02 : 0);
                 if (vma->vm_file) {
-                    void *scratch = page_alloc(PAGE_SIZE);
-                    if (!scratch) { page_free_phys(np); return -1; }
-                    memset(scratch, 0, PAGE_SIZE);
                     uint32_t off = (uint32_t)(vma->vm_file_off + (vaddr - vma->vm_start));
-                    (void)fs_pread_file(vma->vm_file, scratch, PAGE_SIZE, off);
-                    void *mp = kmap_page(np);
-                    if (!mp) { page_free(scratch); page_free_phys(np); return -1; }
-                    memcpy(mp, scratch, PAGE_SIZE); kunmap_page(mp);
-                    page_free(scratch);
+                    uint64_t np = pagecache_get_page(vma->vm_file, off);
+                    if (!np) return -1;
+                    if (vma->vm_flags & VM_WRITE)
+                        pagecache_mark_dirty_phys(np);
+                    if (mmu_map_user(parent, vaddr, np, pf) < 0)
+                        return -1;
+                    page_ref_inc(np);        /* parent mapping reference */
+                    if (mmu_map_user(child, vaddr, np, pf) < 0)
+                        return -1;
+                    page_ref_inc(np);        /* child mapping reference */
                 } else {
+                    uint64_t np = page_alloc_user_page();
+                    if (!np) return -1;
                     void *mp = kmap_page(np);
                     if (mp) { memset(mp, 0, PAGE_SIZE); kunmap_page(mp); }
+                    if (mmu_map_user(parent, vaddr, np, pf) < 0) {
+                        page_free_phys(np);
+                        return -1;
+                    }
+                    if (mmu_map_user(child, vaddr, np, pf) < 0)
+                        return -1;
+                    page_ref_inc(np);
                 }
-                uint32_t pf = 0x01 | 0x04 | ((vma->vm_flags & VM_WRITE) ? 0x02 : 0);
-                if (mmu_map_user(parent, vaddr, np, pf) < 0) {
-                    page_free_phys(np);
-                    return -1;
-                }
-                if (mmu_map_user(child, vaddr, np, pf) < 0)
-                    return -1;
-                page_ref_inc(np);
             }
             continue;
         }

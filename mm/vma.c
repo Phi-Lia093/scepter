@@ -3,6 +3,7 @@
  * ============================================================================ */
 
 #include "mm/vma.h"
+#include "mm/pagecache.h"
 #include "mm/slab.h"
 #include "mm/mm.h"
 #include "kernel/sched.h"
@@ -283,13 +284,10 @@ void mm_writeback_shared(task_struct_t *task)
         if (vma->vm_flags & VM_IO)
             continue;
 
-        for (uint32_t a = vma->vm_start; a < vma->vm_end; a += 0x1000) {
-            if (!mmu_user_present(task, a))
-                continue;
-
-            uint32_t file_off = vma->vm_file_off + (a - vma->vm_start);
-            /* The page is mapped into user space; read it directly. */
-            fs_pwrite_file(vma->vm_file, (const void *)a, 0x1000, file_off);
+        {
+            uint32_t foff = (uint32_t)vma->vm_file_off;
+            uint32_t flen = (uint32_t)(vma->vm_end - vma->vm_start);
+            (void)pagecache_writeback_file(vma->vm_file, foff, foff + flen);
         }
     }
 }

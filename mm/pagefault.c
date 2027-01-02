@@ -6,6 +6,9 @@
 #include "kernel/cgroup.h"
 #include "mm/swap.h"
 #include "mm/vma.h"
+#include "mm/pagecache.h"
+#include "mm/hugepage.h"
+#include "fs/fs.h"
 #include "paging.h"
 #include "mm/buddy.h"
 #include "mm/highmem.h"
@@ -84,6 +87,108 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
         return 0;
     }
 
+    /* File-backed mappings use the unified page cache.  MAP_SHARED pages
+     * are mapped directly from (and write back to) the cache; MAP_PRIVATE
+     * pages are copied into private anonymous frames so COW/fork semantics
+     * stay isolated from the file cache. */
+    if (vma->vm_type == VMA_MMAP && !(vma->vm_flags & VM_IO) && vma->vm_file) {
+        uint32_t file_off = vma->vm_file_off + (vaddr - vma->vm_start);
+        uint64_t cphys = pagecache_get_page(vma->vm_file, file_off);
+        if (!cphys) return -1;
+        if (vma->vm_shared) {
+            if (vma->vm_flags & VM_WRITE)
+                pagecache_mark_dirty_phys(cphys);
+            page_ref_inc(cphys);       /* mapping reference */
+            uint32_t pf = vma_flags_to_pte(vma->vm_flags);
+            if (mmu_map_user(task, vaddr, cphys, pf) < 0) {
+                page_free_phys(cphys);
+                return -1;
+            }
+            return 0;
+        }
+        /* Private file mapping: make an anonymous copy. */
+        if (cgroup_mem_charge(task) < 0)
+            return -1;
+        uint64_t pp = page_alloc_user_page();
+        if (!pp) {
+            cgroup_mem_uncharge(task);
+            return -1;
+        }
+        void *src = kmap_page(cphys);
+        void *dst = kmap_page(pp);
+        if (!src || !dst) {
+            if (src) kunmap_page(src);
+            if (dst) kunmap_page(dst);
+            page_free_phys(pp);
+            cgroup_mem_uncharge(task);
+            return -1;
+        }
+        memcpy(dst, src, PAGE_SIZE);
+        kunmap_page(dst);
+        kunmap_page(src);
+        uint32_t pf = vma_flags_to_pte(vma->vm_flags);
+        if (mmu_map_user(task, vaddr, pp, pf) < 0) {
+            page_free_phys(pp);
+            cgroup_mem_uncharge(task);
+            return -1;
+        }
+        return 0;
+    }
+
+    /* Transparent hugepage backing for private anonymous mappings marked
+     * MADV_HUGEPAGE: when the fault sits inside a VMA-aligned hugepage range,
+     * allocate one contiguous block and map all its 4 KiB subpages. */
+    if (vma->vm_type == VMA_MMAP && !vma->vm_file && !vma->vm_shared &&
+        (vma->vm_flags & VM_HUGEPAGE) && !(vma->vm_flags & VM_NOHUGEPAGE)) {
+        uint32_t hsize = hugepage_size();
+        uint32_t hbase = vaddr & ~(hsize - 1);
+        if (hbase >= vma->vm_start && (uint64_t)hbase + hsize <= vma->vm_end) {
+            int any_present = 0;
+            for (uint32_t q = hbase; q < hbase + hsize; q += PAGE_SIZE) {
+                if (mmu_user_present(task, q)) { any_present = 1; break; }
+            }
+            if (!any_present) {
+                uint32_t npages = hsize / PAGE_SIZE;
+                uint32_t charged = 0;
+                while (charged < npages) {
+                    if (cgroup_mem_charge(task) < 0) break;
+                    charged++;
+                }
+                if (charged == npages) {
+                    uint64_t base = hugepage_alloc_block();
+                    if (base) {
+                        int ok = 1;
+                        for (uint32_t i = 0; i < npages; i++) {
+                            void *mp = kmap_page(base + (uint64_t)i * PAGE_SIZE);
+                            if (!mp) { ok = 0; break; }
+                            memset(mp, 0, PAGE_SIZE);
+                            kunmap_page(mp);
+                        }
+                        uint32_t pf = vma_flags_to_pte(vma->vm_flags);
+                        if (ok) {
+                            for (uint32_t i = 0; i < npages; i++) {
+                                uint32_t va = hbase + i * PAGE_SIZE;
+                                if (mmu_map_user(task, va,
+                                                 base + (uint64_t)i * PAGE_SIZE,
+                                                 pf) < 0) {
+                                    for (uint32_t j = 0; j < i; j++)
+                                        (void)mmu_user_update(task,
+                                            hbase + j * PAGE_SIZE, 0, 0);
+                                    ok = 0;
+                                    break;
+                                }
+                            }
+                        }
+                        if (ok)
+                            return 0;
+                        hugepage_discard_block(base);
+                    }
+                }
+                (void)charged;   /* failure keeps the cgroup charge minimal */
+            }
+        }
+    }
+
     /* cgroup memory controller charge. */
     if (cgroup_mem_charge(task) < 0)
         return -1;
@@ -96,35 +201,7 @@ static int allocate_page(task_struct_t *task, uint32_t fault_addr, vma_t *vma)
         return -1;
     }
 
-    /* File-backed mappings read into a low-memory scratch page first: the
-     * filesystem may block, and a highmem kmap window must not be held with
-     * interrupts disabled across blocking I/O. */
-    if (vma->vm_type == VMA_MMAP && !(vma->vm_flags & VM_IO)) {
-        void *scratch = page_alloc(PAGE_SIZE);
-        if (!scratch) {
-            page_free_phys(page_phys);
-            cgroup_mem_uncharge(task);
-            return -1;
-        }
-        memset(scratch, 0, PAGE_SIZE);
-        {
-            uint32_t file_off = vma->vm_file_off + (vaddr - vma->vm_start);
-            if (vma->vm_file)
-                fs_pread_file(vma->vm_file, scratch, PAGE_SIZE, file_off);
-            else if (vma->vm_fd >= 0)
-                fs_pread(vma->vm_fd, scratch, PAGE_SIZE, file_off);
-        }
-        void *map = kmap_page(page_phys);
-        if (!map) {
-            page_free(scratch);
-            page_free_phys(page_phys);
-            cgroup_mem_uncharge(task);
-            return -1;
-        }
-        memcpy(map, scratch, PAGE_SIZE);
-        kunmap_page(map);
-        page_free(scratch);
-    } else {
+    {
         void *map = kmap_page(page_phys);
         if (!map) {
             page_free_phys(page_phys);
@@ -202,7 +279,8 @@ static int cow_handle_fault(task_struct_t *task, uint32_t fault_addr)
         (vma->vm_flags & VM_IO) || vma->vm_shared)
         return 0;
 
-    refs = page_ref_count(old_phys);
+    int old_huge = hugepage_is_phys(old_phys);
+    refs = old_huge ? 2 : page_ref_count(old_phys);
     if (refs == 0)
         return 0;
     if (refs == 1) {
@@ -235,8 +313,10 @@ static int cow_handle_fault(task_struct_t *task, uint32_t fault_addr)
             return 0;
         }
         /* Drop this mapping's reference to the old frame; the other
-         * address spaces keep it alive. */
-        page_free_phys(old_phys);
+         * address spaces keep it alive.  Hugepage subpages are tracked by
+         * the hugepage registry, not by an individual buddy free. */
+        if (!old_huge)
+            page_free_phys(old_phys);
     }
     return 1;
 }

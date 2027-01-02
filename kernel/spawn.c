@@ -223,6 +223,7 @@ int spawn_init(const char *path)
                                    VM_READ | VM_WRITE | VM_GROWSDOWN, VMA_STACK);
     if (stack_vma) {
         vma_insert(task, stack_vma);
+        task->mm->total_vm += stack_vma->vm_end - stack_vma->vm_start;
     }
     
     /* Set up initial kernel stack for this task.

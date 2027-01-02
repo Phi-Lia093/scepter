@@ -11,6 +11,7 @@
 #include "mm/buddy.h"
 #include "mm/layout.h"
 #include "mm/slab.h"
+#include "mm/pagecache.h"
 #include "mm/mm.h"
 #include "mm/vmalloc.h"
 #include "mm/highmem.h"
@@ -383,6 +384,7 @@ void mm_init(void)
            mapped, (mapped * PAGE_SIZE) / (1024 * 1024));
 
     slab_init();
+    pagecache_init();
     vmalloc_init();
     highmem_init();
     dma_pool_init();

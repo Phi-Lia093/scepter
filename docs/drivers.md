@@ -173,7 +173,7 @@ APM BIOS INT 15h calls and ACPI tables above 4 GiB are not supported.
 | CPU | 486+ detection (CPUID or AC probe), full basic/extended feature reporting, x87/MMX/SSE/SSE2 state and software x87 emulation, 3-slot TLS, GDT/TSS/IDT with #DF task gate, runtime PAE/legacy paging, NX/PSE/PGE, CR0.WP and SMEP/SMAP; see [cpu.md](cpu.md) | No 386 support, SMP, AVX/XSAVE support or MTRR write-combining; shared-VM user threads exist but no kernel threads; #AC remains detection-only |
 | Interrupts | PIC, local APIC, I/O APIC, ACPI MADT (incl. x2APIC entries), MSI programming, PCI INTx/PIRQ, ISA IRQ/DMA ownership | No full AML `_PRT`, MSI-X or multi-CPU dispatch |
 | Timers | LAPIC timer (vector 0x70) / HPET timer 1 / PIT scheduler tick priority, PIT mode-2 latchable counter, RTC, HPET/TSC/PIT clocksource, clock_getres, interval timers; see [timer.md](timer.md) | No tickless idle or SMP per-CPU tick distribution |
-| Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap with runtime layout, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, mlock/mlockall, RAM-sized block cache, swapon/swapoff (partition/file swap); see [mem.md](mem.md) | No reclaim shrinkers; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB |
+| Memory | E820->E801/88 boot chain, real buddy (DMA/lowmem/highmem zones), dynamic metadata, slab, vmalloc/ioremap with runtime layout, VMAs, COW/page fault, PAE highmem/kmap, 64-bit physical pages, DMA zone/bounce, unified file page cache, MAP_SHARED coherence/writeback, mlock/mlockall with RLIMIT_MEMLOCK accounting, MADV_REMOVE/fallocate hole punch, transparent contiguous hugepage backing via MADV_HUGEPAGE, RAM-sized block cache, swapon/swapoff (partition/file swap); see [mem.md](mem.md) | No reclaim shrinkers; PAE limited to 64 GiB physical addresses; non-PAE CPUs limited to RAM below 4 GiB; NUMA/SMP memory policy intentionally absent |
 | Video | VGA text, stage-2 INT10 VBE, DISPI fallback, framebuffer console, `/dev/fb0` | No hardware-accelerated 2D/3D or multi-monitor |
 | Input | PS/2 keyboard/mouse, serial tty | No USB HID, touchpad or serial mouse |
 | Storage | IDE default (LBA48/LBA28, DMA/PIO), ATAPI CD (DMA, PIO fallback), AHCI unchanged, floppy A/B with media format detection (1.44M/1.2M/720K/360K/320K/180K/160K/2.88M), MBR primary + extended/logical with EBR loopback/bounds safety, GPT (protective MBR, header/entry CRC), media update reprobe ioctl, write-through cache; see [storage.md](storage.md) | No SCSI, USB storage, floppy/CD install boot |
@@ -187,7 +187,7 @@ APM BIOS INT 15h calls and ACPI tables above 4 GiB are not supported.
 
 Not implemented: USB storage/HID, SCSI, other floppy densities, El Torito or floppy/CD install
 boot, installer/rescue media, UEFI, SMP, physical addresses beyond the 64 GiB
-PAE limit, physical RAM above 4 GiB on non-PAE CPUs, RLIMIT_MEMLOCK charging,
+PAE limit, physical RAM above 4 GiB on non-PAE CPUs,
 `arch_prctl`, io_uring, memfd, seccomp/BPF, NE2000/3c90x/e1000, USB NICs,
 audio beyond PC speaker, APM BIOS INT 15h calls, ACPI S3/S4 suspend/resume
 (no real-mode wake trampoline), ACPI tables above the 4 GiB 32-bit ioremap

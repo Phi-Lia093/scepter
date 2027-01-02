@@ -25,12 +25,8 @@ Completed work is intentionally omitted.
 
 ## Memory
 
-- Page-cache/writeback semantics remain simplified; file-backed shared
-  mappings are not fully Linux-compatible.
-- `mlock*` locks do not carry across fork/exec.
-- `madvise(MADV_REMOVE)` is rejected; hugepage hints are accepted without
-  hugepage support.
-- NUMA/SMP memory policy is absent.
+- NUMA/SMP memory policy is intentionally not implemented (single CPU/node;
+  the Linux NUMA/SMP policy calls are excluded rather than emulated).
 
 ## Filesystems and namespaces
 

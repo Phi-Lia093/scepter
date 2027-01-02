@@ -112,15 +112,26 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
   SIGEV_THREAD_ID (plain SIGEV_THREAD is userspace-emulated; kernel EINVAL as
   Linux). `setitimer`/`getitimer` support `ITIMER_REAL`, `ITIMER_VIRTUAL` and
   `ITIMER_PROF`.
-- **Memory:** `brk`, `mmap2` (page-granular offset), `munmap` and `mprotect`
-  operate on the VMA layer. `mlock` faults and marks the range resident,
-  `munlock` clears the lock, `mlockall` supports `MCL_CURRENT`/`MCL_FUTURE`
-  and `MAP_LOCKED` populates/marks the mapping immediately; fork/exec do not
-  inherit locks. `membarrier` supports only the query command; `getcpu`
-  reports CPU/node zero.
+- **Memory:** `brk`, `mmap2` (page-granular offset), `munmap`, `mremap` and
+  `mprotect` operate on the VMA layer.  File-backed mappings use the unified
+  `mm/pagecache.c` page cache: `MAP_SHARED` pages are coherent with
+  `read`/`pread`/`write`/`pwrite` and other mappings, while `MAP_PRIVATE`
+  faults copy into anonymous COW pages.  `msync`/`fsync`/`fdatasync`/`sync`
+  write back dirty cache pages, `MADV_DONTNEED` zaps PTEs without discarding
+  cached file data, and `MADV_REMOVE` plus `FALLOC_FL_PUNCH_HOLE` zero/punch
+  tmpfs ranges.  `readahead` and `MADV_WILLNEED` populate the cache and
+  `mincore` reports mapped/cached pages.  `MADV_HUGEPAGE`/`MADV_NOHUGEPAGE`
+  set hugepage VMA policy; eligible private anonymous faults allocate
+  physically contiguous 2 MiB/4 MiB blocks tracked by `mm/hugepage.c` (also
+  shown as `AnonHugePages` in `/proc/meminfo`).  `mlock`/`munlock`/
+  `mlockall`/`MAP_LOCKED` enforce `RLIMIT_MEMLOCK`; as on Linux, locks are
+  not inherited by fork and are cleared by exec.  `membarrier` supports only
+  the query command; `getcpu` reports CPU/node zero; NUMA/SMP memory policy
+  calls are intentionally excluded (single CPU/node).
 - **No-op/compatibility calls:** `fadvise64`/`fadvise64_64` accept their
-  arguments without page-cache policy; `syncfs` calls `sync`; `fsync`/
-  `fdatasync` validate the fd and rely on driver writeback; `personality`
+  arguments without policy hints; `syncfs` calls `sync`; `sync_file_range`
+  flushes the file (ignores its range); `fsync`/`fdatasync` flush dirty
+  page-cache pages; `personality`
   stores and returns the previous value; `prctl` covers only the subset
   documented in [linux-cap.md](linux-cap.md) and [security.md](security.md),
   not the full option set. `sethostname`/`setdomainname` require CAP_SYS_ADMIN

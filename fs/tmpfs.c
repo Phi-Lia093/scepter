@@ -623,6 +623,21 @@ static int tmpfs_futime_ns(void *file_private,
     return 0;
 }
 
+static int tmpfs_punch_hole(void *file_private, uint32_t offset,
+                            uint32_t length)
+{
+    tmpfs_file_t *f = (tmpfs_file_t *)file_private;
+    if (!f || !f->node) return -1;
+    tmpfs_node_t *n = f->node;
+    if (n->type != DT_REG) return -1;
+    if (offset >= n->size || length == 0) return 0;
+    uint64_t end = (uint64_t)offset + length;
+    if (end > n->size) end = n->size;
+    memset(n->data + offset, 0, (size_t)(end - offset));
+    n->mtime = now_secs(); n->mtime_nsec = (uint32_t)(now_ns() % 1000000000ULL);
+    return 0;
+}
+
 static int tmpfs_ioctl(void *file_private, uint32_t cmd, uint32_t arg)
 {
     (void)file_private; (void)cmd; (void)arg;
@@ -711,6 +726,7 @@ fs_ops_t tmpfs_ops = {
     .futime   = tmpfs_futime,
     .utime_ns = tmpfs_utime_ns,
     .futime_ns = tmpfs_futime_ns,
+    .punch_hole = tmpfs_punch_hole,
     .poll     = tmpfs_poll,
 };
 
