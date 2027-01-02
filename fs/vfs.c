@@ -1272,6 +1272,7 @@ int fs_close(int fd)
     fd_entry_t *fde = find_fd_entry(fd);
     if (!fde) return -1;
 
+    { extern void epoll_notify_close(int); epoll_notify_close(fd); }
     open_file_t *closing_file = fde->file;
     if (closing_file && closing_file->path[0]) {
         uint32_t ev = ((closing_file->flags & O_ACCMODE) != O_RDONLY)
@@ -1458,6 +1459,7 @@ int fs_write(int fd, const void *buf, size_t count)
     if ((file->flags & O_ACCMODE) == O_RDONLY) {
         return -1;
     }
+    { extern int memfd_write_allowed(open_file_t *); if (!memfd_write_allowed(file)) return -EPERM; }
 
     if (file->event)
         return event_write(file->event, file->event_type, buf, count,
@@ -1544,6 +1546,8 @@ int fs_truncate(int fd, uint32_t length)
     if (file->path[0] && (vfs_msflags_abs(file->path) & VFS_MS_RDONLY))
         return -EROFS;
     if ((file->flags & O_ACCMODE) == O_RDONLY) return -1;
+    { extern int memfd_truncate_allowed(open_file_t *, int, uint32_t);
+      if (file->path[0] && !memfd_truncate_allowed(file, fd, length)) return -EPERM; }
 
     if (fs_drivers[file->fs_id].ops.truncate) {
         int r = fs_drivers[file->fs_id].ops.truncate(file->file_private, length);
@@ -1593,7 +1597,7 @@ int fs_ioctl(int fd, uint32_t cmd, uint32_t arg)
     return -ENOTTY;  /* FS driver does not support ioctl */
 }
 
-int fs_mmap(int fd, uint32_t length, uint32_t *phys)
+int fs_mmap(int fd, uint32_t length, uint32_t *phys, uint32_t offset)
 {
     fd_entry_t *fde = find_fd_entry(fd);
     if (!fde || !fde->file) return -1;
@@ -1602,8 +1606,8 @@ int fs_mmap(int fd, uint32_t length, uint32_t *phys)
     if (file->socket)
         return sock_mmap(file->socket, length, phys);
     if (file->event) {
-        extern int event_mmap(void *, int, uint32_t, uint32_t *);
-        return event_mmap(file->event, file->event_type, length, phys);
+        extern int event_mmap(void *, int, uint32_t, uint32_t *, uint32_t);
+        return event_mmap(file->event, file->event_type, length, phys, offset);
     }
     if (file->pipe || file->fs_id < 0 || file->fs_id >= MAX_MOUNT_POINTS)
         return -1;

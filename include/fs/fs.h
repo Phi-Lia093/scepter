@@ -529,7 +529,7 @@ void vfs_poll_wakeup(void);
  * creates a VM_IO VMA that maps those physical pages directly. Returns -1
  * when the file has no device mapping (regular files).
  */
-int fs_mmap(int fd, uint32_t length, uint32_t *phys);
+int fs_mmap(int fd, uint32_t length, uint32_t *phys, uint32_t offset);
 
 /* -------------------------------------------------------------------------
  * Mount table enumeration (used by /proc/mounts)

@@ -14,6 +14,7 @@
 #define EVENT_TYPE_PERF 8
 #define EVENT_TYPE_BPF 9
 #define EVENT_TYPE_PIDFD 10
+#define EVENT_TYPE_IO_URING 11
 int bpf_close_obj(void *obj);
 
 int event_read(void *obj, int type, void *buf, size_t count, int nonblock);
@@ -21,11 +22,15 @@ int event_write(void *obj, int type, const void *buf, size_t count, int nonblock
 int event_poll_obj(void *obj, int type, int flags);
 void event_close_obj(void *obj, int type);
 int event_ioctl(void *obj, int type, uint32_t cmd, uint32_t arg);
-int event_mmap(void *obj, int type, uint32_t length, uint32_t *phys);
+int event_mmap(void *obj, int type, uint32_t length, uint32_t *phys, uint32_t offset);
+int io_uring_mmap(void *obj, uint32_t length, uint32_t offset, uint32_t *phys);
+int io_uring_poll_obj(void *obj);
+void io_uring_close_obj(void *obj);
 void perf_timer_tick(void);
 int perf_read(void *obj, int type, void *buf, size_t count);
 
 int sys_eventfd(unsigned int initval, int flags);
+int event_signal_fd(int fd, uint64_t val);
 int sys_eventfd2(unsigned int initval, int flags);
 int sys_epoll_create(int size);
 int sys_epoll_create1(int flags);

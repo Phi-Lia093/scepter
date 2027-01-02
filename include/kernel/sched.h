@@ -266,7 +266,10 @@ typedef struct task_struct {
     uint64_t      pending;            /* pending signal mask (bit i = signal i) */
     uint64_t      blocked;            /* blocked signal mask                    */
     list_head_t   sigqueue;           /* queued siginfo for pending signals      */
-    sem_undo_entry_t sem_undo[4];     /* SysV SEM_UNDO adjustments                */
+    sem_undo_entry_t sem_undo[8];     /* SysV SEM_UNDO adjustments                */
+    int           sem_wait_id;        /* set while blocked in semop()             */
+    int           sem_wait_num;
+    uint8_t       sem_wait_zero;      /* waiting for semval == 0 (GETZCNT)        */
     sighand_struct_t *sighand;   /* shared signal dispositions (CLONE_SIGHAND) */
     nsproxy_t      *ns;         /* UTS/IPC/net/pid namespace identity */
     uint32_t      altstack_sp;        /* sigaltstack base (0 = disabled)        */

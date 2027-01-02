@@ -33,6 +33,7 @@ extern wait_queue_head_t select_wq;
 typedef struct eventfd_obj {
     uint64_t count;
     uint32_t flags;
+    uint64_t seq;
     wait_queue_head_t wq;
 } eventfd_obj_t;
 
@@ -49,11 +50,15 @@ typedef struct epoll_watch {
     uint64_t data;
     int disabled;
     int last_ready;
+    int owner_tgid;
+    uint64_t last_seq;
 } epoll_watch_t;
 
 typedef struct epoll_obj {
     list_head_t watches;
+    list_head_t all_node;
 } epoll_obj_t;
+static LIST_HEAD(epoll_objs);
 
 typedef struct timerfd_obj {
     int clockid;
@@ -99,7 +104,22 @@ int sys_eventfd2(unsigned int initval, int flags)
 
 int sys_eventfd(unsigned int initval, int flags)
 {
-    return sys_eventfd2(initval, flags & (EFD_NONBLOCK | EFD_CLOEXEC | EFD_SEMAPHORE));
+    (void)flags; /* Linux legacy eventfd ignores the second register */
+    return sys_eventfd2(initval, 0);
+}
+
+int event_signal_fd(int fd, uint64_t val)
+{
+    int type = 0;
+    void *obj = fs_get_event_object(fd, &type);
+    if (!obj || type != EVENT_TYPE_EVENTFD) return -EBADF;
+    eventfd_obj_t *e = (eventfd_obj_t *)obj;
+    if (val == 0xFFFFFFFFFFFFFFFFULL || e->count > 0xFFFFFFFFFFFFFFFFULL - val - 1) return -EAGAIN;
+    e->count += val;
+    e->seq++;
+    wake_up(&e->wq);
+    wake_up(&select_wq);
+    return 0;
 }
 
 int pidfd_create_for(struct task_struct *target, int cloexec)
@@ -338,7 +358,9 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
         }
         uint64_t v = (e->flags & EFD_SEMAPHORE) ? 1 : e->count;
         e->count -= v;
+        e->seq++;
         memcpy(buf, &v, 8);
+        wake_up(&e->wq);
         wake_up(&select_wq);
         return 8;
     }
@@ -466,6 +488,7 @@ int event_write(void *obj, int type, const void *buf, size_t count, int nonblock
         }
     }
     e->count += v;
+    e->seq++;
     wake_up(&e->wq);
     wake_up(&select_wq);
     return 8;
@@ -506,6 +529,7 @@ int event_poll_obj(void *obj, int type, int flags)
         return 0;
     }
     if (type == EVENT_TYPE_INOTIFY || type == EVENT_TYPE_FANOTIFY) return inotify_poll_obj(obj);
+    if (type == EVENT_TYPE_IO_URING) return io_uring_poll_obj(obj);
     if (type == EVENT_TYPE_EPOLL) return 0;
     return 0;
 }
@@ -513,6 +537,10 @@ int event_poll_obj(void *obj, int type, int flags)
 void event_close_obj(void *obj, int type)
 {
     if (!obj) return;
+    if (type == EVENT_TYPE_IO_URING) {
+        io_uring_close_obj(obj);
+        return;
+    }
     if (type == EVENT_TYPE_BPF) {
         extern int bpf_close_obj(void *);
         bpf_close_obj(obj);
@@ -533,6 +561,7 @@ void event_close_obj(void *obj, int type)
         }
         if (type == EVENT_TYPE_EPOLL) {
             epoll_obj_t *e = (epoll_obj_t *)obj;
+            list_del(&e->all_node);
             list_head_t *p, *n;
             list_for_each_safe(p, n, &e->watches) {
                 epoll_watch_t *w = list_entry(p, epoll_watch_t, node);
@@ -556,6 +585,8 @@ int sys_epoll_create1(int flags)
     epoll_obj_t *e = (epoll_obj_t *)kalloc(sizeof(*e));
     if (!e) return -ENOMEM;
     INIT_LIST_HEAD(&e->watches);
+    INIT_LIST_HEAD(&e->all_node);
+    list_add_tail(&e->all_node, &epoll_objs);
     int fd = fs_alloc_event_fd(e, EVENT_TYPE_EPOLL, O_RDWR, flags & O_CLOEXEC);
     if (fd < 0) { kfree(e); return fd; }
     return fd;
@@ -567,10 +598,16 @@ int sys_epoll_create(int size)
 
 int sys_epoll_ctl(int epfd, int op, int fd, void *uev)
 {
+    if (!fs_fd_valid(epfd)) return -EBADF;
     int type = 0;
     epoll_obj_t *e = (epoll_obj_t *)fs_get_event_object(epfd, &type);
     if (!e || type != EVENT_TYPE_EPOLL) return -EINVAL;
     if (!fs_fd_valid(fd)) return -EBADF;
+    if (fd == epfd) return -EINVAL;
+    {
+        int t2 = 0;
+        if (fs_get_event_object(fd, &t2) && t2 == EVENT_TYPE_EPOLL) return -EINVAL;
+    }
     struct epoll_event_x ev;
     if (op != EPOLL_CTL_DEL) {
         if (!uev || copy_from_user(&ev, uev, sizeof(ev)) < 0) return -EFAULT;
@@ -588,6 +625,8 @@ int sys_epoll_ctl(int epfd, int op, int fd, void *uev)
         w = (epoll_watch_t *)kalloc(sizeof(*w));
         if (!w) return -ENOMEM;
         w->fd = fd; w->events = ev.events; w->data = ev.data; w->disabled = 0; w->last_ready = 0;
+        w->owner_tgid = current ? (int)current->tgid : 0;
+        w->last_seq = 0;
         list_add_tail(&w->node, &e->watches);
         return 0;
     }
@@ -604,11 +643,19 @@ int sys_epoll_ctl(int epfd, int op, int fd, void *uev)
     return -EINVAL;
 }
 
+static uint64_t event_poll_seq(void *obj, int type)
+{
+    if (type == EVENT_TYPE_EVENTFD && obj)
+        return ((eventfd_obj_t *)obj)->seq;
+    return 0;
+}
+
 int sys_epoll_wait(int epfd, void *uevents, int maxevents, int timeout)
 {
-    if (maxevents <= 0 || maxevents > 1024) return -EINVAL;
-    if (!uevents || !valid_user_pointer(uevents, maxevents * sizeof(struct epoll_event_x)))
+    if (maxevents <= 0 || maxevents > 65536) return -EINVAL;
+    if (!uevents || !valid_user_pointer(uevents, (size_t)maxevents * sizeof(struct epoll_event_x)))
         return -EFAULT;
+    if (!fs_fd_valid(epfd)) return -EBADF;
     int type = 0;
     epoll_obj_t *e = (epoll_obj_t *)fs_get_event_object(epfd, &type);
     if (!e || type != EVENT_TYPE_EPOLL) return -EINVAL;
@@ -625,8 +672,15 @@ int sys_epoll_wait(int epfd, void *uevents, int maxevents, int timeout)
             int rev = fs_poll(w->fd) & (w->events | POLLERR | POLLHUP | POLLNVAL);
             if (w->events & EPOLLET) {
                 int ready = rev != 0;
-                int deliver = ready && !w->last_ready;
+                uint64_t seq = 0;
+                {
+                    int t2 = 0;
+                    void *o2 = fs_get_event_object(w->fd, &t2);
+                    if (o2) seq = event_poll_seq(o2, t2);
+                }
+                int deliver = ready && (!w->last_ready || seq != w->last_seq);
                 w->last_ready = ready;
+                if (deliver) w->last_seq = seq;
                 if (!deliver) continue;
             } else if (!rev) continue;
             {
@@ -650,6 +704,23 @@ int sys_epoll_pwait(int epfd, void *events, int maxevents, int timeout,
 {
     (void)sigmask;
     return sys_epoll_wait(epfd, events, maxevents, timeout);
+}
+
+void epoll_notify_close(int fd)
+{
+    int tgid = current ? (int)current->tgid : 0;
+    list_head_t *op, *on;
+    list_for_each_safe(op, on, &epoll_objs) {
+        epoll_obj_t *e = list_entry(op, epoll_obj_t, all_node);
+        list_head_t *wp, *wn;
+        list_for_each_safe(wp, wn, &e->watches) {
+            epoll_watch_t *w = list_entry(wp, epoll_watch_t, node);
+            if (w->fd == fd && w->owner_tgid == tgid) {
+                list_del(&w->node);
+                kfree(w);
+            }
+        }
+    }
 }
 
 /* ---- timerfd -------------------------------------------------------------- */
@@ -890,9 +961,11 @@ int event_ioctl(void *obj, int type, uint32_t cmd, uint32_t arg)
     }
 }
 
-int event_mmap(void *obj, int type, uint32_t length, uint32_t *phys)
+int event_mmap(void *obj, int type, uint32_t length, uint32_t *phys, uint32_t offset)
 {
+    if (type == EVENT_TYPE_IO_URING) return io_uring_mmap(obj, length, offset, phys);
     if (type != EVENT_TYPE_PERF) return -1;
+    (void)offset;
     perf_obj_t *o = (perf_obj_t *)obj;
     if (!o || !o->used || !phys) return -1;
     if (length < 2 * PERF_PAGE_SIZE || length > PERF_MAX_MMAP ||

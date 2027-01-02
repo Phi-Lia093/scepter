@@ -49,15 +49,31 @@ Completed work is intentionally omitted.
 
 ## IPC, events and AIO
 
-- SysV shared memory lacks `SHM_REMAP` and full page-locking/huge-page
-  semantics; some semaphore/message edge semantics and legacy stat details
-  are minimal.
-- AIO has no independent worker loop and handles only PREAD/PWRITE/FSYNC/
-  FDSYNC/NOOP.
-- Keyring linking and full permission enforcement are minimal.
-- `io_uring` and `memfd` are absent; not every epoll/eventfd edge case is
-  covered.
-
+- SysV IPC implements Linux legacy/direct ABI (versioned `ipc` multiplexor and
+  393–402), FIFO/type/MSG_EXCEPT/MSG_COPY/MSG_NOERROR message queues, semaphore
+  blocking/timeout/SEM_UNDO/SEMVMX/GETNCNT/GETZCNT/STAT/INFO, and shared memory
+  SHM_REMAP/SHM_LOCK/SHM_UNLOCK/SHM_EXEC/SHM_HUGETLB-flag/DEST/STAT/INFO.
+  `SHM_HUGETLB` is privileged and backed by locked regular pages rather than a
+  reserved hugepage pool; per-IPC-namespace teardown and `/proc/sysvipc` sysctls
+  remain absent.
+- AIO validates the 64-byte iocb, supports PREAD/PWRITE/PREADV/PWRITEV/FSYNC/
+  FDSYNC/NOOP, per-context event rings, IOCB_FLAG_RESFD eventfd notification,
+  deferred progress in owner syscall contexts, timeout/min_nr and cancel/destroy.
+- Keyrings implement Linux special IDs, cumulative permissions, the Linux
+  `type;uid;gid;perm;desc` DESCRIBE ABI, keyring READ as linked-ID array, link/
+  search/update/revoke/timeout operations. `/sbin/request-key` upcalls,
+  request_key authority and restriction policies remain absent.
+- `io_uring` implements the classic ring ABI: setup/enter/register, SQ/CQ/SQE
+  mmap, NOP/READV/WRITEV/READ/WRITE/FSYNC, CQE delivery and unknown-op EOPNOTSUPP.
+  SQPOLL/IOPOLL, fixed files/buffers, timeouts, poll/cancel operations and
+  eventfd registration are not implemented.
+- `memfd_create`, `F_DUPFD_CLOEXEC`, `F_ADD_SEALS`/`F_GET_SEALS` (SEAL, SHRINK,
+  GROW, WRITE, FUTURE_WRITE) are implemented; memfd is backed by anonymous tmpfs
+  files and rejects MFD_HUGETLB.
+- epoll watches auto-remove on close, reject epoll targets/self-watch, allow
+  large maxevents, report EBADF/EINVAL correctly, support ET sequence tracking
+  for eventfd, and eventfd reads wake overflow-blocked writers; legacy eventfd
+  ignores its unused second argument.
 ## Admin, security and miscellaneous
 
 - `VM86`, `VM86OLD` and `modify_ldt` are intentionally unsupported: they

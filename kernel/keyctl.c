@@ -39,11 +39,10 @@
 #define KEY_SPEC_THREAD_KEYRING       -1
 #define KEY_SPEC_PROCESS_KEYRING      -2
 #define KEY_SPEC_SESSION_KEYRING      -3
-#define KEY_SPEC_SESSION_TO_PARENT    -4
-#define KEY_SPEC_USER_KEYRING         -5
-#define KEY_SPEC_USER_SESSION_KEYRING -6
-#define KEY_SPEC_GROUP_KEYRING        -7
-#define KEY_SPEC_REQKEY_AUTH_KEY      -8
+#define KEY_SPEC_USER_KEYRING         -4
+#define KEY_SPEC_USER_SESSION_KEYRING -5
+#define KEY_SPEC_GROUP_KEYRING        -6
+#define KEY_SPEC_REQKEY_AUTH_KEY      -7
 
 typedef struct keyrec {
     int used, id, revoked, negated, is_keyring;
@@ -180,8 +179,18 @@ static uint32_t special_owner(int kind)
 /* Resolve a special negative key id, creating the keyring when create != 0. */
 static keyrec_t *resolve_special(int spec, int create)
 {
-    if (spec >= 0 || spec < -8) return NULL;
-    int kind = -spec;
+    if (spec >= 0 || spec < -7) return NULL;
+    int kind;
+    switch (spec) {
+    case -1: kind = 1; break;
+    case -2: kind = 2; break;
+    case -3: kind = 3; break;
+    case -4: kind = 5; break;
+    case -5: kind = 6; break;
+    case -6: kind = 7; break;
+    case -7: kind = 8; break;
+    default: return NULL;
+    }
     uint32_t owner = special_owner(kind);
     int slot = special_slot(kind, owner);
     if (slot >= 0) return find_key(specials[slot].key_id);
@@ -222,7 +231,7 @@ static keyrec_t *resolve_id(int id, int create)
 static int key_possessed(keyrec_t *key)
 {
     if (!key || !current) return 0;
-    for (int spec = -1; spec >= -8; spec--) {
+    for (int spec = -1; spec >= -7; spec--) {
         keyrec_t *ring = resolve_special(spec, 0);
         if (!ring) continue;
         if (ring == key) return 1;
@@ -235,19 +244,17 @@ static int key_possessed(keyrec_t *key)
 static int key_permission(keyrec_t *k, int need)
 {
     if (!k) return -ENOKEY;
-    if (task_capable(current, CAP_SYS_ADMIN)) return 0;
-    uint32_t bits = 0;
-    if (key_possessed(k) ||
-        (k->uid == current->uid && (k->perm & (1u << (24 + need)))))
-        bits = (k->perm >> 24) & 0x3f;
-    else if (current->fsuid == k->uid || current->uid == k->uid)
-        bits = (k->perm >> 16) & 0x3f;
-    else if (current->fsgid == k->gid || current->gid == k->gid) {
+    uint32_t bits = k->perm & 0x3f;          /* other bits are always cumulative */
+    if (key_possessed(k)) bits |= (k->perm >> 24) & 0x3f;
+    if (current->fsuid == k->uid || current->uid == k->uid)
+        bits |= (k->perm >> 16) & 0x3f;
+    if (current->fsgid == k->gid || current->gid == k->gid)
+        bits |= (k->perm >> 8) & 0x3f;
+    else
         for (uint32_t i = 0; i < current->ngroups; i++)
-            if (current->groups[i] == k->gid) { bits = 0xff; break; }
-        bits = (k->perm >> 8) & 0x3f;
-    } else
-        bits = k->perm & 0x3f;
+            if (current->groups[i] == k->gid) {
+                bits |= (k->perm >> 8) & 0x3f; break;
+            }
     if (bits & (1u << need)) return 0;
     return -EACCES;
 }
@@ -344,19 +351,32 @@ long sys_request_key(const char *utype, const char *udesc, const char *ucallout,
     return k->id;
 }
 
+static size_t key_fmt_u32(char *out, uint32_t v)
+{
+    char tmp[12]; size_t k = 0;
+    do { tmp[k++] = (char)('0' + v % 10); v /= 10; } while (v);
+    for (size_t i = 0; i < k; i++) out[i] = tmp[k - 1 - i];
+    return k;
+}
+static size_t key_fmt_hex2(char *out, uint32_t v)
+{
+    const char *h = "0123456789abcdef";
+    out[0] = h[(v >> 4) & 15]; out[1] = h[v & 15];
+    return 2;
+}
 static long key_describe(keyrec_t *k, void *ubuf, unsigned long buflen)
 {
     if (!k) return -ENOKEY;
-    char s[256];
+    /* Linux 2.6.32 KEYCTL_DESCRIBE: type;uid;gid;perm;description */
+    char s[512];
     size_t n = 0;
     size_t t = strlen(k->type), d = strlen(k->desc);
-    if (t + d + 48 > sizeof(s)) return -EINVAL;
+    if (t + d + 80 > sizeof(s)) return -EINVAL;
     memcpy(s + n, k->type, t); n += t; s[n++] = ';';
-    memcpy(s + n, k->desc, d); n += d; s[n++] = ';';
-    const char *st = k->revoked ? "revoked" :
-                     (k->expiry && (int32_t)(timer_get_ticks() - k->expiry) >= 0)
-                         ? "expired" : k->negated ? "negative" : "instantiated";
-    size_t sl = strlen(st); memcpy(s + n, st, sl); n += sl;
+    n += key_fmt_u32(s + n, k->uid); s[n++] = ';';
+    n += key_fmt_u32(s + n, k->gid); s[n++] = ';';
+    n += key_fmt_hex2(s + n, k->perm); s[n++] = ';';
+    memcpy(s + n, k->desc, d); n += d;
     if (buflen < n) return -ERANGE;
     if (copy_to_user(ubuf, s, n) < 0) return -EFAULT;
     return (long)n;
@@ -407,7 +427,7 @@ long sys_keyctl(int cmd, unsigned long a2, unsigned long a3, unsigned long a4,
         return k->id;
     }
     if (cmd == 14) return 0;            /* SET_REQKEY_KEYRING */
-    if (cmd == 18) return 0;            /* SESSION_TO_PARENT */
+    if (cmd == 18) return -EOPNOTSUPP;  /* SESSION_TO_PARENT (post-baseline) */
     if (cmd == 10) {                    /* SEARCH */
         keyrec_t *ring = resolve_id((int)a2, 1);
         if (!ring) return -ENOKEY;
@@ -516,12 +536,24 @@ long sys_keyctl(int cmd, unsigned long a2, unsigned long a3, unsigned long a4,
     if (cmd == 11) {                    /* READ */
         long ke = key_state_error(k);
         if (ke < 0) return ke;
+        if (!strcmp(k->type, "logon")) return -EOPNOTSUPP;
         if (key_permission(k, KEY_NEED_READ) < 0) return -EACCES;
-        size_t n = k->len;
+        if (k->is_keyring) {
+            size_t total = (size_t)k->nlinks * sizeof(int32_t);
+            int32_t ids[KEY_LINKS_MAX];
+            for (int i = 0; i < k->nlinks; i++) ids[i] = (int32_t)k->links[i];
+            size_t n = total;
+            if (a3 && n > a4) n = a4;
+            if (a3 && n && copy_to_user((void *)a3, ids, n) < 0)
+                return -EFAULT;
+            return (long)total;
+        }
+        size_t total = k->len;
+        size_t n = total;
         if (a3 && n > a4) n = a4;
         if (a3 && n && copy_to_user((void *)a3, k->payload, n) < 0)
             return -EFAULT;
-        return (long)n;
+        return (long)total;
     }
     if (cmd == 2 || cmd == 12) {        /* UPDATE / INSTANTIATE */
         long ke = key_state_error(k);

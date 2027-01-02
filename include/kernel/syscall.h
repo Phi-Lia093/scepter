@@ -913,4 +913,51 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
 #endif
 #ifndef SYS_MODIFY_LDT
 #define SYS_MODIFY_LDT 123
+
+/* ---- Post-baseline extensions for IPC, AIO, memfd and io_uring ---- */
+#ifndef SYS_MEMFD_CREATE
+#define SYS_MEMFD_CREATE 356
+#endif
+#ifndef SYS_SEMGET
+#define SYS_SEMGET 393
+#endif
+#ifndef SYS_SEMCTL
+#define SYS_SEMCTL 394
+#endif
+#ifndef SYS_SHMGET
+#define SYS_SHMGET 395
+#endif
+#ifndef SYS_SHMCTL
+#define SYS_SHMCTL 396
+#endif
+#ifndef SYS_SHMAT
+#define SYS_SHMAT 397
+#endif
+#ifndef SYS_SHMDT
+#define SYS_SHMDT 398
+#endif
+#ifndef SYS_MSGGET
+#define SYS_MSGGET 399
+#endif
+#ifndef SYS_MSGSND
+#define SYS_MSGSND 400
+#endif
+#ifndef SYS_MSGRCV
+#define SYS_MSGRCV 401
+#endif
+#ifndef SYS_MSGCTL
+#define SYS_MSGCTL 402
+#endif
+#ifndef SYS_SEMTIMEDOP_TIME64
+#define SYS_SEMTIMEDOP_TIME64 420
+#endif
+#ifndef SYS_IO_URING_SETUP
+#define SYS_IO_URING_SETUP 425
+#endif
+#ifndef SYS_IO_URING_ENTER
+#define SYS_IO_URING_ENTER 426
+#endif
+#ifndef SYS_IO_URING_REGISTER
+#define SYS_IO_URING_REGISTER 427
+#endif
 #endif

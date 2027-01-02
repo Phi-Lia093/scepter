@@ -80,6 +80,18 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
   Single-CPU `sched_setaffinity`/`sched_getaffinity` accept/write CPU 0;
   RT/FIFO/RR and weighted-fair scheduling (nice + cgroup cpu.shares) are
   implemented, and ioprio is honored by the block admission scheduler.
+- **IPC, events and AIO:** SysV IPC supports the Linux legacy `ipc` multiplexor
+  (versioned message receive, union semun semctl, shmat return/output ABI,
+  semtimedop) and direct 393–402 calls: FIFO/type/MSG_EXCEPT/MSG_COPY messages,
+  semaphore blocking/timeout/SEM_UNDO/GETNCNT/GETZCNT and SHM_REMAP/SHM_LOCK/
+  SHM_EXEC/STAT/INFO (SHM_HUGETLB uses locked normal pages). AIO validates the
+  64-byte iocb, supports PREAD/PWRITE/PREADV/PWRITEV/FSYNC/FDSYNC/NOOP, per-
+  context event rings, IOCB_FLAG_RESFD and deferred progress on the owner's
+  syscall entries; `io_uring_setup`/`enter`/`register` expose classic SQ/CQ/SQE
+  rings (NOP/READV/WRITEV/READ/WRITE/FSYNC). `memfd_create` supports seals and
+  `F_DUPFD_CLOEXEC`; epoll auto-removes closed watches and eventfd overflow
+  writers are woken by reads. Keyrings implement Linux special IDs, cumulative
+  permissions, Linux DESCRIBE and keyring READ array semantics.
 - **Signals:** Linux real-time signal ABI handlers, masks, alternate stacks,
   `rt_sigreturn`/`sigreturn`, `pause`, `alarm` and interval timers work.
   Per-thread pending masks, `tkill`/`tgkill`, process-wide `kill(2)` fanout,

@@ -28,6 +28,8 @@
 #include "kernel/posix_mq.h"
 #include "kernel/sysvipc.h"
 #include "kernel/aio.h"
+#include "kernel/memfd.h"
+#include "kernel/io_uring.h"
 #include "kernel/keyctl.h"
 #include "kernel/inotify.h"
 #include "linux/fcntl.h"
@@ -183,6 +185,8 @@ static int sys_write(int fd, const char *user_buf, size_t count)
     
     if (!fs_fd_valid(fd))
         return -EBADF;
+    { open_file_t *mf = fs_get_file(fd);
+      if (mf) { int ok = memfd_write_allowed(mf); fs_file_put(mf); if (!ok) return -EPERM; } }
     /* Validate buffer */
     if (!valid_user_pointer(user_buf, count)) {
         return -EFAULT;
@@ -840,6 +844,10 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
             return -EACCES;
     }
 
+    { extern open_file_t *fs_get_file(int); extern void fs_file_put(open_file_t *);
+      extern int memfd_mmap_allowed(open_file_t *, int, int);
+      open_file_t *mf = fs_get_file(fd);
+      if (mf) { int mok = memfd_mmap_allowed(mf, flags, prot); fs_file_put(mf); if (!mok) return -EPERM; } }
     uint32_t map_addr;
     if (flags & LINUX_MAP_FIXED) {
         if ((addr & 0xFFF) != 0)
@@ -887,7 +895,7 @@ static int sys_mmap(uint32_t addr, size_t length, int prot, int flags,
      * Regular files return -1 and use the demand-paging file path. */
     if (!is_anon) {
         uint32_t phys = 0;
-        if (fs_mmap(fd, page_len, &phys) == 0) {
+        if (fs_mmap(fd, page_len, &phys, offset) == 0) {
             vma->vm_flags   |= VM_IO;
             vma->vm_phys_base = phys;
         }
@@ -1215,6 +1223,23 @@ static int sys_fcntl(int fd, int cmd, uint32_t arg)
             }
             return 0;
         }
+        case 1030: { /* F_DUPFD_CLOEXEC */
+            if ((int)arg < 0) return -EINVAL;
+            int r = fs_dup_min(fd, (int)arg, 1);
+            return r < 0 ? r : r;
+        }
+        case 1033: case 1034: { /* F_ADD_SEALS / F_GET_SEALS */
+            open_file_t *file = NULL;
+            list_head_t *pos;
+            list_for_each(pos, &task->files->list) {
+                fd_entry_t *e = list_entry(pos, fd_entry_t, node);
+                if (e->fd == fd) { file = e->file; break; }
+            }
+            if (!file) return -EBADF;
+            { extern int memfd_add_seals(open_file_t *, uint32_t);
+              extern int memfd_get_seals(open_file_t *);
+              return cmd == 1033 ? memfd_add_seals(file, (uint32_t)arg) : memfd_get_seals(file); }
+        }
         default:
             return -EINVAL;
     }
@@ -1520,8 +1545,10 @@ static int sys_pwrite(int fd, const void *buf, size_t count, uint32_t offset)
 
 static int sys_ftruncate(int fd, uint32_t length)
 {
-    if (fs_truncate(fd, length) < 0)
-        return -EINVAL;
+    { open_file_t *mf = fs_get_file(fd);
+      if (mf) { int ok = memfd_truncate_allowed(mf, fd, length); fs_file_put(mf); if (!ok) return -EPERM; } }
+    int r = fs_truncate(fd, length);
+    if (r < 0) return r < -1 ? r : -EINVAL;
     return 0;
 }
 
@@ -6520,6 +6547,21 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_MQ_NOTIFY: return sys_mq_notify((int)arg1, (void *)arg2);
         case SYS_MQ_GETSETATTR: return sys_mq_getsetattr((int)arg1, (void *)arg2, (void *)arg3);
         case SYS_IPC: return sys_ipc_call((int)arg1, (int)arg2, (int)arg3, (int)arg4, (void *)arg5, (long)arg6);
+        case SYS_SEMGET: return sys_semget((int)arg1, (int)arg2, (int)arg3);
+        case SYS_SEMCTL: return sys_semctl((int)arg1, (int)arg2, (int)arg3, (unsigned long)arg4);
+        case SYS_SEMTIMEDOP_TIME64: return sys_semtimedop_time64((int)arg1, (void *)arg2, (unsigned)arg3, (void *)arg4);
+        case SYS_SHMGET: return sys_shmget((int)arg1, (size_t)arg2, (int)arg3);
+        case SYS_SHMCTL: return sys_shmctl((int)arg1, (int)arg2, (void *)arg3);
+        case SYS_SHMAT: { uint32_t a = 0; int r = sys_shmat((int)arg1, (uint32_t)(uintptr_t)arg2, (int)arg3, &a); return r < 0 ? r : (int)a; }
+        case SYS_SHMDT: return sys_shmdt((uint32_t)arg1);
+        case SYS_MSGGET: return sys_msgget((int)arg1, (int)arg2);
+        case SYS_MSGSND: return sys_msgsnd((int)arg1, (void *)arg2, (size_t)arg3, (int)arg4);
+        case SYS_MSGRCV: return sys_msgrcv((int)arg1, (void *)arg2, (size_t)arg3, (long)arg4, (int)arg5);
+        case SYS_MSGCTL: return sys_msgctl((int)arg1, (int)arg2, (void *)arg3);
+        case SYS_MEMFD_CREATE: return sys_memfd_create((const char *)arg1, (unsigned)arg2);
+        case SYS_IO_URING_SETUP: return sys_io_uring_setup((unsigned)arg1, (void *)arg2);
+        case SYS_IO_URING_ENTER: return sys_io_uring_enter((int)arg1, (unsigned)arg2, (unsigned)arg3, (unsigned)arg4, (void *)arg5, (size_t)arg6);
+        case SYS_IO_URING_REGISTER: return sys_io_uring_register((int)arg1, (unsigned)arg2, (void *)arg3, (unsigned)arg4);
         case SYS_IO_SETUP: return sys_io_setup(arg1, (void *)arg2);
         case SYS_IO_DESTROY: return sys_io_destroy((unsigned long)arg1);
         case SYS_IO_SUBMIT: return sys_io_submit((unsigned long)arg1, (long)arg2, (void *)arg3);
@@ -6564,6 +6606,7 @@ int syscall_handler(registers_t *regs, int num, uint32_t arg1, uint32_t arg2,
     t->syscall_eip = regs->eip;
     t->syscall_active = 1;
     t->ptrace_orig_eax = (uint32_t)num;
+    { extern void aio_progress(void); if (num != SYS_IO_CANCEL) aio_progress(); }
 
     if (t->ptrace_traced)
         ptrace_syscall_entry(t, regs);

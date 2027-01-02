@@ -2,6 +2,7 @@
 #define KERNEL_AIO_H
 #include <stdint.h>
 #include <stddef.h>
+void aio_progress(void);
 int sys_io_setup(unsigned nr, void *ctxp);
 int sys_io_destroy(unsigned long ctx);
 int sys_io_submit(unsigned long ctx, long nr, void *iocbpp);

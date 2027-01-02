@@ -9,6 +9,8 @@ int sys_msgrcv(int id, void *msgp, size_t msgsz, long msgtyp, int flag);
 int sys_msgctl(int id, int cmd, void *buf);
 int sys_semget(int key, int nsems, int flag);
 int sys_semop(int id, void *sops, unsigned nsops);
+int sys_semtimedop_time64(int id, void *sops, unsigned nsops, void *timeout64);
+int sys_semtimedop_legacy(int id, void *sops, unsigned nsops, void *timeout);
 int sys_semctl(int id, int semnum, int cmd, unsigned long arg);
 int sys_shmget(int key, size_t size, int flag);
 int sys_shmat(int id, uint32_t addr, int flags, uint32_t *out_addr);

@@ -438,7 +438,7 @@ static int test_keyctl(void)
     check("keyctl add/read", sid > 0 && k > 0 && r == 5 && !memcmp(buf, "hello", 5));
     memset(buf, 0, sizeof(buf));
     long d = syscall(288, 6, k, buf, sizeof(buf));
-    check("keyctl describe", d > 0 && strstr(buf, "user;adm-key;instantiated"));
+    check("keyctl describe", d > 0 && !strncmp(buf, "user;0;0;", 9) && strstr(buf, ";adm-key"));
     long up = syscall(288, 2, k, "updated!", 8);
     memset(buf, 0, sizeof(buf));
     long r2 = syscall(288, 11, k, buf, sizeof(buf));
