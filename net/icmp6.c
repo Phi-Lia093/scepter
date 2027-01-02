@@ -5,6 +5,7 @@
 #include "net/net.h"
 #include "net/socket.h"
 #include "lib/string.h"
+#include "lib/printk.h"
 
 #define ICMP6_ECHO_REQUEST 128
 #define ICMP6_ECHO_REPLY   129

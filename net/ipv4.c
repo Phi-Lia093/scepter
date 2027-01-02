@@ -4,6 +4,7 @@
 
 #include "net/net.h"
 #include "net/socket.h"
+#include "net/route.h"
 #include "lib/string.h"
 #include "errno.h"
 #include "bootinfo.h"
@@ -34,7 +35,7 @@ static int ipv4_is_broadcast(const net_iface_t *iface, const uint8_t dst[4])
 
 static int ipv4_is_local(const net_iface_t *iface, const uint8_t dst[4])
 {
-    if (memcmp(dst, iface->ip, 4) == 0)
+    if (net_iface_has_addr(iface, AF_INET, dst))
         return 1;
     if (iface->type == NET_IFACE_LOOPBACK && dst[0] == 127)
         return 1;
@@ -45,49 +46,8 @@ int net_route(const uint8_t dst[4], net_iface_t **out)
 {
     if (!dst || !out)
         return -EINVAL;
-    if (dst[0] == 127) {
-        net_iface_t *lo = net_find_iface("lo");
-        if (!lo || !(lo->flags & NET_IF_UP))
-            return -ENETUNREACH;
-        *out = lo;
-        return 0;
-    }
-
-    /* Connected subnet first. */
-    for (int i = 0; i < net_iface_count(); i++) {
-        net_iface_t *iface = net_get_iface(i);
-        if (!iface || iface->type == NET_IFACE_LOOPBACK ||
-            !(iface->flags & NET_IF_UP))
-            continue;
-        if (iface->ip[0] == 0 && iface->ip[1] == 0 &&
-            iface->ip[2] == 0 && iface->ip[3] == 0)
-            continue;
-        int same = 1;
-        for (int b = 0; b < 4; b++)
-            if ((dst[b] & iface->netmask[b]) !=
-                (iface->ip[b] & iface->netmask[b]))
-                same = 0;
-        if (same) {
-            *out = iface;
-            return 0;
-        }
-    }
-
-    /* Default route through the gateway of the first configured interface. */
-    for (int i = 0; i < net_iface_count(); i++) {
-        net_iface_t *iface = net_get_iface(i);
-        if (!iface || iface->type == NET_IFACE_LOOPBACK ||
-            !(iface->flags & NET_IF_UP))
-            continue;
-        if (iface->ip[0] == 0 && iface->ip[1] == 0 &&
-            iface->ip[2] == 0 && iface->ip[3] == 0)
-            continue;
-        if (iface->gw[0] || iface->gw[1] || iface->gw[2] || iface->gw[3]) {
-            *out = iface;
-            return 0;
-        }
-    }
-    return -ENETUNREACH;
+    uint8_t gw[4];
+    return net_route4_lookup(dst, out, gw);
 }
 
 static int ipv4_send_on_ttl(net_iface_t *iface, const uint8_t src[4],
@@ -155,20 +115,7 @@ static int ipv4_send_on_ttl(net_iface_t *iface, const uint8_t src[4],
 
     uint8_t next_hop[4];
     uint8_t *nh = next_hop;
-    int same = 1;
-    for (int i = 0; i < 4; i++)
-        if ((dst[i] & iface->netmask[i]) != (iface->ip[i] & iface->netmask[i]))
-            same = 0;
-    if (same) {
-        memcpy(next_hop, dst, 4);
-    } else {
-        memcpy(next_hop, iface->gw, 4);
-        if (!(next_hop[0] | next_hop[1] | next_hop[2] | next_hop[3])) {
-            /* Once ARP-triggered DHCP assignments are done, an interface
-             * with no gateway can still reach on-link peers. */
-            memcpy(next_hop, dst, 4);
-        }
-    }
+    (void)net_route4_gateway(iface, dst, next_hop);
     (void)bcast;
     return net_arp_send_frame(iface, nh, frame, frame_len);
 }
@@ -208,6 +155,11 @@ static int ipv4_forward_enabled(void)
         }
     }
     return g_forward_setting;
+}
+
+int net_ip_forward_enabled(void)
+{
+    return ipv4_forward_enabled();
 }
 
 static void ipv4_forward(net_iface_t *iface, const uint8_t *ip,
@@ -416,7 +368,7 @@ int net_proto_rx(net_iface_t *iface, const uint8_t *data, uint32_t len)
         }
         return 0;
     }
-    if (iface->type == NET_IFACE_ETHERNET) {
+    if (iface->type == NET_IFACE_ETHERNET || iface->type == NET_IFACE_VETH) {
         if (len < ETH_HDR_LEN)
             return 1;
         /* Accept frames addressed to us, broadcast, or multicast. */

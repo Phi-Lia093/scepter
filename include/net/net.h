@@ -20,6 +20,8 @@
 
 #define NET_IFACE_LOOPBACK  1
 #define NET_IFACE_ETHERNET  2
+#define NET_IFACE_DUMMY     3
+#define NET_IFACE_VETH      4
 
 #define NET_IF_UP           0x0001
 #define NET_IF_LOOPBACK     0x0002
@@ -62,12 +64,21 @@ typedef struct net_iface {
     uint8_t         ip6_gw[16];     /* IPv6 default router */
     uint8_t         ip6_dns[16];    /* DHCPv6 DNS server (first) */
     uint8_t         ip6_prefix_len; /* prefix length of ip6_global */
+    uint8_t         ip6_dad_active;
+    uint8_t         ip6_dad_probes;
+    uint32_t        ip6_dad_at;
+    uint8_t         ip6_dad_target[16];
+    uint8_t         ip6_pd_prefix[16];
+    uint8_t         ip6_pd_len;
+    uint32_t        ip6_pd_valid;
     uint32_t        mtu;
     uint32_t        type;
     uint32_t        flags;
     uint32_t        net_ns;       /* network namespace owner */
     net_stats_t     stats;
     net_transmit_fn transmit;
+    struct net_iface *peer;       /* veth pair endpoint */
+    uint8_t         dynamic;      /* allocated by rtnetlink */
     net_pkt_t      *rx_head;
     net_pkt_t      *rx_tail;
     uint32_t        rx_count;
@@ -78,6 +89,8 @@ int net_arp_send_frame(net_iface_t *iface, const uint8_t next_hop[4],
                          const uint8_t *frame, uint32_t len);
 void net_arp_timer_tick(void);
 int net_arp_get(int index, uint8_t ip[4], uint8_t mac[6], uint32_t *expires);
+int net_arp_add(net_iface_t *iface, const uint8_t ip[4], const uint8_t mac[6]);
+int net_arp_del(const uint8_t ip[4]);
 
 
 /* Raw-frame userspace ABI retained for compatibility; Linux AF_PACKET is a
@@ -105,6 +118,16 @@ int  net_register_iface(net_iface_t *iface);
 net_iface_t *net_find_iface(const char *name);
 net_iface_t *net_get_iface(int index);
 int  net_iface_count(void);
+net_iface_t *net_iface_by_index(uint32_t ns, int index);
+int  net_iface_index(const net_iface_t *iface);
+uint32_t net_current_ns(void);
+uint32_t net_ns_from_pid(int pid);
+int  net_iface_move(net_iface_t *iface, uint32_t target_ns);
+net_iface_t *net_iface_create_dummy(const char *name, uint32_t ns);
+net_iface_t *net_iface_create_veth(const char *name, const char *peer_name,
+                                   uint32_t ns);
+int  net_iface_remove(net_iface_t *iface);
+int  net_iface_rename(net_iface_t *iface, const char *name);
 int  net_transmit(net_iface_t *iface, const uint8_t *data, uint32_t len);
 void net_rx(net_iface_t *iface, const uint8_t *data, uint32_t len);
 int  net_poll(net_iface_t *iface);
@@ -165,6 +188,15 @@ void net_dhcp6_rx(net_iface_t *iface, const uint8_t src[16],
                   const uint8_t *data, uint32_t len);
 void net_dhcp6_timer_tick(void);
 int net_ndp_lookup(net_iface_t *iface, const uint8_t addr[16], uint8_t mac[6]);
+void net_ndp_send_ns(net_iface_t *iface, const uint8_t target[16]);
+void net_ndp_send_dad_ns(net_iface_t *iface, const uint8_t target[16]);
+void net_dad_start(net_iface_t *iface, const uint8_t addr[16]);
+void net_ipv6_ndp_resolved(net_iface_t *iface, const uint8_t addr[16], const uint8_t mac[6]);
+void net_ipv6_timer_tick(void);
+int net_ip_forward_enabled(void);
+int net_ndp_add(net_iface_t *iface, const uint8_t addr[16], const uint8_t mac[6]);
+int net_ndp_del(const uint8_t addr[16]);
+int net_ndp_get(int index, uint8_t addr[16], uint8_t mac[6], uint32_t *expires);
 int net_ipv6_send_on(net_iface_t *iface, const uint8_t src[16],
                      const uint8_t dst[16], uint8_t nexthdr,
                      const void *payload, uint32_t len);

@@ -3,7 +3,9 @@
  * ========================================================================= */
 
 #include "net/net.h"
+#include "kernel/netns.h"
 #include "lib/string.h"
+#include "errno.h"
 
 #define ETH_HDR_LEN     14
 #define ETH_TYPE_ARP    0x0806
@@ -22,6 +24,7 @@ typedef struct {
     uint8_t  ip[4];
     uint8_t  mac[6];
     uint32_t expires;
+    uint32_t net_ns;
 } arp_entry_t;
 
 typedef struct {
@@ -70,7 +73,8 @@ static int arp_lookup(const uint8_t ip[4], uint8_t mac_out[6], uint32_t now)
             g_cache[i].used = 0;
             continue;
         }
-        if (memcmp(g_cache[i].ip, ip, 4) == 0) {
+        if (g_cache[i].net_ns == net_active_ns() &&
+            memcmp(g_cache[i].ip, ip, 4) == 0) {
             memcpy(mac_out, g_cache[i].mac, 6);
             return 1;
         }
@@ -82,7 +86,8 @@ static void arp_flush_pending(const uint8_t ip[4], const uint8_t mac[6])
 {
     for (int i = 0; i < ARP_PENDING_MAX; i++) {
         arp_pending_t *p = &g_pending[i];
-        if (!p->used || memcmp(p->next_hop, ip, 4) != 0)
+        if (!p->used || memcmp(p->next_hop, ip, 4) != 0 ||
+            (p->iface && p->iface->net_ns != net_active_ns()))
             continue;
         if (p->len >= 14) {
             memcpy(p->frame, mac, 6);
@@ -100,7 +105,8 @@ static void arp_learn(const uint8_t ip[4], const uint8_t mac[6], uint32_t now)
 
     int slot = -1;
     for (int i = 0; i < ARP_CACHE_SIZE; i++) {
-        if (g_cache[i].used && memcmp(g_cache[i].ip, ip, 4) == 0) {
+        if (g_cache[i].used && g_cache[i].net_ns == net_active_ns() &&
+            memcmp(g_cache[i].ip, ip, 4) == 0) {
             slot = i;
             break;
         }
@@ -118,6 +124,7 @@ static void arp_learn(const uint8_t ip[4], const uint8_t mac[6], uint32_t now)
     memcpy(g_cache[slot].ip, ip, 4);
     memcpy(g_cache[slot].mac, mac, 6);
     g_cache[slot].expires = now + NET_ARP_TTL_TICKS;
+    g_cache[slot].net_ns = net_active_ns();
     arp_flush_pending(ip, mac);
 }
 
@@ -132,6 +139,8 @@ int net_arp_get(int index, uint8_t ip[4], uint8_t mac[6], uint32_t *expires)
             g_cache[i].used = 0;
             continue;
         }
+        if (g_cache[i].net_ns != net_active_ns())
+            continue;
         if (seen != index) {
             seen++;
             continue;
@@ -143,6 +152,28 @@ int net_arp_get(int index, uint8_t ip[4], uint8_t mac[6], uint32_t *expires)
         return 1;
     }
     return 0;
+}
+
+int net_arp_add(net_iface_t *iface, const uint8_t ip[4], const uint8_t mac[6])
+{
+    uint32_t saved_ns = net_active_ns();
+    (void)iface;
+    arp_learn(ip, mac, net_now_ticks());
+    (void)saved_ns;
+    return 0;
+}
+
+int net_arp_del(const uint8_t ip[4])
+{
+    uint32_t ns = net_active_ns();
+    for (int i = 0; i < ARP_CACHE_SIZE; i++) {
+        if (g_cache[i].used && g_cache[i].net_ns == ns &&
+            memcmp(g_cache[i].ip, ip, 4) == 0) {
+            g_cache[i].used = 0;
+            return 0;
+        }
+    }
+    return -ENOENT;
 }
 
 void net_arp_timer_tick(void)
@@ -158,7 +189,8 @@ void net_arp_timer_tick(void)
 
 void net_arp_rx(net_iface_t *iface, const uint8_t *frame, uint32_t len)
 {
-    if (iface->type != NET_IFACE_ETHERNET || len < ETH_HDR_LEN + ARP_PLEN)
+    if ((iface->type != NET_IFACE_ETHERNET && iface->type != NET_IFACE_VETH) ||
+        len < ETH_HDR_LEN + ARP_PLEN)
         return;
     if (net_rd16(frame + 12) != ETH_TYPE_ARP)
         return;

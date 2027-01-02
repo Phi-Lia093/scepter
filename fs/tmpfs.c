@@ -289,6 +289,7 @@ static int tmpfs_open(void *fs_private, const char *path, int flags,
         list_add_tail(&n->list, &parent->children);
     }
     if (!n) return -1;
+    if (n->type == DT_SOCK) return -1;
 
     if ((flags & O_DIRECTORY) && !is_dir(n))
         return -1;
@@ -461,7 +462,7 @@ static int tmpfs_unlink(void *fs_private, const char *path)
 {
     tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
     tmpfs_node_t *n = lookup(root, path);
-    if (!n || n->type != DT_REG) return -1;
+    if (!n || (n->type != DT_REG && n->type != DT_SOCK)) return -1;
 
     list_del(&n->list);
     n->parent = NULL;
@@ -576,8 +577,26 @@ static int tmpfs_fchown(void *file_private, int uid, int gid)
 static int tmpfs_mknod(void *fs_private, const char *path, uint32_t mode,
                        uint32_t dev)
 {
-    (void)fs_private; (void)path; (void)mode; (void)dev;
-    return -1;   /* device nodes live in devfs, not tmpfs */
+    tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
+    if (!root || !path) return -1;
+    /* AF_UNIX bind creates a real socket inode (S_IFSOCK); device nodes and
+     * other special files still live in devfs, not tmpfs. */
+    if ((mode & 0170000u) != 0140000u) {
+        (void)dev;
+        return -1;
+    }
+    char leaf[64];
+    tmpfs_node_t *parent = lookup_parent(root, path, leaf);
+    if (!parent || !is_dir(parent)) return -1;
+    if (lookup_child(parent, leaf)) return -1;
+    tmpfs_node_t *n = node_alloc(leaf, DT_SOCK);
+    if (!n) return -1;
+    n->mode = mode & 07777u;
+    if (current) { n->uid = current->fsuid; n->gid = current->fsgid; }
+    n->parent = parent;
+    n->mtime = now_secs(); n->mtime_nsec = (uint32_t)(now_ns() % 1000000000ULL);
+    list_add_tail(&n->list, &parent->children);
+    return 0;
 }
 
 static int tmpfs_utime(void *fs_private, const char *path,

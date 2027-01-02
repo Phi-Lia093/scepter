@@ -25,6 +25,9 @@
 #define PF_NETLINK      AF_NETLINK
 #define PF_PACKET       AF_PACKET
 #define NETLINK_ROUTE   0
+#define NETLINK_USERSOCK 2
+#define NETLINK_KOBJECT_UEVENT 15
+#define NETLINK_GENERIC 16
 
 #define SOCK_STREAM     1
 #define SOCK_DGRAM      2
@@ -57,10 +60,25 @@
 #define SO_DETACH_FILTER 27
 
 #define PACKET_RX_RING  5
+#define PACKET_AUXDATA  8
+#define PACKET_ORIGDEV  9
 #define PACKET_VERSION  10
 #define PACKET_TX_RING  13
 #define PACKET_FANOUT   18
+#define PACKET_QDISC_BYPASS 20
+#define PACKET_IGNORE_OUTGOING 23
 #define TPACKET_V1      0
+#define TPACKET_V2      1
+#define TPACKET_V3      2
+#define PACKET_FANOUT_HASH      0
+#define PACKET_FANOUT_LB        1
+#define PACKET_FANOUT_CPU       2
+#define PACKET_FANOUT_ROLLOVER  3
+#define PACKET_FANOUT_RND       4
+#define PACKET_FANOUT_QM        5
+#define PACKET_HOST     0
+#define PACKET_OTHERHOST 3
+#define PACKET_OUTGOING 4
 
 #define SO_KEEPALIVE    9
 #define SO_OOBINLINE    10
@@ -91,6 +109,11 @@
 #define TCP_KEEPIDLE    4
 #define TCP_KEEPINTVL   5
 #define TCP_KEEPCNT     6
+#define TCP_QUICKACK    12
+#define TCP_CONGESTION  13
+#define TCP_USER_TIMEOUT 18
+#define TCP_ECN_ECE     0x40
+#define TCP_ECN_CWR     0x80
 
 #define MSG_OOB         0x0001
 #define MSG_PEEK        0x0002
@@ -256,6 +279,18 @@ struct ifconf {
 #define RTM_NEWNEIGH    28
 #define RTM_DELNEIGH    29
 #define RTM_GETNEIGH    30
+#define RTM_NEWRULE     32
+#define RTM_DELRULE     33
+#define RTM_GETRULE     34
+#define RTM_NEWQDISC    36
+#define RTM_DELQDISC    37
+#define RTM_GETQDISC    38
+#define RTM_NEWTCLASS   40
+#define RTM_DELTCLASS   41
+#define RTM_GETTCLASS   42
+#define RTM_NEWTFILTER  44
+#define RTM_DELTFILTER  45
+#define RTM_GETTFILTER  46
 
 #define IFLA_ADDRESS    1
 #define IFLA_BROADCAST  2
@@ -266,11 +301,18 @@ struct ifconf {
 #define IFLA_OPERSTATE  16
 #define IFLA_LINKMODE   17
 #define IFLA_STATS64    23
+#define IFLA_LINKINFO   18
+#define IFLA_NET_NS_PID 22
+#define IFLA_NET_NS_FD  28
+#define IFLA_INFO_KIND  1
+#define IFLA_INFO_DATA  2
+#define VETH_INFO_PEER  1
 
 #define IFA_ADDRESS     1
 #define IFA_LOCAL       2
 #define IFA_LABEL       3
 #define IFA_BROADCAST   4
+#define IFA_FLAGS       8
 
 #define RTA_DST         1
 #define RTA_SRC         2
@@ -280,14 +322,36 @@ struct ifconf {
 #define RTA_PRIORITY    6
 #define RTA_PREFSRC     7
 #define RTA_METRICS     8
+#define RTA_TABLE       15
+#define NDA_DST         1
+#define NDA_LLADDR      2
+#define NDA_CACHEINFO   3
 
+#define RT_TABLE_DEFAULT 253
 #define RT_TABLE_MAIN   254
+#define RT_TABLE_LOCAL  255
 #define RT_SCOPE_UNIVERSE 0
 #define RT_SCOPE_LINK   253
 #define RT_SCOPE_HOST   254
 #define RTPROT_BOOT     3
 #define RTPROT_KERNEL   2
 #define RTN_UNICAST     1
+#define RTN_UNREACHABLE 7
+#define RTN_BLACKHOLE   6
+#define RTN_PROHIBIT    8
+#define FIB_RULE_ACT_TO_TBL 1
+#define FIB_RULE_ACT_UNREACHABLE 7
+#define FRA_SRC         1
+#define FRA_DST         2
+#define FRA_PRIORITY    6
+#define FRA_SUPPRESS_PREFIXLEN 14
+#define FRA_TABLE       15
+#define FRA_FWMARK      10
+#define TCA_KIND        1
+#define TCA_OPTIONS     2
+#define TC_H_ROOT       0xFFFFFFFFu
+#define TC_H_INGRESS    0xFFFFFFF1u
+#define TCA_CLS_FLAGS_SKIP_HW 1
 
 /* Classic BPF (socket filter) ABI */
 struct sock_filter {
@@ -325,6 +389,42 @@ struct tpacket_hdr {
     uint16_t tp_net;
     uint32_t tp_sec;
     uint32_t tp_usec;
+};
+
+struct tpacket2_hdr {
+    uint32_t tp_status;
+    uint32_t tp_len;
+    uint32_t tp_snaplen;
+    uint16_t tp_mac;
+    uint16_t tp_net;
+    uint32_t tp_sec;
+    uint32_t tp_nsec;
+    uint16_t tp_vlan_tci;
+    uint16_t tp_padding;
+};
+
+struct tpacket3_hdr {
+    uint32_t tp_next_offset;
+    uint32_t tp_sec;
+    uint32_t tp_nsec;
+    uint32_t tp_snaplen;
+    uint32_t tp_len;
+    uint32_t tp_status;
+    uint16_t tp_mac;
+    uint16_t tp_net;
+    uint32_t tp_vlan_tci;
+    uint16_t tp_vlan_tpid;
+    uint8_t  tp_padding[8];
+};
+
+struct tpacket_auxdata {
+    uint32_t tp_status;
+    uint32_t tp_len;
+    uint32_t tp_snaplen;
+    uint16_t tp_mac;
+    uint16_t tp_net;
+    uint16_t tp_vlan_tci;
+    uint16_t tp_vlan_tpid;
 };
 
 struct sockaddr_nl {
@@ -389,6 +489,28 @@ struct rtmsg {
 struct rtattr {
     uint16_t rta_len;
     uint16_t rta_type;
+};
+
+struct fib_rule_hdr {
+    uint8_t  family;
+    uint8_t  dst_len;
+    uint8_t  src_len;
+    uint8_t  tos;
+    uint8_t  table;
+    uint8_t  res1;
+    uint8_t  res2;
+    uint8_t  action;
+    uint32_t flags;
+};
+
+struct tcmsg {
+    uint8_t  tcm_family;
+    uint8_t  tcm__pad1;
+    uint16_t tcm__pad2;
+    int32_t  tcm_ifindex;
+    uint32_t tcm_handle;
+    uint32_t tcm_parent;
+    uint32_t tcm_info;
 };
 
 /* socketcall numbers from the Linux i386 ABI */
@@ -463,6 +585,14 @@ typedef struct sock_dgram {
     uint16_t protocol;        /* EtherType in host order */
     uint8_t  pkttype;
     uint8_t  reserved;
+    uint32_t aux_len;
+    uint16_t aux_mac;
+    uint16_t aux_net;
+    uint8_t  unix_abstract;
+    uint8_t  unix_path_len;
+    char     unix_path[108];
+    uint32_t nl_src_pid;
+    uint32_t nl_src_groups;
     uint8_t  data[SOCK_DGRAM_MAX];
 } sock_dgram_t;
 
@@ -508,8 +638,19 @@ typedef struct socket {
     int          ifindex;         /* AF_PACKET bound ifindex (0 = all) */
     uint16_t     packet_proto;    /* AF_PACKET sll_protocol (network order) */
     char         unix_path[108];  /* named AF_UNIX bind path */
+    uint16_t     unix_path_len;
+    uint8_t      unix_abstract;
+    char         unix_peer_path[108]; /* connected AF_UNIX peer */
+    uint16_t     unix_peer_len;
+    uint8_t      unix_peer_abstract;
     uint32_t     fanout_id;
     uint32_t     fanout_mode;
+    uint8_t      packet_version;
+    uint8_t      packet_auxdata;
+    uint8_t      packet_ignore_outgoing;
+    uint32_t     packet_rx_packets;
+    uint32_t     packet_rx_dropped;
+    uint32_t     packet_tx_packets;
     struct sock_filter *filter_insns;
     uint16_t     filter_len;
     void        *ring_mem;
@@ -589,6 +730,21 @@ typedef struct socket {
     uint32_t     cubic_epoch;
     uint32_t     cubic_origin;
     uint32_t     pacing_next;
+    uint8_t      ip_tos;
+    uint8_t      ecn_request;
+    uint8_t      ecn_ok;
+    uint8_t      ecn_ece;
+    uint8_t      ecn_cwr;
+    uint8_t      ecn_ce_seen;
+    uint8_t      in_recovery;
+    uint8_t      quickack;
+    uint8_t      rack_count;
+    uint16_t     prr_delivered;
+    uint32_t     recovery_high_seq;
+    uint32_t     tlp_at;
+    uint32_t     rack_seq[16];
+    uint32_t     rack_end[16];
+    uint32_t     rack_xmit[16];
 
     /* IPv6 endpoint addresses (AF_INET6 sockets). */
     uint8_t      local_ip6[16];
@@ -621,6 +777,7 @@ int  sock_udp_local_port(socket_t *s);
 
 /* Called by protocol receive paths. */
 void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len);
+void sock_packet_deliver_tx(net_iface_t *iface, const uint8_t *frame, uint32_t len);
 int sock_netlink_handle(socket_t *s, const uint8_t *data, uint32_t len);
 int sock_udp6_sendto(socket_t *s, const void *data, uint32_t len,
                      const uint8_t dst_ip6[16], uint16_t dst_port,

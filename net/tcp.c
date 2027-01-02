@@ -19,6 +19,8 @@
 #define TCP_RST 0x04
 #define TCP_PSH 0x08
 #define TCP_ACK 0x10
+#define TCP_ECN_ECE 0x40
+#define TCP_ECN_CWR 0x80
 
 extern void vfs_poll_wakeup(void);
 
@@ -174,6 +176,10 @@ static void tcp_congestion_event(socket_t *s, uint32_t now)
 {
     uint32_t mss = tcp_effective_mss(s);
     uint32_t old = s->snd_cwnd ? s->snd_cwnd : 4 * mss;
+    s->in_recovery = 1;
+    s->recovery_high_seq = s->snd_nxt;
+    s->prr_delivered = 0;
+    s->tlp_at = 0;
     if (s->cc_algo == 1) {             /* CUBIC-style epoch */
         s->cubic_wmax = old;
         s->cubic_epoch = now;
@@ -203,6 +209,22 @@ static void tcp_cc_on_ack(socket_t *s, uint32_t data_acked, uint32_t now)
     uint32_t mss = tcp_effective_mss(s);
     if (!data_acked)
         return;
+    if (s->in_recovery) {
+        uint32_t ssth = s->snd_ssthresh ? s->snd_ssthresh : 2 * mss;
+        uint32_t add = data_acked > 65535 ? 65535 : data_acked;
+        if ((uint32_t)s->prr_delivered + add > 65535)
+            add = 65535 - s->prr_delivered;
+        s->prr_delivered += (uint16_t)add;
+        uint32_t unacked = s->snd_nxt - s->snd_una;
+        uint32_t target = ssth + ((uint32_t)s->prr_delivered * mss) /
+                          (unacked + s->prr_delivered + 1);
+        if (target < ssth) target = ssth;
+        if (target > 65535) target = 65535;
+        s->snd_cwnd = target;
+        if (seq_ge(s->snd_una, s->recovery_high_seq))
+            s->in_recovery = 0;
+        return;
+    }
     if (s->snd_cwnd < s->snd_ssthresh) {
         s->snd_cwnd += data_acked < mss ? data_acked : mss;
     } else if (s->cc_algo == 1 && s->cubic_wmax) {
@@ -224,6 +246,40 @@ static void tcp_cc_on_ack(socket_t *s, uint32_t data_acked, uint32_t now)
     }
     if (s->snd_cwnd > 65535)
         s->snd_cwnd = 65535;
+}
+
+static void tcp_rack_record(socket_t *s, uint32_t seq, uint32_t end,
+                           uint32_t now)
+{
+    if (s->rack_count >= 16) {
+        memmove(s->rack_seq, s->rack_seq + 1, 15 * sizeof(uint32_t));
+        memmove(s->rack_end, s->rack_end + 1, 15 * sizeof(uint32_t));
+        memmove(s->rack_xmit, s->rack_xmit + 1, 15 * sizeof(uint32_t));
+        s->rack_count = 15;
+    }
+    s->rack_seq[s->rack_count] = seq;
+    s->rack_end[s->rack_count] = end;
+    s->rack_xmit[s->rack_count] = now;
+    s->rack_count++;
+}
+
+static void tcp_rack_on_ack(socket_t *s, uint32_t ack, uint32_t now)
+{
+    uint8_t w = 0;
+    for (uint8_t i = 0; i < s->rack_count; i++) {
+        if (seq_le(s->rack_end[i], ack)) {
+            uint32_t rtt = now - s->rack_xmit[i];
+            if (rtt < s->rack_rtt_min || !s->rack_rtt_min)
+                s->rack_rtt_min = rtt ? rtt : 1;
+            s->rack_rtt = (s->rack_rtt * 7 + rtt) / 8;
+            continue;
+        }
+        s->rack_seq[w] = s->rack_seq[i];
+        s->rack_end[w] = s->rack_end[i];
+        s->rack_xmit[w] = s->rack_xmit[i];
+        w++;
+    }
+    s->rack_count = w;
 }
 
 static void tcp_retransmit_holes(socket_t *s)
@@ -284,7 +340,19 @@ static int tcp_send_segment(socket_t *s, uint8_t flags, uint32_t seq,
     uint8_t options[40];
     memset(options, 0, sizeof(options));
     uint32_t olen = 0;
-    uint32_t tsval = net_now_ticks();
+    uint32_t tsval = net_now_ticks() * 10u;   /* RFC 7323 millisecond clock */
+    uint8_t txflags = flags;
+    if (s->ecn_request) {
+        if (txflags & TCP_SYN)
+            txflags |= TCP_ECN_ECE | TCP_ECN_CWR;
+        else if (s->ecn_ok) {
+            if (s->ecn_ece) txflags |= TCP_ECN_ECE;
+            if (s->ecn_cwr) {
+                txflags |= TCP_ECN_CWR;
+                if (len) s->ecn_cwr = 0;
+            }
+        }
+    }
     if (flags & TCP_SYN) {
         options[olen++] = 2; options[olen++] = 4;
         net_wr16(options + olen, SOCK_TCP_MSS); olen += 2; /* MSS */
@@ -301,17 +369,34 @@ static int tcp_send_segment(socket_t *s, uint8_t flags, uint32_t seq,
         s->ts_last_ack_sent = tsval;
     }
     if (s->sack_ok && (flags & TCP_ACK) && len == 0 && olen + 12 <= 40) {
-        int start = -1, end = -1;
-        for (uint32_t i = 1; i < SOCK_TCP_RX_BUF; i++)
-            if (s->ooo_valid[i]) { start = (int)i; break; }
-        if (start >= 0) {
-            end = start;
-            while (end < SOCK_TCP_RX_BUF && s->ooo_valid[end])
-                end++;
+        uint32_t blocks_s[4], blocks_e[4];
+        int nblocks = 0;
+        uint32_t i = 1;
+        while (i < SOCK_TCP_RX_BUF && nblocks < 4 && olen + 2 + (nblocks + 1) * 8 <= 40) {
+            while (i < SOCK_TCP_RX_BUF && !s->ooo_valid[i]) i++;
+            if (i >= SOCK_TCP_RX_BUF) break;
+            uint32_t start = i;
+            while (i < SOCK_TCP_RX_BUF && s->ooo_valid[i]) i++;
+            uint32_t end = i;
+            if (nblocks == 0) {
+                blocks_s[0] = s->rcv_nxt + start;
+                blocks_e[0] = s->rcv_nxt + end;
+                nblocks = 1;
+            } else {
+                blocks_s[nblocks] = s->rcv_nxt + start;
+                blocks_e[nblocks] = s->rcv_nxt + end;
+                nblocks++;
+            }
+        }
+        if (nblocks > 3) nblocks = 3;
+        if (nblocks) {
             options[olen++] = 1; options[olen++] = 1;
-            options[olen++] = 5; options[olen++] = 10;
-            net_wr32(options + olen, s->rcv_nxt + (uint32_t)start); olen += 4;
-            net_wr32(options + olen, s->rcv_nxt + (uint32_t)end); olen += 4;
+            options[olen++] = 5;
+            options[olen++] = (uint8_t)(2 + nblocks * 8);
+            for (int b = 0; b < nblocks; b++) {
+                net_wr32(options + olen, blocks_s[b]); olen += 4;
+                net_wr32(options + olen, blocks_e[b]); olen += 4;
+            }
         }
     }
     while (olen & 3u)
@@ -327,7 +412,7 @@ static int tcp_send_segment(socket_t *s, uint8_t flags, uint32_t seq,
     net_wr32(seg + 4, seq);
     net_wr32(seg + 8, ack);
     seg[12] = (uint8_t)((hlen / 4) << 4);
-    seg[13] = flags;
+    seg[13] = txflags;
     uint32_t win = tcp_rx_space(s);
     if (flags & TCP_SYN) {
         if (win > 65535) win = 65535;
@@ -406,6 +491,7 @@ static void tcp_output(socket_t *s)
         if (tcp_send_segment(s, TCP_ACK | TCP_PSH, s->snd_nxt, s->rcv_nxt,
                              s->tx_buf + unacked, n) < 0)
             break;
+        tcp_rack_record(s, s->snd_nxt, s->snd_nxt + n, now);
         s->snd_nxt += n;
         unacked += n;
         sent = 1;
@@ -425,6 +511,8 @@ static void tcp_output(socket_t *s)
         s->pacing_next = now + 1;
         s->last_activity = now;
         s->retrans_at = now + tcp_rto((uint32_t)s->retrans_count);
+        if (s->snd_una < s->snd_nxt && !s->tlp_at)
+            s->tlp_at = now + (s->rack_rtt_min ? s->rack_rtt_min : 20) + 10;
     } else if (unacked < s->tx_len && s->retrans_at == 0) {
         /* Zero-window probe / blocked sender: retry from the timer. */
         s->retrans_at = net_now_ticks() + tcp_rto((uint32_t)s->retrans_count);
@@ -449,6 +537,13 @@ int tcp_connect_start(socket_t *s)
     s->snd_ssthresh = 65535;
     s->dup_acks = 0;
     s->ts_ok = 1;
+    s->ecn_ok = 0;
+    s->ecn_ece = 0;
+    s->ecn_cwr = 0;
+    s->ecn_ce_seen = 0;
+    s->in_recovery = 0;
+    s->tlp_at = 0;
+    s->rack_count = 0;
     s->ts_recent_ok = 0;
     s->peer_ts_seen = 0;
     s->ts_recent = 0;
@@ -582,7 +677,8 @@ static void tcp_abort(socket_t *s, int err)
 static void tcp_rx_syn(socket_t *listener, net_iface_t *iface, int domain,
                        const uint8_t *src_addr, const uint8_t *dst_addr,
                        uint16_t src_port, uint16_t dst_port, uint32_t seq,
-                       uint16_t win, const uint8_t *opts, uint32_t optlen)
+                       uint16_t win, uint8_t flags,
+                       const uint8_t *opts, uint32_t optlen)
 {
     if (listener->accept_count >= listener->backlog)
         return;
@@ -615,6 +711,8 @@ static void tcp_rx_syn(socket_t *listener, net_iface_t *iface, int domain,
     child->ts_recent = child->peer_tsval;
     child->ts_recent_ok = child->peer_ts_seen;
     child->cc_algo = 1;
+    child->ecn_request = listener->ecn_request;
+    child->ecn_ok = (listener->ecn_request && (flags & TCP_ECN_ECE)) ? 1 : 0;
     child->cubic_epoch = net_now_ticks();
     child->cubic_wmax = 0;
     child->rack_rtt_min = 20;
@@ -653,6 +751,21 @@ static void tcp_input(socket_t *s, net_iface_t *iface,
     }
     s->last_activity = now;
     s->keepalive_probes = 0;
+    if (s->ecn_ok && s->tcp_state != TCP_SYN_SENT) {
+        if (flags & TCP_ECN_ECE) {
+            if (!s->ecn_ce_seen) {
+                tcp_congestion_event(s, now);
+                s->ecn_ce_seen = 1;
+            }
+            s->ecn_cwr = 1;
+            s->ecn_ece = 1;
+        }
+        if (flags & TCP_ECN_CWR) {
+            s->ecn_cwr = 0;
+            s->ecn_ece = 0;
+            s->ecn_ce_seen = 0;
+        }
+    }
     if (s->tcp_state != TCP_SYN_SENT) {
         s->peer_ts_seen = 0;
         tcp_parse_options(s, opts, optlen);
@@ -677,6 +790,8 @@ static void tcp_input(socket_t *s, net_iface_t *iface,
                 s->ts_recent = s->peer_tsval;
                 s->ts_recent_ok = 1;
             }
+            if (s->ecn_request && (flags & TCP_ECN_ECE))
+                s->ecn_ok = 1;
             s->snd_wnd = (uint32_t)win << s->snd_wscale;
             s->snd_cwnd = 4 * tcp_effective_mss(s);
             s->snd_ssthresh = 65535;
@@ -727,8 +842,12 @@ static void tcp_input(socket_t *s, net_iface_t *iface,
             s->retrans_at = 0;
             s->dup_acks = 0;
             ack_advanced = 1;
+            s->tlp_at = 0;
             s->sack_count = 0;
+            tcp_rack_on_ack(s, ack, now);
             tcp_cc_on_ack(s, data_acked, now);
+            if (seq_ge(ack, s->recovery_high_seq))
+                s->in_recovery = 0;
             if (s->rack_end_seq &&
                 seq_ge(ack, s->rack_end_seq))
                 s->rack_timer_at = 0;
@@ -781,7 +900,9 @@ static void tcp_input(socket_t *s, net_iface_t *iface,
         uint32_t before = s->rcv_nxt;
         int needs_immediate_ack = (seq != s->rcv_nxt) ||
                                   s->delayed_ack_pending ||
+                                  s->quickack ||
                                   plen >= tcp_effective_mss(s);
+        if (needs_immediate_ack) s->quickack = 0;
         tcp_ooo_store(s, seq, payload, plen);
         if (needs_immediate_ack) {
             tcp_send_segment(s, TCP_ACK, s->snd_nxt, s->rcv_nxt, NULL, 0);
@@ -870,7 +991,7 @@ void net_tcp_rx(net_iface_t *iface, const uint8_t src_ip[4],
 
     if (listener && (flags & TCP_SYN) && !(flags & TCP_ACK)) {
         tcp_rx_syn(listener, iface, AF_INET, src_ip, dst_ip, sport, dport,
-                   seq, win, opts, optlen);
+                   seq, win, flags, opts, optlen);
     }
 }
 
@@ -922,7 +1043,7 @@ void net_tcp6_rx(net_iface_t *iface, const uint8_t src_ip[16],
     }
     if (listener && (flags & TCP_SYN) && !(flags & TCP_ACK))
         tcp_rx_syn(listener, iface, AF_INET6, src_ip, dst_ip, sport, dport,
-                   seq, win, opts, optlen);
+                   seq, win, flags, opts, optlen);
 }
 
 void net_tcp_timer_tick(void)
@@ -957,6 +1078,16 @@ void net_tcp_timer_tick(void)
             tcp_send_segment(s, TCP_ACK, s->snd_una - 1, s->rcv_nxt, NULL, 0);
             s->keepalive_probes++;
             s->keepalive_at = now + s->keepalive_intvl * 100u;
+        }
+        if (s->tlp_at && (int32_t)(now - s->tlp_at) >= 0 &&
+            s->snd_nxt != s->snd_una) {
+            s->tlp_at = 0;
+            if (s->tx_len > 0)
+                tcp_send_segment(s, TCP_ACK | TCP_PSH, s->snd_una,
+                                 s->rcv_nxt, s->tx_buf, 1);
+            else
+                tcp_send_segment(s, TCP_ACK, s->snd_una, s->rcv_nxt, NULL, 0);
+            s->retrans_at = now + tcp_rto((uint32_t)s->retrans_count);
         }
         if (s->rack_timer_at && (int32_t)(now - s->rack_timer_at) >= 0 &&
             s->snd_nxt != s->snd_una) {

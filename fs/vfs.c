@@ -12,6 +12,9 @@
 #include <stdint.h>
 #include <stddef.h>
 
+extern void sock_unix_unlink(const char *path);
+extern void sock_unix_rename(const char *old_path, const char *new_path);
+
 /* =========================================================================
  * Internal Structures
  * ========================================================================= */
@@ -1740,6 +1743,7 @@ int fs_unlink(const char *path)
     }
     int ur = fs_drivers[fs_id].ops.unlink(mp->fs_private, rel);
     if (ur == 0) {
+        sock_unix_unlink(abs);
         pagecache_invalidate_path(abs, 1);
         xattr_remove_path(abs);
         inotify_notify(abs, IN_DELETE, NULL);
@@ -1780,6 +1784,7 @@ int fs_rename(const char *old_path, const char *new_path)
     }
     int rr = fs_drivers[fs_id].ops.rename(mp_old->fs_private, rel_old, rel_new);
     if (rr == 0) {
+        sock_unix_rename(abs_old, abs_new);
         pagecache_invalidate_path(abs_old, 1);
         pagecache_invalidate_path(abs_new, 1);
         xattr_rename_path(abs_old, abs_new);

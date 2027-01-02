@@ -34,6 +34,7 @@ struct linux_stat64 {
 #define LINUX_S_IFBLK  0060000
 #define LINUX_S_IFREG  0100000
 #define LINUX_S_IFLNK  0120000
+#define LINUX_S_IFSOCK 0140000
 
 /* Linux i386 struct statx (256 bytes).  The kernel fills the basic-stat
  * subset; the spare area matches the unused tail of the UAPI structure. */

@@ -59,20 +59,8 @@ Completed work is intentionally omitted.
 
 ## Networking
 
-- Network namespaces isolate only per-namespace loopback/interfaces, sockets
-  and ports; per-namespace external interfaces, routes, DHCP, ARP/NDP and
-  netlink state are absent.
-- No IPv6 DAD, forwarding, fragment reassembly, IA_PD or full RFC 4861/8200
-  option surface.
-- AF_PACKET is TPACKET_V1 only with a classic BPF subset.
-- rtnetlink has only primary address/link/default-route setters: no secondary
-  addresses, static non-default routes, policy routing, traffic control or
-  other netlink families.
-- Named AF_UNIX lacks filesystem inode/permission/abstract-name semantics.
-- TCP lacks a full RACK scoreboard, PRR/ECN/TLP, full SACK recovery, Linux
-  timestamp clock and a congestion-control framework; keepalive/delayed ACK
-  are simplified.
-- BusyBox TLS does not validate certificates.
+- BusyBox internal TLS does not validate certificates (intentionally left
+  unchanged; see [net.md](net.md)).
 
 ## IPC, events and AIO
 

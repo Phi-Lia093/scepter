@@ -63,6 +63,7 @@ struct fs_volume_info;
 #define DT_BLKDEV   4   /* block device    */
 #define DT_SYMLINK  5   /* symbolic link   */
 #define DT_FIFO     6   /* named pipe      */
+#define DT_SOCK     7   /* AF_UNIX socket inode */
 
 /* poll() event/revents bits (Linux/POSIX values) */
 #define POLLIN     0x0001

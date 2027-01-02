@@ -58,6 +58,14 @@ static void d6_build_ia_na(uint8_t *out, uint32_t *outlen,
     *outlen = off;
 }
 
+static void d6_build_ia_pd(uint8_t *out, uint32_t *outlen)
+{
+    net_wr32(out, 2);                   /* IAID for prefix delegation */
+    net_wr32(out + 4, 0);               /* T1 */
+    net_wr32(out + 8, 0);               /* T2 */
+    *outlen = 12;
+}
+
 static void d6_send(void)
 {
     if (!g_d6_iface)
@@ -82,6 +90,10 @@ static void d6_send(void)
     d6_build_ia_na(ia, &ialen,
                    g_d6_state == DHCP6_STATE_REQUEST ? g_d6_addr : NULL);
     off = d6_opt(msg, off, 3, ia, ialen);
+    uint8_t ia_pd[32];
+    uint32_t ia_pd_len = 0;
+    d6_build_ia_pd(ia_pd, &ia_pd_len);
+    off = d6_opt(msg, off, 25, ia_pd, ia_pd_len);   /* IA_PD */
 
     uint8_t oro[4] = { 0, 23, 0, 24 };
     off = d6_opt(msg, off, 6, oro, sizeof(oro));
@@ -148,12 +160,15 @@ void net_dhcp6_rx(net_iface_t *iface, const uint8_t src[16],
                    data[3];
     if (xid != g_d6_xid)
         return;
-    uint8_t server[128], addr[16], dns[16];
+    uint8_t server[128], addr[16], dns[16], pd_prefix[16];
     uint32_t server_len = 0, addr_len = 0;
-    int have_dns = 0;
+    uint8_t pd_len = 0;
+    uint32_t pd_valid = 0;
+    int have_dns = 0, have_pd = 0;
     memset(server, 0, sizeof(server));
     memset(addr, 0, sizeof(addr));
     memset(dns, 0, sizeof(dns));
+    memset(pd_prefix, 0, sizeof(pd_prefix));
     uint32_t off = 4;
     while (off + 4 <= len) {
         uint16_t code = net_rd16(data + off);
@@ -182,6 +197,26 @@ void net_dhcp6_rx(net_iface_t *iface, const uint8_t src[16],
         } else if (code == 23 && olen >= 16) {
             memcpy(dns, v, 16);
             have_dns = 1;
+        } else if (code == 25 && olen >= 12) {
+            /* IA_PD: nested IAPREFIX option (26). */
+            uint32_t poff = 12;
+            while (poff + 4 <= olen) {
+                uint16_t pc = net_rd16(v + poff);
+                uint32_t pl = net_rd16(v + poff + 2);
+                poff += 4;
+                if (poff + pl > olen) break;
+                if (pc == 26 && pl >= 26) {
+                    uint32_t valid = net_rd32(v + poff + 4);
+                    uint8_t plen = v[poff + 8];
+                    memcpy(pd_prefix, v + poff + 10, 16);
+                    if (plen <= 128) {
+                        pd_len = plen;
+                        pd_valid = valid;
+                        have_pd = 1;
+                    }
+                }
+                poff += pl;
+            }
         }
         off += olen;
     }
@@ -198,12 +233,21 @@ void net_dhcp6_rx(net_iface_t *iface, const uint8_t src[16],
         g_d6_tries = 1;
         return;
     }
-    if (type == 7 && addr_len) {
-        memcpy(iface->ip6_global, addr, 16);
-        iface->ip6_prefix_len = 64;
+    if (type == 7 && (addr_len || have_pd)) {
+        if (addr_len) {
+            memcpy(iface->ip6_global, addr, 16);
+            iface->ip6_prefix_len = 64;
+            net_dad_start(iface, addr);
+        }
         if (have_dns)
             memcpy(iface->ip6_dns, dns, 16);
+        if (have_pd) {
+            memcpy(iface->ip6_pd_prefix, pd_prefix, 16);
+            iface->ip6_pd_len = pd_len;
+            iface->ip6_pd_valid = pd_valid;
+            printk("[DHCP6] delegated prefix /%u\n", (unsigned)pd_len);
+        }
         g_d6_state = DHCP6_STATE_BOUND;
-        printk("[DHCP6] bound global IPv6 address (IA_NA)\n");
+        printk("[DHCP6] bound global IPv6 address (IA_NA/IA_PD)\n");
     }
 }

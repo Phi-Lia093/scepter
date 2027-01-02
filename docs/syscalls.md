@@ -156,12 +156,16 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
 See [linux-cap.md](linux-cap.md) for the x86 UAPI support audit (what the
 vendored Linux headers promise versus what this kernel implements).
 
-`AF_INET`/`AF_INET6` TCP, UDP and raw sockets, `AF_PACKET` with classic BPF/
-fanout/TPACKET_V1 rings, `AF_NETLINK/NETLINK_ROUTE` dumps and basic setters,
-and `AF_UNIX` socketpair/named stream sockets are implemented through both
-`socketcall` and direct syscalls; `sendmmsg`/`recvmmsg` work for `mmsghdr`
-arrays. IPv6 has Ethernet NDP/SLAAC/DHCPv6, while the subsystem still has
-documented compatibility gaps (see [net.md](net.md)). Shared-VM threads,
+`AF_INET`/`AF_INET6` TCP, UDP and raw sockets, `AF_PACKET` with a complete
+classic-BPF interpreter, fanout, auxdata and TPACKET_V1/V2/V3 RX/TX rings,
+`AF_NETLINK` (`NETLINK_ROUTE` plus usersock/generic/uevent pass-through), and
+`AF_UNIX` socketpair, filesystem/abstract names and datagrams are implemented
+through both `socketcall` and direct syscalls; `sendmmsg`/`recvmmsg` work for
+`mmsghdr` arrays. Networking state (interfaces, primary/secondary addresses,
+routes, policy rules, ARP/NDP, DHCPv4/DHCPv6 and netlink) is per network
+namespace; IPv6 adds DAD, forwarding, fragment reassembly and IA_PD (see
+[net.md](net.md)). BusyBox internal TLS intentionally does not validate
+certificates. Shared-VM threads,
 shared CLONE_FILES/CLONE_FS/CLONE_SIGHAND objects, `gettid`, `tkill`/`tgkill`,
 `kill` fanout, `rt_sigqueueinfo`/`rt_tgsigqueueinfo`, `exit_group`, futex
 WAIT/WAKE/REQUEUE/PI/WAKE_OP and `futex_waitv`, robust-list exit walking, rseq

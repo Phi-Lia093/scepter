@@ -90,6 +90,7 @@ static uint32_t stat_mode_type(uint8_t type)
     case DT_BLKDEV:  return LINUX_S_IFBLK;
     case DT_SYMLINK: return LINUX_S_IFLNK;
     case DT_FIFO:    return LINUX_S_IFIFO;
+    case DT_SOCK:    return LINUX_S_IFSOCK;
     default:         return 0;
     }
 }

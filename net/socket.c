@@ -17,6 +17,7 @@
 #include "uaccess.h"
 #include "errno.h"
 #include "lib/string.h"
+#include "lib/printk.h"
 
 extern wait_queue_head_t select_wq;
 extern void vfs_poll_wakeup(void);
@@ -53,6 +54,9 @@ typedef struct {
     uint8_t pkttype;
     uint32_t nl_pid;
     uint32_t nl_groups;
+    uint8_t unix_abstract;
+    uint16_t unix_path_len;
+    char unix_path[108];
 } sock_peer_t;
 
 static socket_t g_sockets[SOCK_MAX];
@@ -60,25 +64,21 @@ static uint16_t g_next_port = 40000;
 static uint32_t g_socket_serial;
 
 #define UNIX_NAMED_MAX 32
-typedef struct { int used; char path[108]; socket_t *socket; } unix_named_t;
+typedef struct {
+    uint8_t path[108];
+    uint16_t len;         /* name bytes, without trailing NUL for fs paths */
+    uint8_t abstract;
+} unix_addr_t;
+
+typedef struct {
+    int used;
+    unix_addr_t addr;
+    socket_t *socket;
+} unix_named_t;
+
 static unix_named_t g_unix_named[UNIX_NAMED_MAX];
 
-static unix_named_t *unix_named_find(const char *path)
-{
-    for (int i = 0; i < UNIX_NAMED_MAX; i++)
-        if (g_unix_named[i].used && strcmp(g_unix_named[i].path, path) == 0)
-            return &g_unix_named[i];
-    return NULL;
-}
-
-static void unix_named_unbind(socket_t *s)
-{
-    for (int i = 0; i < UNIX_NAMED_MAX; i++)
-        if (g_unix_named[i].used && g_unix_named[i].socket == s)
-            g_unix_named[i].used = 0;
-}
-
-static int unix_path_copy(const void *addr, uint32_t len, char out[108])
+static int unix_addr_copy(const void *addr, uint32_t len, unix_addr_t *out)
 {
     if (!addr || len < 2)
         return -EINVAL;
@@ -89,18 +89,255 @@ static int unix_path_copy(const void *addr, uint32_t len, char out[108])
         return -EFAULT;
     if (u.sun_family != AF_UNIX)
         return -EAFNOSUPPORT;
-    if (u.sun_path[0] == 0)
-        return -EOPNOTSUPP;       /* abstract names not implemented */
+    memset(out, 0, sizeof(*out));
+    if (u.sun_path[0] == 0) {
+        uint32_t nl = len - 2;        /* bytes of abstract name */
+        if (nl > 108) nl = 108;
+        if (nl == 0) return -EINVAL;
+        out->abstract = 1;
+        out->len = (uint16_t)nl;
+        memcpy(out->path, u.sun_path, nl);
+        return 0;
+    }
     int nul = 0;
     for (int i = 0; i < 108; i++)
         if (u.sun_path[i] == 0) { nul = 1; break; }
     if (!nul)
         return -ENAMETOOLONG;
-    memcpy(out, u.sun_path, 108);
+    uint32_t plen = (uint32_t)strlen(u.sun_path);
+    if (plen == 0) return -EINVAL;
+    out->abstract = 0;
+    out->len = (uint16_t)plen;
+    memcpy(out->path, u.sun_path, plen);
+    out->path[plen] = 0;
     return 0;
 }
 
+static int unix_addr_equal(const unix_addr_t *a, const unix_addr_t *b)
+{
+    return a->abstract == b->abstract && a->len == b->len &&
+           memcmp(a->path, b->path, a->len) == 0;
+}
+
+static unix_named_t *unix_named_find(const unix_addr_t *a)
+{
+    for (int i = 0; i < UNIX_NAMED_MAX; i++)
+        if (g_unix_named[i].used && unix_addr_equal(&g_unix_named[i].addr, a))
+            return &g_unix_named[i];
+    return NULL;
+}
+
+static void unix_named_unbind(socket_t *s)
+{
+    for (int i = 0; i < UNIX_NAMED_MAX; i++)
+        if (g_unix_named[i].used && g_unix_named[i].socket == s) {
+            g_unix_named[i].used = 0;
+            g_unix_named[i].socket = NULL;
+        }
+}
+
+static void unix_addr_from_path(const char *path, unix_addr_t *a)
+{
+    memset(a, 0, sizeof(*a));
+    if (!path) return;
+    uint32_t plen = (uint32_t)strlen(path);
+    if (plen > 107) plen = 107;
+    a->len = (uint16_t)plen;
+    a->abstract = 0;
+    memcpy(a->path, path, plen);
+    a->path[plen] = 0;
+}
+
+void sock_unix_unlink(const char *path)
+{
+    if (!path) return;
+    unix_addr_t a;
+    unix_addr_from_path(path, &a);
+    unix_named_t *n = unix_named_find(&a);
+    if (n) {
+        n->used = 0;
+        n->socket = NULL;
+    }
+}
+
+void sock_unix_rename(const char *old_path, const char *new_path)
+{
+    if (!old_path || !new_path) return;
+    unix_addr_t oa, na;
+    unix_addr_from_path(old_path, &oa);
+    unix_addr_from_path(new_path, &na);
+    unix_named_t *n = unix_named_find(&oa);
+    if (n) {
+        n->addr = na;
+        if (n->socket) {
+            memset(n->socket->unix_path, 0, 108);
+            memcpy(n->socket->unix_path, new_path, na.len);
+            n->socket->unix_path[na.len] = 0;
+            n->socket->unix_path_len = na.len;
+        }
+    }
+    unix_named_t *victim = unix_named_find(&na);
+    if (victim && victim != n) {
+        victim->used = 0;
+        victim->socket = NULL;
+    }
+}
+
+static int unix_register_name(socket_t *s, const unix_addr_t *a)
+{
+    for (int i = 0; i < UNIX_NAMED_MAX; i++) {
+        if (!g_unix_named[i].used) {
+            g_unix_named[i].used = 1;
+            g_unix_named[i].addr = *a;
+            g_unix_named[i].socket = s;
+            memset(s->unix_path, 0, 108);
+            memcpy(s->unix_path, a->path, a->len);
+            s->unix_path_len = a->len;
+            s->unix_abstract = a->abstract;
+            s->bound = 1;
+            return 0;
+        }
+    }
+    return -ENOSPC;
+}
+
+static void unix_fill_name(const socket_t *s, int peer,
+                           struct sockaddr_un *u, uint32_t *actual)
+{
+    memset(u, 0, sizeof(*u));
+    u->sun_family = AF_UNIX;
+    const uint8_t *p = peer ? (const uint8_t *)s->unix_peer_path
+                            : (const uint8_t *)s->unix_path;
+    uint16_t plen = peer ? s->unix_peer_len : s->unix_path_len;
+    uint8_t ab = peer ? s->unix_peer_abstract : s->unix_abstract;
+    if (plen) {
+        if (plen > 108) plen = 108;
+        memcpy(u->sun_path, p, plen);
+    }
+    if (plen == 0)
+        *actual = 2;
+    else if (ab)
+        *actual = 2u + plen;
+    else
+        *actual = 2u + (uint32_t)plen + 1u;
+}
+
+static int unix_put_name(const socket_t *s, int peer, void *addr,
+                         uint32_t *len)
+{
+    if (!addr || !len) return 0;
+    uint32_t cap = 0;
+    if (copy_from_user(&cap, len, sizeof(cap)) < 0)
+        return -EFAULT;
+    struct sockaddr_un u;
+    uint32_t actual = 2;
+    unix_fill_name(s, peer, &u, &actual);
+    uint32_t n = cap < sizeof(u) ? cap : sizeof(u);
+    if (cap && cap < actual) n = cap;
+    if (n && copy_to_user(addr, &u, n) < 0)
+        return -EFAULT;
+    if (copy_to_user(len, &actual, sizeof(actual)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+/* Enqueue one AF_UNIX datagram and record the sender address for recvfrom. */
+static int unix_queue_dgram(socket_t *target, const socket_t *sender,
+                            const uint8_t *buf, uint32_t len)
+{
+    if (!target || target->type != SOCK_DGRAM)
+        return -EPROTOTYPE;
+    if (len > SOCK_DGRAM_MAX)
+        return -EMSGSIZE;
+    if (target->rxq_count >= SOCK_DGRAM_Q)
+        return -EAGAIN;
+    sock_dgram_t *d = &target->rxq[target->rxq_tail];
+    memset(d, 0, sizeof(*d));
+    d->family = AF_UNIX;
+    d->len = (uint16_t)len;
+    if (len && buf)
+        memcpy(d->data, buf, len);
+    if (sender && sender->bound && sender->unix_path_len) {
+        d->unix_abstract = sender->unix_abstract;
+        d->unix_path_len = (uint8_t)(sender->unix_path_len > 108 ? 108 :
+                                     sender->unix_path_len);
+        memcpy(d->unix_path, sender->unix_path, d->unix_path_len);
+    }
+    target->rxq_tail = (target->rxq_tail + 1) % SOCK_DGRAM_Q;
+    target->rxq_count++;
+    wake_up(&select_wq);
+    return 0;
+}
+
+static int unix_sendto(socket_t *s, const uint8_t *buf, uint32_t len,
+                       const unix_addr_t *dst, int flags)
+{
+    if (!s || s->kind != SOCK_KIND_UNIX)
+        return -EINVAL;
+    if (s->type == SOCK_STREAM) {
+        if (!s->connected) return -ENOTCONN;
+        return sock_write(s, buf, len, flags);
+    }
+    unix_addr_t target;
+    if (dst) {
+        target = *dst;
+    } else if (s->peer && s->peer->type == SOCK_DGRAM) {
+        return unix_queue_dgram(s->peer, s, buf, len);
+    } else if (s->connected && s->unix_peer_len) {
+        memset(&target, 0, sizeof(target));
+        target.abstract = s->unix_peer_abstract;
+        target.len = s->unix_peer_len;
+        memcpy(target.path, s->unix_peer_path, target.len);
+    } else {
+        return -EDESTADDRREQ;
+    }
+    unix_named_t *n = unix_named_find(&target);
+    if (!n || !n->socket)
+        return -ECONNREFUSED;
+    if (n->socket->type != SOCK_DGRAM)
+        return -EPROTOTYPE;
+    int r = unix_queue_dgram(n->socket, s, buf, len);
+    return r < 0 ? r : (int)len;
+}
+
 static int sock_packet_tx_ring_flush(socket_t *s);
+static int sock_netlink_unicast(socket_t *s, const uint8_t *buf,
+                                uint32_t len, const void *addr, uint32_t alen)
+{
+    if (!s || s->kind != SOCK_KIND_NETLINK)
+        return -EINVAL;
+    struct sockaddr_nl dst;
+    if (!addr || alen < sizeof(dst) ||
+        copy_from_user(&dst, addr, sizeof(dst)) < 0)
+        return -EINVAL;
+    if (dst.nl_family != AF_NETLINK)
+        return -EAFNOSUPPORT;
+    socket_t *target = NULL;
+    for (int i = 0; i < SOCK_MAX; i++) {
+        socket_t *t = &g_sockets[i];
+        if (!t->used || t == s || t->kind != SOCK_KIND_NETLINK ||
+            t->net_ns != s->net_ns || t->protocol != s->protocol)
+            continue;
+        if (t->nl_pid == dst.nl_pid) { target = t; break; }
+    }
+    if (!target)
+        return -ECONNREFUSED;
+    if (target->rxq_count >= SOCK_DGRAM_Q)
+        return -EAGAIN;
+    if (len > SOCK_DGRAM_MAX) len = SOCK_DGRAM_MAX;
+    sock_dgram_t *d = &target->rxq[target->rxq_tail];
+    memset(d, 0, sizeof(*d));
+    d->family = AF_NETLINK;
+    d->len = (uint16_t)len;
+    d->nl_src_pid = s->nl_pid;
+    d->nl_src_groups = s->nl_groups;
+    if (len) memcpy(d->data, buf, len);
+    target->rxq_tail = (target->rxq_tail + 1) % SOCK_DGRAM_Q;
+    target->rxq_count++;
+    wake_up(&select_wq);
+    return (int)len;
+}
+
 static int sock_send_kernel(socket_t *s, open_file_t *file,
                             const uint8_t *buf, uint32_t len, int flags,
                             const sock_peer_t *dst, int have_dst);
@@ -250,7 +487,8 @@ socket_t *sock_alloc(int domain, int type, int protocol, int *err_out)
             if (err_out) *err_out = -EPROTONOSUPPORT;
             return NULL;
         }
-    } else if (domain == AF_UNIX && base == SOCK_STREAM && protocol == 0) {
+    } else if (domain == AF_UNIX &&
+               (base == SOCK_STREAM || base == SOCK_DGRAM) && protocol == 0) {
         kind = SOCK_KIND_UNIX;
         protocol = 0;
     } else if (domain == AF_PACKET &&
@@ -259,9 +497,9 @@ socket_t *sock_alloc(int domain, int type, int protocol, int *err_out)
         /* AF_PACKET protocol is supplied in network byte order. */
     } else if (domain == AF_NETLINK) {
         if ((base == SOCK_DGRAM || base == SOCK_RAW) &&
-            protocol == NETLINK_ROUTE) {
+            (protocol == NETLINK_ROUTE || protocol == NETLINK_USERSOCK ||
+             protocol == NETLINK_KOBJECT_UEVENT || protocol == NETLINK_GENERIC)) {
             kind = SOCK_KIND_NETLINK;
-            protocol = NETLINK_ROUTE;
         } else {
             if (err_out) *err_out = -EPROTONOSUPPORT;
             return NULL;
@@ -313,13 +551,15 @@ socket_t *sock_alloc(int domain, int type, int protocol, int *err_out)
             s->rack_rtt = 100;
             s->last_activity = net_now_ticks();
         } else if (kind == SOCK_KIND_UNIX) {
-            s->rx_buf = (uint8_t *)kalloc(SOCK_TCP_RX_BUF);
-            if (!s->rx_buf) {
-                memset(s, 0, sizeof(*s));
-                if (err_out) *err_out = -ENOMEM;
-                return NULL;
+            if (base == SOCK_STREAM) {
+                s->rx_buf = (uint8_t *)kalloc(SOCK_TCP_RX_BUF);
+                if (!s->rx_buf) {
+                    memset(s, 0, sizeof(*s));
+                    if (err_out) *err_out = -ENOMEM;
+                    return NULL;
+                }
+                s->tcp_state = TCP_CLOSED;
             }
-            s->tcp_state = TCP_CLOSED;
         }
         return s;
     }
@@ -375,6 +615,11 @@ int sock_poll(void *sock)
     if (s->error)
         return POLLERR | POLLHUP;
     if (s->kind == SOCK_KIND_UNIX) {
+        if (s->type == SOCK_DGRAM) {
+            int mask = POLLOUT;
+            if (s->rxq_count > 0) mask |= POLLIN;
+            return mask;
+        }
         int mask = 0;
         if (s->rx_len > 0 || s->rx_eof ||
             (s->tcp_state == TCP_LISTEN && s->accept_count > 0))
@@ -424,7 +669,16 @@ static int sock_dequeue_dgram(socket_t *s, void *buf, uint32_t count,
         memcpy(buf, d->data, n);
     if (from) {
         memset(from, 0, sizeof(*from));
-        if (d->family == AF_INET6) {
+        if (d->family == AF_UNIX) {
+            from->family = AF_UNIX;
+            from->unix_abstract = d->unix_abstract;
+            from->unix_path_len = d->unix_path_len;
+            memcpy(from->unix_path, d->unix_path, d->unix_path_len);
+        } else if (d->family == AF_NETLINK) {
+            from->family = AF_NETLINK;
+            from->nl_pid = d->nl_src_pid;
+            from->nl_groups = d->nl_src_groups;
+        } else if (d->family == AF_INET6) {
             memcpy(from->ip, d->src_ip6, 16);
             from->family = AF_INET6;
         } else {
@@ -436,6 +690,10 @@ static int sock_dequeue_dgram(socket_t *s, void *buf, uint32_t count,
         from->ifindex = d->ifindex;
         from->protocol = d->protocol;
         from->pkttype = d->pkttype;
+        if (s->kind == SOCK_KIND_PACKET) {
+            from->nl_pid = d->aux_len;
+            from->nl_groups = ((uint32_t)d->aux_mac << 16) | d->aux_net;
+        }
     }
     s->rxq_head = (s->rxq_head + 1) % SOCK_DGRAM_Q;
     s->rxq_count--;
@@ -452,6 +710,9 @@ int sock_read(void *sock, void *buf, size_t count, int flags)
     if (s->kind == SOCK_KIND_UDP || s->kind == SOCK_KIND_RAW_ICMP ||
         s->kind == SOCK_KIND_RAW_IP || s->kind == SOCK_KIND_PACKET ||
         s->kind == SOCK_KIND_NETLINK)
+        return sock_dequeue_dgram(s, buf, (uint32_t)count, flags, NULL);
+
+    if (s->kind == SOCK_KIND_UNIX && s->type == SOCK_DGRAM)
         return sock_dequeue_dgram(s, buf, (uint32_t)count, flags, NULL);
 
     if (s->kind == SOCK_KIND_UNIX) {
@@ -555,6 +816,12 @@ int sock_write(void *sock, const void *buf, size_t count, int flags)
     socket_t *s = (socket_t *)sock;
     if (!s || (!buf && count))
         return -EFAULT;
+    if (s->kind == SOCK_KIND_UNIX && s->type == SOCK_DGRAM) {
+        if (s->peer && s->peer->type == SOCK_DGRAM)
+            return unix_queue_dgram(s->peer, s, (const uint8_t *)buf,
+                                    (uint32_t)count) < 0 ? -EAGAIN : (int)count;
+        return unix_sendto(s, (const uint8_t *)buf, (uint32_t)count, NULL, flags);
+    }
     if (s->kind == SOCK_KIND_UNIX) {
         const uint8_t *in = (const uint8_t *)buf;
         uint32_t sent = 0;
@@ -657,17 +924,35 @@ void sock_raw_deliver(net_iface_t *iface, const uint8_t src_ip[4],
     }
 }
 
-static uint32_t bpf_ld(const uint8_t *p, uint32_t k, uint32_t n, int *ok)
+static int bpf_off(uint32_t k, uint32_t len, uint32_t *off)
 {
-    *ok = 1;
-    if (k + n > 65535) { *ok = 0; return 0; }
-    if (n == 1) return p[k];
-    if (n == 2) return net_rd16(p + k);
-    return net_rd32(p + k);
+    if (k & 0x80000000u) {
+        int32_t sk = (int32_t)k;
+        int64_t o = (int64_t)len + sk;
+        if (o < 0 || o > 0xffffffffLL) return 0;
+        *off = (uint32_t)o;
+    } else {
+        *off = k;
+    }
+    return 1;
 }
 
-/* Small classic-BPF interpreter.  It covers the common seccomp/tcpdump-style
- * loads, ALU ops, jumps and RET K/A forms used by socket filters. */
+static int bpf_ld(const uint8_t *p, uint32_t len, uint32_t k, uint32_t n,
+                  uint32_t *out, int msh)
+{
+    uint32_t off;
+    if (!bpf_off(k, len, &off)) return 0;
+    if ((uint64_t)off + n > len || n == 0 || n > 4) return 0;
+    if (n == 1) *out = p[off];
+    else if (n == 2) *out = net_rd16(p + off);
+    else *out = net_rd32(p + off);
+    if (msh) *out = ((*out & 0x0f) << 2);
+    return 1;
+}
+
+/* Complete classic BPF (cBPF) interpreter for socket filters: all load
+ * modes (IMM/ABS/IND/MEM/LEN/MSH), ALU K/X including MOD/XOR, jumps and
+ * RET K/A.  Unknown extension loads safely reject the packet. */
 static uint32_t sock_bpf_run(const struct sock_filter *f, uint16_t flen,
                              const uint8_t *data, uint32_t len)
 {
@@ -678,28 +963,31 @@ static uint32_t sock_bpf_run(const struct sock_filter *f, uint16_t flen,
         const struct sock_filter *ins = &f[pc];
         uint16_t c = ins->code;
         uint32_t k = ins->k;
-        int ok = 1;
-        uint32_t val;
+        uint32_t val = 0;
+        uint32_t off = 0;
+        int jt = ins->jt, jf = ins->jf;
         switch (c) {
-        case 0x00: A = k; break;                         /* LD IMM */
-        case 0x20:                                           /* LD W ABS */
-            val = bpf_ld(data, k, 4, &ok); if (!ok) return 0; A = val; break;
-        case 0x28:                                           /* LD H ABS */
-            val = bpf_ld(data, k, 2, &ok); if (!ok) return 0; A = val; break;
-        case 0x30:                                           /* LD B ABS */
-            if (k >= len) return 0; A = data[k]; break;
-        case 0x40:
-            val = bpf_ld(data, X + k, 4, &ok); if (!ok) return 0; A = val; break;
-        case 0x48:
-            val = bpf_ld(data, X + k, 2, &ok); if (!ok) return 0; A = val; break;
-        case 0x50:
-            if (X + k >= len) return 0; A = data[X + k]; break;
+        /* Loads into A */
+        case 0x00: A = k; break;                         /* LD W IMM */
+        case 0x20: if (!bpf_ld(data, len, k, 4, &val, 0)) return 0; A = val; break;
+        case 0x28: if (!bpf_ld(data, len, k, 2, &val, 0)) return 0; A = val; break;
+        case 0x30: if (!bpf_ld(data, len, k, 1, &val, 0)) return 0; A = val; break;
+        case 0x40: if (!bpf_ld(data, len, X + k, 4, &val, 0)) return 0; A = val; break;
+        case 0x48: if (!bpf_ld(data, len, X + k, 2, &val, 0)) return 0; A = val; break;
+        case 0x50: if (!bpf_ld(data, len, X + k, 1, &val, 0)) return 0; A = val; break;
         case 0x60: A = M[k & 15]; break;                  /* LD MEM */
-        case 0x80: A = len; break;                       /* LD LEN */
+        case 0x80: A = len; break;                        /* LD LEN */
+        case 0xa0: if (!bpf_ld(data, len, k, 1, &val, 1)) return 0; A = val; break;
+        /* Loads into X */
+        case 0x01: X = k; break;                          /* LDX IMM */
+        case 0x61: X = M[k & 15]; break;                  /* LDX MEM */
+        case 0x81: X = len; break;                        /* LDX LEN */
+        case 0xb1: if (!bpf_ld(data, len, k, 1, &val, 1)) return 0; X = val; break;
         case 0x02: M[k & 15] = A; break;                  /* ST */
         case 0x03: M[k & 15] = X; break;                  /* STX */
-        case 0x07: X = A; break;                          /* TAX */
-        case 0x87: A = X; break;                          /* TXA */
+        case 0x07: X = A; break;                           /* TAX */
+        case 0x87: A = X; break;                           /* TXA */
+        /* ALU K */
         case 0x04: A += k; break;
         case 0x14: A -= k; break;
         case 0x24: A *= k; break;
@@ -709,6 +997,9 @@ static uint32_t sock_bpf_run(const struct sock_filter *f, uint16_t flen,
         case 0x64: A <<= (k & 31); break;
         case 0x74: A >>= (k & 31); break;
         case 0x84: A = (uint32_t)-(int32_t)A; break;
+        case 0x94: if (!k) return 0; A %= k; break;
+        case 0xa4: A ^= k; break;
+        /* ALU X */
         case 0x0c: A += X; break;
         case 0x1c: A -= X; break;
         case 0x2c: A *= X; break;
@@ -717,56 +1008,112 @@ static uint32_t sock_bpf_run(const struct sock_filter *f, uint16_t flen,
         case 0x5c: A &= X; break;
         case 0x6c: A <<= (X & 31); break;
         case 0x7c: A >>= (X & 31); break;
-        case 0x05: pc += (int)k; continue;                /* JA */
-        case 0x15: pc += (A == k) ? ins->jt : ins->jf; continue;
-        case 0x25: pc += (A > k) ? ins->jt : ins->jf; continue;
-        case 0x35: pc += (A >= k) ? ins->jt : ins->jf; continue;
-        case 0x45: pc += (A & k) ? ins->jt : ins->jf; continue;
-        case 0x1d: pc += (A == X) ? ins->jt : ins->jf; continue;
-        case 0x2d: pc += (A > X) ? ins->jt : ins->jf; continue;
-        case 0x3d: pc += (A >= X) ? ins->jt : ins->jf; continue;
-        case 0x4d: pc += (A & X) ? ins->jt : ins->jf; continue;
+        case 0x8c: A = (uint32_t)-(int32_t)A; break;
+        case 0x9c: if (!X) return 0; A %= X; break;
+        case 0xac: A ^= X; break;
+        /* Jumps: offset is relative to the following instruction. */
+        case 0x05: pc += 1 + (int)k; continue;
+        case 0x15: pc += 1 + ((A == k) ? jt : jf); continue;
+        case 0x25: pc += 1 + ((A > k) ? jt : jf); continue;
+        case 0x35: pc += 1 + ((A >= k) ? jt : jf); continue;
+        case 0x45: pc += 1 + ((A & k) ? jt : jf); continue;
+        case 0x1d: pc += 1 + ((A == X) ? jt : jf); continue;
+        case 0x2d: pc += 1 + ((A > X) ? jt : jf); continue;
+        case 0x3d: pc += 1 + ((A >= X) ? jt : jf); continue;
+        case 0x4d: pc += 1 + ((A & X) ? jt : jf); continue;
         case 0x06: return k;                              /* RET K */
         case 0x16: return A;                              /* RET A */
-        default: return 0;                                /* unsupported */
+        default:
+            /* Classic BPF ancillary loads (SKF_AD_*) are not meaningful for
+             * packet sockets here; reject safely. */
+            (void)off;
+            return 0;
         }
         pc++;
     }
     return 0;
 }
 
-static void packet_ring_deliver(socket_t *s, const uint8_t *frame, uint32_t len)
+static uint32_t packet_hdr_size(const socket_t *s)
 {
+    if (s->packet_version == TPACKET_V3)
+        return sizeof(struct tpacket3_hdr);
+    return sizeof(struct tpacket_hdr) == sizeof(struct tpacket2_hdr) ?
+           sizeof(struct tpacket_hdr) : 32;
+}
+
+static void packet_ring_deliver(socket_t *s, const uint8_t *frame,
+                                uint32_t len, uint8_t pkttype)
+{
+    (void)pkttype;
     if (!s->ring_mem || s->ring_tx || !s->ring_frame_size || !s->ring_frame_nr)
         return;
     uint32_t fpb = s->ring_block_size / s->ring_frame_size;
     if (!fpb) return;
+    uint32_t hlen = packet_hdr_size(s);
+    if (s->ring_frame_size <= hlen) return;
     for (uint32_t slot = 0; slot < s->ring_frame_nr; slot++) {
         uint32_t block = slot / fpb, frame_idx = slot % fpb;
         uint32_t off = block * s->ring_block_size + frame_idx * s->ring_frame_size;
-        if (off + sizeof(struct tpacket_hdr) > s->ring_len)
+        if (off + hlen > s->ring_len)
             break;
-        struct tpacket_hdr *h = (struct tpacket_hdr *)((uint8_t *)s->ring_mem + off);
-        if (h->tp_status != TP_STATUS_KERNEL)
+        uint8_t *base = (uint8_t *)s->ring_mem + off;
+        uint32_t status;
+        if (s->packet_version == TPACKET_V3)
+            status = ((struct tpacket3_hdr *)base)->tp_status;
+        else if (s->packet_version == TPACKET_V2)
+            status = ((struct tpacket2_hdr *)base)->tp_status;
+        else
+            status = ((struct tpacket_hdr *)base)->tp_status;
+        if (status != TP_STATUS_KERNEL)
             continue;
-        uint32_t room = s->ring_frame_size - 32;
-        if (len > room) len = room;
-        memcpy((uint8_t *)h + 32, frame, len);
-        h->tp_len = len;
-        h->tp_snaplen = len;
-        h->tp_mac = 32;
-        h->tp_net = 32 + (s->type == SOCK_RAW ? 14 : 0);
-        h->tp_sec = net_now_ticks() / 100;
-        h->tp_usec = (net_now_ticks() % 100) * 10000;
-        h->tp_status = TP_STATUS_USER;
+        uint32_t room = s->ring_frame_size - hlen;
+        uint32_t copy = len > room ? room : len;
+        memcpy(base + hlen, frame, copy);
+        uint16_t macoff = (uint16_t)hlen;
+        uint16_t netoff = (uint16_t)(hlen + (s->type == SOCK_RAW ? 14 : 0));
+        uint32_t sec = net_now_ticks() / 100;
+        uint32_t nsec = (net_now_ticks() % 100) * 10000000u;
+        if (s->packet_version == TPACKET_V3) {
+            struct tpacket3_hdr *h = (struct tpacket3_hdr *)base;
+            h->tp_next_offset = 0;
+            h->tp_sec = sec; h->tp_nsec = nsec;
+            h->tp_snaplen = copy; h->tp_len = len;
+            h->tp_mac = macoff; h->tp_net = netoff;
+            h->tp_status = TP_STATUS_USER;
+        } else if (s->packet_version == TPACKET_V2) {
+            struct tpacket2_hdr *h = (struct tpacket2_hdr *)base;
+            h->tp_len = len; h->tp_snaplen = copy;
+            h->tp_mac = macoff; h->tp_net = netoff;
+            h->tp_sec = sec; h->tp_nsec = nsec;
+            h->tp_vlan_tci = 0; h->tp_padding = 0;
+            h->tp_status = TP_STATUS_USER;
+        } else {
+            struct tpacket_hdr *h = (struct tpacket_hdr *)base;
+            h->tp_len = len; h->tp_snaplen = copy;
+            h->tp_mac = macoff; h->tp_net = netoff;
+            h->tp_sec = sec; h->tp_usec = nsec / 1000;
+            h->tp_status = TP_STATUS_USER;
+        }
         wake_all();
         return;
     }
 }
 
-void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len)
+static uint32_t packet_fanout_hash(const uint8_t *frame, uint32_t len)
 {
-    if (!iface || iface->type != NET_IFACE_ETHERNET || !frame || len < 14)
+    uint32_t h = 2166136261u;
+    uint32_t n = len < 96 ? len : 96;
+    for (uint32_t i = 0; i < n; i++)
+        h = (h ^ frame[i]) * 16777619u;
+    return h;
+}
+
+static void sock_packet_deliver_typed(net_iface_t *iface, const uint8_t *frame,
+                                      uint32_t len, uint8_t pkttype)
+{
+    if (!iface || (iface->type != NET_IFACE_ETHERNET &&
+                   iface->type != NET_IFACE_VETH) || !frame || len < 14)
         return;
     int index = -1;
     for (int i = 0; i < net_iface_count(); i++)
@@ -775,11 +1122,14 @@ void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len)
         return;
     uint16_t etype = net_rd16(frame + 12);
     uint16_t proto_be = (uint16_t)((etype >> 8) | (etype << 8));
-    uint32_t fanout_pick = (uint32_t)net_now_ticks();
+    uint32_t tick = (uint32_t)net_now_ticks();
+    uint32_t fhash = packet_fanout_hash(frame, len);
     for (int i = 0; i < SOCK_MAX; i++) {
         socket_t *s = &g_sockets[i];
         if (!s->used || s->kind != SOCK_KIND_PACKET ||
             s->net_ns != net_active_ns())
+            continue;
+        if (pkttype == PACKET_OUTGOING && s->packet_ignore_outgoing)
             continue;
         if (s->ifindex && s->ifindex != index)
             continue;
@@ -794,7 +1144,6 @@ void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len)
             sock_bpf_run(s->filter_insns, s->filter_len, frame + off, n) == 0)
             continue;
         if (s->fanout_id) {
-            /* Round-robin among sockets in the same fanout group. */
             int group_count = 0, group_pos = 0;
             for (int j = 0; j < SOCK_MAX; j++) {
                 socket_t *q = &g_sockets[j];
@@ -804,16 +1153,30 @@ void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len)
                     group_count++;
                 }
             }
-            if (group_count && (fanout_pick % (uint32_t)group_count) !=
-                               (uint32_t)group_pos)
+            uint32_t sel = 0;
+            uint32_t mode = s->fanout_mode & 0x0f;
+            if (group_count) {
+                if (mode == PACKET_FANOUT_HASH)
+                    sel = fhash % (uint32_t)group_count;
+                else if (mode == PACKET_FANOUT_ROLLOVER)
+                    sel = tick % (uint32_t)group_count;
+                else if (mode == PACKET_FANOUT_RND)
+                    sel = (fhash ^ tick ^ len) % (uint32_t)group_count;
+                else /* LB / CPU / QM: single CPU maps to member 0 */
+                    sel = 0;
+            }
+            if (group_count && sel != (uint32_t)group_pos)
                 continue;
         }
         if (s->ring_mem) {
-            packet_ring_deliver(s, frame, len);
+            packet_ring_deliver(s, frame, len, pkttype);
+            s->packet_rx_packets++;
             continue;
         }
-        if (s->rxq_count >= SOCK_UDP_Q)
+        if (s->rxq_count >= SOCK_UDP_Q) {
+            s->packet_rx_dropped++;
             continue;
+        }
         sock_dgram_t *d = &s->rxq[s->rxq_tail];
         memset(d, 0, sizeof(*d));
         d->len = (uint16_t)n;
@@ -821,11 +1184,25 @@ void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len)
         memcpy(d->src_mac, frame + 6, 6);
         d->ifindex = (uint16_t)index;
         d->protocol = etype;
-        d->pkttype = 0;
+        d->pkttype = pkttype;
+        d->aux_len = len;
+        d->aux_mac = (uint16_t)off;
+        d->aux_net = (uint16_t)(off + (s->type == SOCK_RAW ? 14 : 0));
         s->rxq_tail = (s->rxq_tail + 1) % SOCK_DGRAM_Q;
         s->rxq_count++;
+        s->packet_rx_packets++;
         wake_all();
     }
+}
+
+void sock_packet_deliver(net_iface_t *iface, const uint8_t *frame, uint32_t len)
+{
+    sock_packet_deliver_typed(iface, frame, len, PACKET_HOST);
+}
+
+void sock_packet_deliver_tx(net_iface_t *iface, const uint8_t *frame, uint32_t len)
+{
+    sock_packet_deliver_typed(iface, frame, len, PACKET_OUTGOING);
 }
 
 void sock_udp_deliver(net_iface_t *iface, const uint8_t src_ip[4],
@@ -1001,6 +1378,19 @@ static int put_sockaddr_in(void *user_addr, uint32_t *user_len,
 static void fill_peer_addr(socket_t *s, const sock_peer_t *from,
                            void *dst, uint32_t cap, uint32_t *actual)
 {
+    if (from->family == AF_UNIX || s->domain == AF_UNIX) {
+        struct sockaddr_un a;
+        memset(&a, 0, sizeof(a));
+        a.sun_family = AF_UNIX;
+        uint32_t plen = from->unix_path_len;
+        if (plen > 108) plen = 108;
+        if (plen) memcpy(a.sun_path, from->unix_path, plen);
+        uint32_t act = 2u + (plen ? (from->unix_abstract ? plen : plen + 1u) : 0u);
+        uint32_t n = cap < sizeof(a) ? cap : sizeof(a);
+        if (n) memcpy(dst, &a, n);
+        *actual = act;
+        return;
+    }
     if (s->kind == SOCK_KIND_NETLINK) {
         struct sockaddr_nl a;
         memset(&a, 0, sizeof(a));
@@ -1157,8 +1547,6 @@ int sock_udp6_sendto(socket_t *s, const void *data, uint32_t len,
         memcpy(src, s->local_ip6, 16);
     else
         memcpy(src, iface->ip6, 16);
-    if (len + 8 + 40 > iface->mtu)
-        return -EMSGSIZE;
     if (len > 65000)
         return -EMSGSIZE;
     uint8_t *udp = (uint8_t *)kalloc(8 + len);
@@ -1196,7 +1584,8 @@ static int sock_packet_send(socket_t *s, const uint8_t *buf, uint32_t len,
     if (idx <= 0 || idx > net_iface_count())
         return -ENODEV;
     net_iface_t *iface = net_get_iface(idx - 1);
-    if (!iface || iface->type != NET_IFACE_ETHERNET)
+    if (!iface || (iface->type != NET_IFACE_ETHERNET &&
+                   iface->type != NET_IFACE_VETH))
         return -ENODEV;
     uint8_t frame[NET_MAX_FRAME];
     uint32_t flen;
@@ -1243,23 +1632,37 @@ static int sock_packet_tx_ring_flush(socket_t *s)
     if (!iface)
         return -ENODEV;
     uint32_t fpb = s->ring_block_size / s->ring_frame_size;
+    uint32_t hlen = packet_hdr_size(s);
     int count = 0;
     for (uint32_t slot = 0; slot < s->ring_frame_nr; slot++) {
         uint32_t off = (slot / fpb) * s->ring_block_size +
                        (slot % fpb) * s->ring_frame_size;
-        if (off + 32 > s->ring_len)
+        if (off + hlen > s->ring_len)
             break;
-        struct tpacket_hdr *h = (struct tpacket_hdr *)((uint8_t *)s->ring_mem + off);
-        if (h->tp_status != TP_STATUS_SEND_REQUEST)
-            continue;
-        uint32_t n = h->tp_snaplen ? h->tp_snaplen : h->tp_len;
-        if (n > s->ring_frame_size - 32)
-            n = s->ring_frame_size - 32;
-        if (n > 14) {
-            net_transmit(iface, (uint8_t *)h + 32, n);
-            count++;
+        uint8_t *base = (uint8_t *)s->ring_mem + off;
+        uint32_t status = 0, len = 0, snaplen = 0;
+        if (s->packet_version == TPACKET_V3) {
+            struct tpacket3_hdr *h = (struct tpacket3_hdr *)base;
+            status = h->tp_status; len = h->tp_len; snaplen = h->tp_snaplen;
+            if (status != TP_STATUS_SEND_REQUEST) continue;
+            h->tp_status = TP_STATUS_AVAILABLE;
+        } else if (s->packet_version == TPACKET_V2) {
+            struct tpacket2_hdr *h = (struct tpacket2_hdr *)base;
+            status = h->tp_status; len = h->tp_len; snaplen = h->tp_snaplen;
+            if (status != TP_STATUS_SEND_REQUEST) continue;
+            h->tp_status = TP_STATUS_AVAILABLE;
+        } else {
+            struct tpacket_hdr *h = (struct tpacket_hdr *)base;
+            status = h->tp_status; len = h->tp_len; snaplen = h->tp_snaplen;
+            if (status != TP_STATUS_SEND_REQUEST) continue;
+            h->tp_status = TP_STATUS_AVAILABLE;
         }
-        h->tp_status = TP_STATUS_AVAILABLE;
+        uint32_t n = snaplen ? snaplen : len;
+        if (n > s->ring_frame_size - hlen) n = s->ring_frame_size - hlen;
+        if (n > 14 && net_transmit(iface, base + hlen, n) == 0) {
+            count++;
+            s->packet_tx_packets++;
+        }
     }
     if (count)
         wake_all();
@@ -1297,15 +1700,16 @@ int sock_sys_socketpair(int domain, int type, int protocol, int *user_sv)
 {
     int sock_flags = type & (SOCK_CLOEXEC | SOCK_NONBLOCK);
     int base = type & ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
-    if (domain != AF_UNIX || base != SOCK_STREAM || protocol != 0)
+    if (domain != AF_UNIX ||
+        (base != SOCK_STREAM && base != SOCK_DGRAM) || protocol != 0)
         return -EOPNOTSUPP;
     if (!user_sv || !valid_user_pointer(user_sv, 2 * sizeof(int)))
         return -EFAULT;
     int err = 0;
-    socket_t *a = sock_alloc(AF_UNIX, SOCK_STREAM, 0, &err);
+    socket_t *a = sock_alloc(AF_UNIX, base, 0, &err);
     if (!a)
         return err;
-    socket_t *b = sock_alloc(AF_UNIX, SOCK_STREAM, 0, &err);
+    socket_t *b = sock_alloc(AF_UNIX, base, 0, &err);
     if (!b) {
         sock_slot_destroy(a);
         return err;
@@ -1345,27 +1749,31 @@ int sock_sys_bind(int fd, const void *addr, uint32_t len)
         return err;
     int r;
     if (s->kind == SOCK_KIND_UNIX) {
-        char path[108];
-        r = unix_path_copy(addr, len, path);
+        unix_addr_t ua;
+        r = unix_addr_copy(addr, len, &ua);
         if (r == 0) {
             if (s->bound) {
                 r = -EINVAL;
-            } else if (unix_named_find(path)) {
+            } else if (unix_named_find(&ua)) {
                 r = -EADDRINUSE;
             } else {
-                for (int i = 0; i < UNIX_NAMED_MAX; i++) {
-                    if (!g_unix_named[i].used) {
-                        g_unix_named[i].used = 1;
-                        memcpy(g_unix_named[i].path, path, 108);
-                        g_unix_named[i].socket = s;
-                        memcpy(s->unix_path, path, 108);
-                        s->bound = 1;
-                        r = 0;
-                        break;
+                if (!ua.abstract) {
+                    char path[109];
+                    memcpy(path, ua.path, ua.len);
+                    path[ua.len] = 0;
+                    stat_t st;
+                    if (fs_stat(path, &st) == 0) {
+                        r = -EADDRINUSE;
+                    } else {
+                        uint32_t um = current && current->fs ?
+                                      current->fs->umask : 022;
+                        uint32_t mode = 0140000u | (0777u & ~um);
+                        if (fs_mknod(path, mode, 0) < 0)
+                            r = -EACCES;
                     }
-                    if (i == UNIX_NAMED_MAX - 1)
-                        r = -ENOSPC;
                 }
+                if (r == 0)
+                    r = unix_register_name(s, &ua);
             }
         }
     } else if (s->kind == SOCK_KIND_RAW_ICMP) {
@@ -1456,19 +1864,47 @@ int sock_sys_connect(int fd, const void *addr, uint32_t len)
     if (!s)
         return err;
     if (s->kind == SOCK_KIND_UNIX) {
-        char path[108];
-        int r = unix_path_copy(addr, len, path);
+        unix_addr_t ua;
+        int r = unix_addr_copy(addr, len, &ua);
         if (r < 0) {
             fs_file_put(file);
             return r;
         }
-        unix_named_t *b = unix_named_find(path);
-        if (!b || b->socket == s) {
+        if (!ua.abstract) {
+            char path[109];
+            memcpy(path, ua.path, ua.len);
+            path[ua.len] = 0;
+            stat_t st;
+            if (fs_stat(path, &st) < 0 || st.type != DT_SOCK) {
+                fs_file_put(file);
+                return -ECONNREFUSED;
+            }
+            if (fs_access_perm(path, 2) < 0) {
+                fs_file_put(file);
+                return -EACCES;
+            }
+        }
+        unix_named_t *b = unix_named_find(&ua);
+        if (!b || !b->socket || b->socket == s) {
             fs_file_put(file);
-            return -ENOENT;
+            return -ECONNREFUSED;
+        }
+        if (s->type == SOCK_DGRAM) {
+            s->unix_peer_abstract = ua.abstract;
+            s->unix_peer_len = ua.len;
+            memset(s->unix_peer_path, 0, 108);
+            memcpy(s->unix_peer_path, ua.path, ua.len);
+            s->connected = 1;
+            fs_file_put(file);
+            return 0;
+        }
+        if (s->type != SOCK_STREAM) {
+            fs_file_put(file);
+            return -EPROTOTYPE;
         }
         socket_t *listener = b->socket;
-        if (listener->tcp_state != TCP_LISTEN ||
+        if (listener->type != SOCK_STREAM ||
+            listener->tcp_state != TCP_LISTEN ||
             listener->accept_count >= listener->backlog) {
             fs_file_put(file);
             return -ECONNREFUSED;
@@ -1482,6 +1918,9 @@ int sock_sys_connect(int fd, const void *addr, uint32_t len)
         server->peer = s;
         s->connected = 1;
         server->connected = 1;
+        server->unix_path_len = s->unix_path_len;
+        server->unix_abstract = s->unix_abstract;
+        memcpy(server->unix_path, s->unix_path, 108);
         listener->accept_q[listener->accept_tail] = server;
         listener->accept_tail = (listener->accept_tail + 1) % SOCK_TCP_BACKLOG;
         listener->accept_count++;
@@ -1656,7 +2095,9 @@ int sock_sys_listen(int fd, int backlog)
         return err;
     int r = 0;
     if (s->kind == SOCK_KIND_UNIX) {
-        if (!s->bound) {
+        if (s->type != SOCK_STREAM) {
+            r = -EOPNOTSUPP;
+        } else if (!s->bound) {
             r = -EINVAL;
         } else {
             if (backlog <= 0) backlog = 1;
@@ -1787,22 +2228,8 @@ int sock_sys_getsockname(int fd, void *addr, uint32_t *len)
     socket_t *s = sock_from_fd(fd, NULL, &err);
     if (!s)
         return err;
-    if (s->domain == AF_UNIX) {
-        struct sockaddr_un u;
-        memset(&u, 0, sizeof(u));
-        u.sun_family = AF_UNIX;
-        memcpy(u.sun_path, s->unix_path, 108);
-        uint32_t cap = 0;
-        if (!len || copy_from_user(&cap, len, sizeof(cap)) < 0)
-            return -EFAULT;
-        uint32_t n = cap < sizeof(u) ? cap : sizeof(u);
-        if (n && copy_to_user(addr, &u, n) < 0)
-            return -EFAULT;
-        uint32_t actual = sizeof(u);
-        if (copy_to_user(len, &actual, sizeof(actual)) < 0)
-            return -EFAULT;
-        return 0;
-    }
+    if (s->domain == AF_UNIX)
+        return unix_put_name(s, 0, addr, len);
     if (s->domain == AF_INET6) {
         sock_peer_t p;
         memset(&p, 0, sizeof(p));
@@ -1840,6 +2267,8 @@ int sock_sys_getpeername(int fd, void *addr, uint32_t *len)
         return err;
     if (!s->connected)
         return -ENOTCONN;
+    if (s->domain == AF_UNIX)
+        return unix_put_name(s, 1, addr, len);
     if (s->domain == AF_INET6) {
         sock_peer_t p;
         memset(&p, 0, sizeof(p));
@@ -1859,8 +2288,13 @@ static int sock_send_kernel(socket_t *s, open_file_t *file,
                             const uint8_t *buf, uint32_t len, int flags,
                             const sock_peer_t *dst, int have_dst)
 {
-    if (s->kind == SOCK_KIND_NETLINK)
-        return sock_netlink_handle(s, buf, len);
+    if (s->kind == SOCK_KIND_NETLINK) {
+        if (s->protocol == NETLINK_ROUTE)
+            return sock_netlink_handle(s, buf, len);
+        return -EDESTADDRREQ;
+    }
+    if (s->kind == SOCK_KIND_UNIX)
+        return sock_write(s, buf, len, flags);
     if (s->kind == SOCK_KIND_TCP) {
         if (!s->connected)
             return -ENOTCONN;
@@ -1990,10 +2424,13 @@ static int sock_recv_kernel(socket_t *s, open_file_t *file, uint8_t *buf,
     if (truncated) *truncated = 0;
     if (s->kind == SOCK_KIND_UDP || s->kind == SOCK_KIND_RAW_ICMP ||
         s->kind == SOCK_KIND_RAW_IP || s->kind == SOCK_KIND_PACKET ||
-        s->kind == SOCK_KIND_NETLINK) {
+        s->kind == SOCK_KIND_NETLINK ||
+        (s->kind == SOCK_KIND_UNIX && s->type == SOCK_DGRAM)) {
         int r = sock_dequeue_dgram(s, buf, len, flags, from);
         return r;
     }
+    if (s->kind == SOCK_KIND_UNIX && s->type == SOCK_STREAM)
+        return sock_read(s, buf, len, flags);
     if (s->kind != SOCK_KIND_TCP)
         return -EOPNOTSUPP;
     if (s->tcp_state == TCP_LISTEN)
@@ -2049,7 +2486,7 @@ int sock_sys_sendto(int fd, const void *buf, size_t len, int flags,
     int have_dst = 0;
     int is_packet = (s->kind == SOCK_KIND_PACKET);
     int is_netlink = (s->kind == SOCK_KIND_NETLINK);
-    if (addr && !is_packet && !is_netlink) {
+    if (addr && !is_packet && !is_netlink && s->domain != AF_UNIX) {
         int r = copy_sockaddr_any(addr, alen, &dst);
         if (r < 0) {
             fs_file_put(file);
@@ -2067,10 +2504,32 @@ int sock_sys_sendto(int fd, const void *buf, size_t len, int flags,
         fs_file_put(file);
         return -EFAULT;
     }
-    int r = is_packet
-        ? sock_packet_send(s, kbuf, (uint32_t)len, addr, alen)
-        : sock_send_kernel(s, file, kbuf, (uint32_t)len, flags,
-                           &dst, have_dst);
+    int r;
+    if (is_netlink && s->protocol != NETLINK_ROUTE) {
+        r = sock_netlink_unicast(s, kbuf, (uint32_t)len, addr, alen);
+        kfree(kbuf);
+        fs_file_put(file);
+        return r;
+    }
+    if (s->domain == AF_UNIX) {
+        unix_addr_t ua;
+        unix_addr_t *uap = NULL;
+        if (addr) {
+            int ur = unix_addr_copy(addr, alen, &ua);
+            if (ur < 0) {
+                kfree(kbuf);
+                fs_file_put(file);
+                return ur;
+            }
+            uap = &ua;
+        }
+        r = unix_sendto(s, kbuf, (uint32_t)len, uap, flags);
+    } else {
+        r = is_packet
+            ? sock_packet_send(s, kbuf, (uint32_t)len, addr, alen)
+            : sock_send_kernel(s, file, kbuf, (uint32_t)len, flags,
+                               &dst, have_dst);
+    }
     kfree(kbuf);
     fs_file_put(file);
     return r;
@@ -2161,6 +2620,23 @@ int sock_sys_sendmsg(int fd, const void *user_msg, int flags)
     sock_peer_t dst;
     memset(&dst, 0, sizeof(dst));
     int have_dst = 0;
+    if (s->domain == AF_UNIX) {
+        unix_addr_t ua;
+        unix_addr_t *uap = NULL;
+        if (mh.msg_name) {
+            int ur = unix_addr_copy(mh.msg_name, mh.msg_namelen, &ua);
+            if (ur < 0) {
+                kfree(kbuf);
+                fs_file_put(file);
+                return ur;
+            }
+            uap = &ua;
+        }
+        int r = unix_sendto(s, kbuf, total, uap, flags);
+        kfree(kbuf);
+        fs_file_put(file);
+        return r;
+    }
     if (mh.msg_name && s->kind != SOCK_KIND_PACKET &&
         s->kind != SOCK_KIND_NETLINK) {
         int r = copy_sockaddr_any(mh.msg_name, mh.msg_namelen, &dst);
@@ -2171,7 +2647,15 @@ int sock_sys_sendmsg(int fd, const void *user_msg, int flags)
         }
         have_dst = 1;
     }
-    int r = (s->kind == SOCK_KIND_PACKET)
+    int r;
+    if (s->kind == SOCK_KIND_NETLINK && s->protocol != NETLINK_ROUTE) {
+        r = sock_netlink_unicast(s, kbuf, total, mh.msg_name,
+                                 mh.msg_namelen);
+        kfree(kbuf);
+        fs_file_put(file);
+        return r;
+    }
+    r = (s->kind == SOCK_KIND_PACKET)
         ? sock_packet_send(s, kbuf, total, mh.msg_name, mh.msg_namelen)
         : sock_send_kernel(s, file, kbuf, total, flags, &dst, have_dst);
     kfree(kbuf);
@@ -2249,6 +2733,30 @@ int sock_sys_recvmsg(int fd, void *user_msg, int flags)
         if (r >= 0) {
             mh.msg_flags = trunc ? MSG_TRUNC : 0;
             mh.msg_controllen = 0;
+            if (s->kind == SOCK_KIND_PACKET && s->packet_auxdata &&
+                mh.msg_control && mh.msg_controllen >= 32) {
+                uint8_t cbuf[32];
+                memset(cbuf, 0, sizeof(cbuf));
+                struct { uint32_t len; int level; int type; } *ch =
+                    (void *)cbuf;
+                ch->len = 12 + sizeof(struct tpacket_auxdata);
+                ch->level = SOL_PACKET;
+                ch->type = PACKET_AUXDATA;
+                struct tpacket_auxdata *aux =
+                    (struct tpacket_auxdata *)(cbuf + 12);
+                aux->tp_status = 0;
+                aux->tp_len = from.nl_pid;
+                aux->tp_snaplen = from.nl_pid;
+                aux->tp_mac = (uint16_t)(from.nl_groups >> 16);
+                aux->tp_net = (uint16_t)(from.nl_groups & 0xffff);
+                aux->tp_vlan_tci = 0;
+                aux->tp_vlan_tpid = 0;
+                uint32_t clen = 32;
+                if (copy_to_user(mh.msg_control, cbuf, clen) < 0)
+                    r = -EFAULT;
+                else
+                    mh.msg_controllen = clen;
+            }
             if (copy_to_user(user_msg, &mh, sizeof(mh)) < 0)
                 r = -EFAULT;
         }
@@ -2344,7 +2852,7 @@ int sock_sys_setsockopt(int fd, int level, int optname,
                 s->filter_len = 0;
                 return 0;
             }
-            if (fp.len > 64)
+            if (fp.len > 4096)
                 return -EINVAL;
             struct sock_filter *nf = (struct sock_filter *)kalloc(fp.len * 8);
             if (!nf)
@@ -2394,6 +2902,13 @@ int sock_sys_setsockopt(int fd, int level, int optname,
         }
     }
     if (level == IPPROTO_IP) {
+        if (optname == IP_TOS && optval && optlen >= sizeof(int)) {
+            if (copy_from_user(&val, optval, sizeof(val)) < 0)
+                return -EFAULT;
+            s->ip_tos = (uint8_t)val;
+            s->ecn_request = (val & 3) ? 1 : 0;
+            return 0;
+        }
         switch (optname) {
         case IP_TOS:
         case IP_TTL:
@@ -2426,7 +2941,16 @@ int sock_sys_setsockopt(int fd, int level, int optname,
             else s->keepalive_cnt = (uint32_t)val;
             return 0;
         }
-        if (optname == 13 && optval && optlen > 1) { /* TCP_CONGESTION */
+        if (optname == TCP_QUICKACK && optlen >= sizeof(int)) {
+            if (!optval || copy_from_user(&val, optval, sizeof(val)) < 0)
+                return -EFAULT;
+            s->quickack = val ? 1 : 0;
+            s->delayed_ack_pending = 0;
+            return 0;
+        }
+        if (optname == TCP_USER_TIMEOUT && optlen >= sizeof(int))
+            return 0;
+        if (optname == TCP_CONGESTION && optval && optlen > 1) {
             char name[16];
             uint32_t n = optlen < sizeof(name) - 1 ? optlen : sizeof(name) - 1;
             if (copy_from_user(name, optval, n) < 0)
@@ -2437,8 +2961,13 @@ int sock_sys_setsockopt(int fd, int level, int optname,
                 s->cc_algo = 1;
                 return 0;
             }
-            if (strncmp(name, "reno", 4) == 0) {
+            if (strncmp(name, "reno", 4) == 0 ||
+                strncmp(name, "newreno", 7) == 0) {
                 s->cc_algo = 0;
+                return 0;
+            }
+            if (strncmp(name, "htcp", 4) == 0) {
+                s->cc_algo = 2;
                 return 0;
             }
             return -ENOPROTOOPT;
@@ -2458,7 +2987,25 @@ int sock_sys_setsockopt(int fd, int level, int optname,
             s->fanout_mode = (uint32_t)((uint32_t)arg >> 16);
             return 0;
         }
-        if (optname == PACKET_VERSION)
+        if (optname == PACKET_VERSION) {
+            int ver = 0;
+            if (!optval || optlen < sizeof(ver) ||
+                copy_from_user(&ver, optval, sizeof(ver)) < 0)
+                return -EFAULT;
+            if (ver < TPACKET_V1 || ver > TPACKET_V3)
+                return -EINVAL;
+            s->packet_version = (uint8_t)ver;
+            return 0;
+        }
+        if (optname == PACKET_AUXDATA) {
+            s->packet_auxdata = val ? 1 : 0;
+            return 0;
+        }
+        if (optname == PACKET_IGNORE_OUTGOING) {
+            s->packet_ignore_outgoing = val ? 1 : 0;
+            return 0;
+        }
+        if (optname == PACKET_QDISC_BYPASS || optname == PACKET_ORIGDEV)
             return 0;
         if (optname == PACKET_RX_RING || optname == PACKET_TX_RING) {
             if (s->kind != SOCK_KIND_PACKET || optlen < sizeof(struct tpacket_req))
@@ -2552,8 +3099,25 @@ int sock_sys_getsockopt(int fd, int level, int optname,
     }
     if (level == IPPROTO_IP) {
         if (optname == IP_TTL) val = 64;
-        else if (optname == IP_TOS) val = 0;
+        else if (optname == IP_TOS) val = s->ip_tos;
         else return -ENOPROTOOPT;
+        uint32_t n = cap < sizeof(val) ? cap : sizeof(val);
+        if (n && optval && copy_to_user(optval, &val, n) < 0)
+            return -EFAULT;
+        uint32_t actual = sizeof(val);
+        if (copy_to_user(user_len, &actual, sizeof(actual)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    if (level == SOL_PACKET) {
+        if (optname == PACKET_VERSION)
+            val = s->packet_version;
+        else if (optname == PACKET_AUXDATA)
+            val = s->packet_auxdata;
+        else if (optname == PACKET_IGNORE_OUTGOING)
+            val = s->packet_ignore_outgoing;
+        else
+            return -ENOPROTOOPT;
         uint32_t n = cap < sizeof(val) ? cap : sizeof(val);
         if (n && optval && copy_to_user(optval, &val, n) < 0)
             return -EFAULT;
@@ -2564,6 +3128,27 @@ int sock_sys_getsockopt(int fd, int level, int optname,
     }
     if (level == IPPROTO_TCP && optname == TCP_NODELAY) {
         val = s->tcp_nodelay;
+        uint32_t n = cap < sizeof(val) ? cap : sizeof(val);
+        if (n && optval && copy_to_user(optval, &val, n) < 0)
+            return -EFAULT;
+        uint32_t actual = sizeof(val);
+        if (copy_to_user(user_len, &actual, sizeof(actual)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    if (level == IPPROTO_TCP && optname == TCP_CONGESTION) {
+        const char *name = s->cc_algo == 1 ? "cubic" :
+                           s->cc_algo == 2 ? "htcp" : "reno";
+        uint32_t alen = (uint32_t)strlen(name) + 1;
+        uint32_t n = cap < alen ? cap : alen;
+        if (n && optval && copy_to_user(optval, name, n) < 0)
+            return -EFAULT;
+        if (copy_to_user(user_len, &alen, sizeof(alen)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    if (level == IPPROTO_TCP && optname == TCP_MAXSEG) {
+        val = SOCK_TCP_MSS;
         uint32_t n = cap < sizeof(val) ? cap : sizeof(val);
         if (n && optval && copy_to_user(optval, &val, n) < 0)
             return -EFAULT;
