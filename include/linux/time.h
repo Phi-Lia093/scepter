@@ -15,6 +15,11 @@ struct linux_timespec32 {
     int32_t tv_nsec;
 } __attribute__((packed));
 
+struct linux_itimerspec64 {
+    struct linux_timespec64 it_interval;
+    struct linux_timespec64 it_value;
+} __attribute__((packed));
+
 #define LINUX_UTIME_NOW  0x3fffffff
 #define LINUX_UTIME_OMIT 0x3ffffffe
 

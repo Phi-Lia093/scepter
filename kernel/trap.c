@@ -206,6 +206,31 @@ static void deliver_user_exception(regs_t *r, int sig)
     registers_to_exception(r, &f);
 }
 
+/* Called by the IRQ stubs before restoring the user frame.  Build a
+ * registers_t from the IRQ stack layout and deliver pending signals only when
+ * the interrupt came from ring 3; kernel-mode interrupts are left alone. */
+void irq_user_return(uint32_t *f)
+{
+    if (!current || current->pid == 0)
+        return;
+    if ((f[14] & 3) != 3)
+        return;
+    registers_t r;
+    r.cr3 = f[0];
+    r.gs = f[1]; r.fs = f[2]; r.es = f[3]; r.ds = f[4];
+    r.edi = f[5]; r.esi = f[6]; r.ebp = f[7]; r.esp_dummy = f[8];
+    r.ebx = f[9]; r.edx = f[10]; r.ecx = f[11]; r.eax = f[12];
+    r.eip = f[13]; r.cs = f[14]; r.eflags = f[15];
+    r.user_esp = f[16]; r.ss = f[17];
+    do_signal(&r);
+    f[0] = r.cr3;
+    f[1] = r.gs; f[2] = r.fs; f[3] = r.es; f[4] = r.ds;
+    f[5] = r.edi; f[6] = r.esi; f[7] = r.ebp; f[8] = r.esp_dummy;
+    f[9] = r.ebx; f[10] = r.edx; f[11] = r.ecx; f[12] = r.eax;
+    f[13] = r.eip; f[14] = r.cs; f[15] = r.eflags;
+    f[16] = r.user_esp; f[17] = r.ss;
+}
+
 void panic_isr(regs_t *r)
 {
     int from_userspace = (r->cs & 0x3) == 3;

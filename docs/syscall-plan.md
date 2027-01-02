@@ -22,17 +22,6 @@ Completed work is intentionally omitted.
   uses the nice/priority model rather than true RT/FIFO/RR runqueues.
 - `ioprio_set`/`ioprio_get` values are stored but not acted on by an I/O
   scheduler; `ulimit` returns `-ENOSYS`.
-- Pending signals are only delivered on syscall/trap return, not from pure
-  user-mode loops.
-
-## Signals, timers and time
-
-- Exact `SIGQUEUE_MAX` and some signalfd siginfo/filter edge semantics remain
-  incomplete.
-- POSIX timers and message queues lack full `SIGEV_THREAD` semantics.
-- `adjtimex` lacks frequency/PLL/status and full NTP discipline semantics.
-- Most filesystem timestamps remain 32-bit; time64 extension coverage is
-  incomplete (`clock_nanosleep_time64` is an `-ENOSYS` fallback).
 
 ## Memory
 
@@ -97,8 +86,8 @@ Completed work is intentionally omitted.
 - AIO has no independent worker loop and handles only PREAD/PWRITE/FSYNC/
   FDSYNC/NOOP.
 - Keyring linking and full permission enforcement are minimal.
-- `io_uring` and `memfd` are absent; not every epoll/eventfd/timerfd/signalfd
-  edge case is covered.
+- `io_uring` and `memfd` are absent; not every epoll/eventfd edge case is
+  covered.
 
 ## Admin, security and miscellaneous
 

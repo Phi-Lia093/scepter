@@ -255,6 +255,16 @@
 /* ---- Linux i386 utimensat ---- */
 #define SYS_UTIMENSAT 320
 #define SYS_UTIMENSAT_TIME64 412
+#define SYS_CLOCK_SETTIME64 404
+#define SYS_CLOCK_ADJTIME64 405
+#define SYS_TIMER_GETTIME64 408
+#define SYS_TIMER_SETTIME64 409
+#define SYS_TIMERFD_GETTIME64 410
+#define SYS_TIMERFD_SETTIME64 411
+#define SYS_PSELECT6_TIME64 413
+#define SYS_PPOLL_TIME64 414
+#define SYS_FUTEX_TIME64 422
+#define SYS_SCHED_RR_GET_INTERVAL_TIME64 423
 
 /* ---- tkill / tgkill / utimes (238, 270..271) ---- */
 #define SYS_TKILL    238    /* Send a signal to a thread (tid, sig) */

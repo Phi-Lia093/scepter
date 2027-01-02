@@ -93,6 +93,7 @@ typedef struct stat {
     uint64_t ctime;   /* creation time  (seconds since epoch, 0 if unknown) */
     uint64_t atime;   /* access time                            */
     uint64_t mtime;   /* modification time                      */
+    uint32_t ctime_nsec, atime_nsec, mtime_nsec; /* sub-second parts */
     uint32_t mode;    /* permission bits (0 if not supported)   */
     uint32_t uid;     /* owner user id (0 if unsupported)       */
     uint32_t gid;     /* owner group id (0 if unsupported)      */
@@ -206,6 +207,15 @@ typedef struct fs_ops {
      * type, label and canonical UUID string when available) and return 0 on
      * a match, -1 if this filesystem is not present. */
     int (*probe)(int dev_id, int part_id, struct fs_volume_info *info);
+
+    /* Optional nanosecond-precision utime hooks; appended to preserve ABI of
+     * existing driver-ops initializers. */
+    int (*utime_ns)(void *fs_private, const char *path,
+                    uint64_t atime, uint32_t atime_nsec,
+                    uint64_t mtime, uint32_t mtime_nsec);
+    int (*futime_ns)(void *file_private,
+                     uint64_t atime, uint32_t atime_nsec,
+                     uint64_t mtime, uint32_t mtime_nsec);
 } fs_ops_t;
 
 /* Filled by fs_probe_volume() and filesystem probe callbacks. */
@@ -476,6 +486,10 @@ int fs_mknod(const char *path, uint32_t mode, uint32_t dev);
 /** Set access + modification times of a path. */
 int fs_utime(const char *path, uint64_t atime, uint64_t mtime);
 int fs_futime(int fd, uint64_t atime, uint64_t mtime);
+int fs_utime_ns(const char *path, uint64_t atime, uint32_t atime_nsec,
+                uint64_t mtime, uint32_t mtime_nsec);
+int fs_futime_ns(int fd, uint64_t atime, uint32_t atime_nsec,
+                 uint64_t mtime, uint32_t mtime_nsec);
 
 /** Change owner (uid/gid, -1 = unchanged) of a path. */
 int fs_chown(const char *path, int uid, int gid);

@@ -1,6 +1,7 @@
 /* POSIX interval timers (timer_create/settime/gettime/delete). */
 #include "kernel/posix_timer.h"
 #include "kernel/sched.h"
+#include "kernel/pidns.h"
 #include "kernel/signal.h"
 #include "timer.h"
 #include "uaccess.h"
@@ -8,17 +9,20 @@
 #include "lib/string.h"
 #include "mm/slab.h"
 #include "lib/printk.h"
+#include "linux/time.h"
 
 #define MAX_POSIX_TIMERS 64
 #define SIGEV_SIGNAL 0
 #define SIGEV_NONE   1
 #define SIGEV_THREAD 2
+#define SIGEV_THREAD_ID 4
 
 typedef struct posix_timer {
     int used;
     int id;
     uint32_t owner_tgid;
     uint32_t owner_tid;
+    uint32_t target_tid;   /* SIGEV_THREAD_ID target, 0 = owner thread group */
     int clockid;
     int notify;
     int signo;
@@ -64,9 +68,9 @@ static posix_timer_t *find_timer(int id)
     return NULL;
 }
 
-static int read_itimer_ts(void *ptr, int32_t *sec, int32_t *nsec)
+static int timer_owned(const posix_timer_t *t)
 {
-    return copy_from_user(sec, ptr, 4) < 0 || copy_from_user(nsec, (char *)ptr + 4, 4) < 0 ? -EFAULT : 0;
+    return current && t->owner_tgid == (current->tgid ? current->tgid : current->pid);
 }
 
 int sys_timer_create(int clockid, void *sigevent, void *utimerid)
@@ -78,8 +82,23 @@ int sys_timer_create(int clockid, void *sigevent, void *utimerid)
     if (sigevent && copy_from_user(ev, sigevent, sizeof(ev)) < 0) return -EFAULT;
     int notify = sigevent ? ev[2] : SIGEV_SIGNAL;
     int signo = sigevent ? ev[1] : SIGALRM;
-    if (notify != SIGEV_SIGNAL && notify != SIGEV_NONE) return -EINVAL;
-    if (notify == SIGEV_SIGNAL && (signo < 1 || signo >= NSIG)) return -EINVAL;
+    if (notify != SIGEV_SIGNAL && notify != SIGEV_NONE &&
+        notify != SIGEV_THREAD_ID) {
+        /* SIGEV_THREAD is a glibc/userspace helper-thread emulation on
+         * Linux; the kernel rejects it with EINVAL. */
+        return -EINVAL;
+    }
+    if (notify != SIGEV_NONE && (signo < 1 || signo >= NSIG))
+        return -EINVAL;
+    uint32_t target_tid = 0;
+    if (notify == SIGEV_THREAD_ID) {
+        int32_t tid = ev[3];
+        if (tid <= 0) return -EINVAL;
+        task_struct_t *tt = pidns_find_tid(current->pid_ns, (uint32_t)tid);
+        if (!tt || tt->tgid != (current->tgid ? current->tgid : current->pid))
+            return -EINVAL;
+        target_tid = tt->pid;   /* internal scheduler PID, not namespace tid */
+    }
     posix_timer_t *t = NULL;
     for (int i = 0; i < MAX_POSIX_TIMERS; i++) if (!timers[i].used) { t = &timers[i]; break; }
     if (!t) return -EAGAIN;
@@ -88,58 +107,121 @@ int sys_timer_create(int clockid, void *sigevent, void *utimerid)
     if (next_timer_id <= 0) next_timer_id = 1;
     t->owner_tgid = current->tgid ? current->tgid : current->pid;
     t->owner_tid = current->pid;
-    t->clockid = clockid; t->notify = notify; t->signo = signo; t->sigev_value = ev[0];
+    t->target_tid = target_tid;
+    t->clockid = clockid; t->notify = notify; t->signo = signo;
+    t->sigev_value = sigevent ? ev[0] : t->id;
     if (copy_to_user(utimerid, &t->id, 4) < 0) { t->used = 0; return -EFAULT; }
     return 0;
 }
 
-static int write_itimerspec(int32_t *is, int32_t *val, void *out)
+static int read_its64(void *p, struct linux_itimerspec64 *out)
 {
-    char b[16];
-    memcpy(b, is, 8); memcpy(b + 8, val, 8);
-    return copy_to_user(out, b, 16) < 0 ? -EFAULT : 0;
+    if (!p || !valid_user_pointer(p, sizeof(*out))) return -EFAULT;
+    if (copy_from_user(out, p, sizeof(*out)) < 0) return -EFAULT;
+    return 0;
 }
 
-int sys_timer_settime(int timerid, int flags, void *unew, void *uold)
+static int read_its32(void *p, struct linux_itimerspec64 *out)
 {
-    if (flags & ~0x05) return -EINVAL;
+    if (!p || !valid_user_pointer(p, 16)) return -EFAULT;
+    struct { int32_t sec, nsec; } it[2];
+    if (copy_from_user(it, p, sizeof(it)) < 0) return -EFAULT;
+    out->it_interval.tv_sec = it[0].sec;
+    out->it_interval.tv_nsec = it[0].nsec;
+    out->it_value.tv_sec = it[1].sec;
+    out->it_value.tv_nsec = it[1].nsec;
+    return 0;
+}
+
+static int write_its64(void *p, const struct linux_itimerspec64 *in)
+{
+    if (!p) return 0;
+    if (!valid_user_pointer(p, sizeof(*in))) return -EFAULT;
+    return copy_to_user(p, in, sizeof(*in)) < 0 ? -EFAULT : 0;
+}
+
+static int write_its32(void *p, const struct linux_itimerspec64 *in)
+{
+    if (!p) return 0;
+    if (!valid_user_pointer(p, 16)) return -EFAULT;
+    struct { int32_t sec, nsec; } it[2];
+    it[0].sec = in->it_interval.tv_sec < 0 ? 0 : (int32_t)in->it_interval.tv_sec;
+    it[0].nsec = (int32_t)in->it_interval.tv_nsec;
+    it[1].sec = in->it_value.tv_sec < 0 ? 0 : (int32_t)in->it_value.tv_sec;
+    it[1].nsec = (int32_t)in->it_value.tv_nsec;
+    return copy_to_user(p, it, sizeof(it)) < 0 ? -EFAULT : 0;
+}
+
+static int timer_settime_common(int timerid, int flags, void *unew, void *uold,
+                                int is64)
+{
+    if (flags & ~0x01) return -EINVAL;
     posix_timer_t *t = find_timer(timerid);
     if (!t) return -EINVAL;
-    if (t->owner_tgid != (current->tgid ? current->tgid : current->pid)) return -EPERM;
+    if (!timer_owned(t)) return -EPERM;
     if (!unew) return -EFAULT;
-    int32_t ni_s, ni_n, nv_s, nv_n;
-    if (read_itimer_ts(unew, &ni_s, &ni_n) < 0 ||
-        read_itimer_ts((char *)unew + 8, &nv_s, &nv_n) < 0)
-        return -EFAULT;
-    if (ni_s < 0 || ni_n < 0 || ni_n >= 1000000000 || nv_s < 0 || nv_n < 0 || nv_n >= 1000000000)
+    struct linux_itimerspec64 ns;
+    int r = is64 ? read_its64(unew, &ns) : read_its32(unew, &ns);
+    if (r < 0) return r;
+    if (ns.it_interval.tv_sec < 0 || ns.it_interval.tv_nsec < 0 ||
+        ns.it_interval.tv_nsec >= 1000000000LL ||
+        ns.it_value.tv_sec < 0 || ns.it_value.tv_nsec < 0 ||
+        ns.it_value.tv_nsec >= 1000000000LL)
         return -EINVAL;
+
     if (uold) {
         uint64_t now = timer_now(t);
-        int32_t oi_s = (int32_t)(t->interval / 1000000000ULL);
-        int32_t oi_n = (int32_t)(t->interval % 1000000000ULL);
         uint64_t rem = t->next > now ? t->next - now : 0;
-        int32_t ov_s = (int32_t)(rem / 1000000000ULL);
-        int32_t ov_n = (int32_t)(rem % 1000000000ULL);
-        int32_t oi[2] = { oi_s, oi_n }, ov[2] = { ov_s, ov_n };
-        if (write_itimerspec(oi, ov, uold) < 0) return -EFAULT;
+        struct linux_itimerspec64 os;
+        os.it_interval.tv_sec = (int64_t)(t->interval / 1000000000ULL);
+        os.it_interval.tv_nsec = (int64_t)(t->interval % 1000000000ULL);
+        os.it_value.tv_sec = (int64_t)(rem / 1000000000ULL);
+        os.it_value.tv_nsec = (int64_t)(rem % 1000000000ULL);
+        r = is64 ? write_its64(uold, &os) : write_its32(uold, &os);
+        if (r < 0) return r;
     }
-    t->interval = (uint64_t)ni_s * 1000000000ULL + (uint64_t)ni_n;
-    uint64_t val = (uint64_t)nv_s * 1000000000ULL + (uint64_t)nv_n;
+    t->interval = (uint64_t)ns.it_interval.tv_sec * 1000000000ULL +
+                  (uint64_t)ns.it_interval.tv_nsec;
+    uint64_t val = (uint64_t)ns.it_value.tv_sec * 1000000000ULL +
+                   (uint64_t)ns.it_value.tv_nsec;
     t->next = val ? (((flags & 0x01) ? val : timer_now(t) + val)) : 0;
     t->overrun = 0;
     return 0;
 }
 
-int sys_timer_gettime(int timerid, void *uval)
+int sys_timer_settime(int timerid, int flags, void *unew, void *uold)
+{
+    return timer_settime_common(timerid, flags, unew, uold, 0);
+}
+
+int sys_timer_settime64(int timerid, int flags, void *unew, void *uold)
+{
+    return timer_settime_common(timerid, flags, unew, uold, 1);
+}
+
+static int timer_gettime_common(int timerid, void *uval, int is64)
 {
     posix_timer_t *t = find_timer(timerid);
     if (!t) return -EINVAL;
     if (!uval) return -EFAULT;
     uint64_t now = timer_now(t);
     uint64_t rem = t->next > now ? t->next - now : 0;
-    int32_t is[2] = { (int32_t)(t->interval / 1000000000ULL), (int32_t)(t->interval % 1000000000ULL) };
-    int32_t val[2] = { (int32_t)(rem / 1000000000ULL), (int32_t)(rem % 1000000000ULL) };
-    return write_itimerspec(is, val, uval);
+    struct linux_itimerspec64 os;
+    os.it_interval.tv_sec = (int64_t)(t->interval / 1000000000ULL);
+    os.it_interval.tv_nsec = (int64_t)(t->interval % 1000000000ULL);
+    os.it_value.tv_sec = (int64_t)(rem / 1000000000ULL);
+    os.it_value.tv_nsec = (int64_t)(rem % 1000000000ULL);
+    return is64 ? write_its64(uval, &os) : write_its32(uval, &os);
+}
+
+int sys_timer_gettime(int timerid, void *uval)
+{
+    return timer_gettime_common(timerid, uval, 0);
+}
+
+int sys_timer_gettime64(int timerid, void *uval)
+{
+    return timer_gettime_common(timerid, uval, 1);
 }
 
 int sys_timer_getoverrun(int timerid)
@@ -153,9 +235,16 @@ int sys_timer_delete(int timerid)
 {
     posix_timer_t *t = find_timer(timerid);
     if (!t) return -EINVAL;
-    if (t->owner_tgid != (current->tgid ? current->tgid : current->pid)) return -EPERM;
+    if (!timer_owned(t)) return -EPERM;
     memset(t, 0, sizeof(*t));
     return 0;
+}
+
+void posix_timer_cleanup_tgid(uint32_t tgid)
+{
+    for (int i = 0; i < MAX_POSIX_TIMERS; i++)
+        if (timers[i].used && timers[i].owner_tgid == tgid)
+            memset(&timers[i], 0, sizeof(timers[i]));
 }
 
 void posix_timer_tick(void)
@@ -165,22 +254,40 @@ void posix_timer_tick(void)
         if (!t->used || !t->next) continue;
         uint64_t now = timer_now(t);
         if (now < t->next) continue;
-        if (t->notify == SIGEV_SIGNAL) {
-            struct linux_siginfo si;
-            memset(&si, 0, sizeof(si));
-            si.si_signo = t->signo; si.si_errno = 0; si.si_code = -2; /* SI_TIMER */
-            uint32_t *fx = (uint32_t *)si._sifields;
-            fx[0] = (uint32_t)t->id; fx[1] = (uint32_t)t->overrun; fx[2] = (uint32_t)t->sigev_value;
-            (void)send_signal_info(t->owner_tgid, t->signo, &si);
-        }
+
+        uint64_t missed = 0;
         if (t->interval) {
             uint64_t behind = now - t->next;
-            uint64_t missed = behind / t->interval;
+            missed = behind / t->interval;
             if (missed > 1000) missed = 1000;
             t->overrun += (int)missed;
             t->next += (missed + 1) * t->interval;
         } else {
             t->next = 0;
+        }
+
+        if (t->notify == SIGEV_SIGNAL || t->notify == SIGEV_THREAD_ID) {
+            uint32_t target = (t->notify == SIGEV_THREAD_ID && t->target_tid)
+                                  ? t->target_tid : t->owner_tgid;
+            task_struct_t *tt = find_task_by_pid(target);
+            int already_pending = tt &&
+                (tt->pending & SIG_BIT(t->signo)) != 0 &&
+                t->signo < SIGRTMIN;
+            if (already_pending) {
+                /* Standard timer signal is still pending: this expiration is
+                 * an overrun and is reported by timer_getoverrun(2). */
+                t->overrun++;
+            } else {
+                struct linux_siginfo si;
+                memset(&si, 0, sizeof(si));
+                si.si_signo = t->signo; si.si_errno = 0; si.si_code = -2; /* SI_TIMER */
+                uint32_t *fx = (uint32_t *)si._sifields;
+                fx[0] = (uint32_t)t->id;
+                fx[1] = (uint32_t)t->overrun;
+                fx[2] = (uint32_t)t->sigev_value;
+                /* For SIGEV_SIGNAL, signal the thread group leader. */
+                (void)send_signal_info(target, t->signo, &si);
+            }
         }
     }
 }

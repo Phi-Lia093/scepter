@@ -34,7 +34,7 @@ typedef struct vmsg { struct vmsg *next; long type; size_t len; unsigned char *d
 typedef struct vmsgq { int used, key, id; uint32_t ipc_ns; vmsg_t *head; int cbytes, qbytes; uint32_t uid,gid,cuid,cgid,mode,cpid,lspid,lrpid,stime,rtime,ctime; } vmsgq_t;
 static vmsgq_t vqs[MAXVQ];
 static int next_id = 1;
-static uint32_t sysv_now(void){ return rtc_get_real_boot_unix_time() + (uint32_t)(clock_monotonic_ns()/1000000000ULL); }
+static uint32_t sysv_now(void){ return clock_realtime_sec(); }
 static vmsgq_t *find_vq(int id) { uint32_t ns=ipc_ns_id(); for (int i=0;i<MAXVQ;i++) if (vqs[i].used && vqs[i].id==id && vqs[i].ipc_ns==ns) return &vqs[i]; return NULL; }
 static vmsgq_t *find_vq_key(int key) { uint32_t ns=ipc_ns_id(); for (int i=0;i<MAXVQ;i++) if (vqs[i].used && vqs[i].key==key && vqs[i].ipc_ns==ns) return &vqs[i]; return NULL; }
 static vmsgq_t *new_vq(int key) {
@@ -70,7 +70,7 @@ int sys_msgsnd(int id, const void *msgp, size_t msgsz, int flag) {
     if (msgsz > (size_t)q->qbytes) return -EINVAL;
     while (q->cbytes + (int)msgsz > q->qbytes) {
         if (flag & IPC_NOWAIT) return -EAGAIN;
-        if (current->pending) return -EINTR;
+        if (signal_pending_deliverable(current)) return -EINTR;
         sleep_on(&select_wq);
     }
     vmsg_t *m=(vmsg_t*)kalloc(sizeof(*m)); if (!m) return -ENOMEM;
@@ -274,7 +274,7 @@ static vshm_t *find_shm_any(int id){ for(int i=0;i<SHM_MAX_SEGS;i++) if(shms[i].
 static vshm_t *find_shm(int id){ uint32_t ns=ipc_ns_id(); for(int i=0;i<SHM_MAX_SEGS;i++) if(shms[i].used&&shms[i].id==id&&shms[i].ipc_ns==ns)return &shms[i]; return NULL; }
 static vshm_t *find_shm_key(int key){ uint32_t ns=ipc_ns_id(); for(int i=0;i<SHM_MAX_SEGS;i++) if(shms[i].used&&shms[i].key==key&&shms[i].ipc_ns==ns)return &shms[i]; return NULL; }
 static void shm_free_seg(vshm_t *s){ if(!s)return; for(int i=0;i<SHM_MAX_PAGES;i++) if(s->pages[i]){ page_free_phys(s->pages[i]); s->pages[i]=0; } memset(s,0,sizeof(*s)); }
-static uint32_t shm_now(void){ return rtc_get_real_boot_unix_time() + (uint32_t)(clock_monotonic_ns()/1000000000ULL); }
+static uint32_t shm_now(void){ return clock_realtime_sec(); }
 int sys_shmget(int key, size_t size, int flag){
     if(key != IPC_PRIVATE){
         vshm_t *q=find_shm_key(key);

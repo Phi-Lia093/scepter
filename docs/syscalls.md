@@ -23,8 +23,8 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
   453, `SYS_KALLSYMS` 454) were removed; `/proc/kallsyms` is the only symbol
   lookup interface.  Unknown numbers are logged as
   `[SYSCALL] Unknown syscall number` and return `-ENOSYS`.
-- `SYS_CLOCK_NANOSLEEP_TIME64` is the one defined number that deliberately
-  returns `-ENOSYS`; musl falls back to the 32-bit clock-nanosleep call.
+- All defined time64 syscall numbers have effective handlers (including the
+  clock/POSIX-timer/timerfd/signal-wait/select/poll/futex/sched_rr set).
 - All handlers live in `kernel/syscall.c` (plus the process/signal helpers in
   `kernel/process.c` and `kernel/signal.c`).  Linux i386 `struct` formatting
   (stat64/statx/statfs64) is done by small static helpers in `syscall.c`.
@@ -96,10 +96,22 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
   bind mounts. `umount2` maps to `umount` and ignores its flags; mount
   propagation and recursive bind remain incomplete.
 - **Time:** `time`, `gettimeofday`, `settimeofday` (root-only),
-  `clock_gettime`/`clock_getres`, `clock_nanosleep` (REALTIME/MONOTONIC;
-  `TIMER_ABSTIME` is handled), `nanosleep`, `utime`/`utimes`/`utimensat`, and
-  the listed time64 variants exist. `setitimer`/`getitimer` support
-  `ITIMER_REAL`, `ITIMER_VIRTUAL` and `ITIMER_PROF`.
+  `clock_gettime`/`clock_getres`/`clock_settime`, `clock_nanosleep`
+  (REALTIME/MONOTONIC; `TIMER_ABSTIME` is handled), `nanosleep`,
+  `utime`/`utimes`/`utimensat`, `adjtimex`/`clock_adjtime`, POSIX timers
+  (`timer_create`/`settime`/`gettime`/`getoverrun`/`delete`) and
+  `timerfd_create`/`settime`/`gettime` exist.  Their time64 variants
+  (`clock_gettime64`, `clock_settime64`, `clock_adjtime64`,
+  `clock_getres_time64`, `clock_nanosleep_time64`, `timer_gettime64`,
+  `timer_settime64`, `timerfd_gettime64`, `timerfd_settime64`,
+  `utimensat_time64`, `rt_sigtimedwait_time64`, `pselect6_time64`,
+  `ppoll_time64`, `futex_time64`, `sched_rr_get_interval_time64`) use the
+  Linux i386 time64 layouts.  `adjtimex`/`clock_adjtime`/`clock_adjtime64` provide status, frequency,
+  maxerror/esterror, time constant, TAI and tick fields plus offset stepping
+  and frequency slewing; POSIX timers implement SIGEV_NONE/SIGEV_SIGNAL/
+  SIGEV_THREAD_ID (plain SIGEV_THREAD is userspace-emulated; kernel EINVAL as
+  Linux). `setitimer`/`getitimer` support `ITIMER_REAL`, `ITIMER_VIRTUAL` and
+  `ITIMER_PROF`.
 - **Memory:** `brk`, `mmap2` (page-granular offset), `munmap` and `mprotect`
   operate on the VMA layer. `mlock` faults and marks the range resident,
   `munlock` clears the lock, `mlockall` supports `MCL_CURRENT`/`MCL_FUTURE`
@@ -122,10 +134,11 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
   `reboot` requires CAP_SYS_ADMIN, validates Linux reboot magic values, powers off via
   the QEMU ACPI port or resets through the keyboard controller; other commands
   fall through to a halt loop.
-- **File offset and time width:** the user ABI is 32-bit. `llseek` and the
-  time64 syscall variants provide 64-bit values where listed; most filesystem
-  timestamps remain 32-bit. Filesystem support determines whether a given
-  metadata call succeeds.
+- **File offset and time width:** the legacy user ABI is 32-bit; `llseek`
+  and the time64 variants provide 64-bit values. `statx` and tmpfs carry
+  64-bit seconds and nanosecond timestamps; on-disk ext2/minix/FAT timestamp
+  fields retain the Linux 2.6.32 formats. Filesystem support determines
+  whether a given metadata call succeeds.
 
 ## Unsupported interfaces
 
@@ -351,10 +364,20 @@ shown without the `SYS_` prefix.
 | 375 | `MEMBARRIER` | `sys_membarrier` |
 | 383 | `STATX` | `sys_statx` |
 | 403 | `CLOCK_GETTIME64` | `sys_clock_gettime64` |
+| 404 | `CLOCK_SETTIME64` | `sys_clock_settime64` |
+| 405 | `CLOCK_ADJTIME64` | `sys_clock_adjtime64` |
 | 406 | `CLOCK_GETRES_TIME64` | `sys_clock_getres_time64` |
-| 407 | `CLOCK_NANOSLEEP_TIME64` | `ENOSYS (unsupported)` |
+| 407 | `CLOCK_NANOSLEEP_TIME64` | `sys_clock_nanosleep_time64` |
+| 408 | `TIMER_GETTIME64` | `sys_timer_gettime64` |
+| 409 | `TIMER_SETTIME64` | `sys_timer_settime64` |
+| 410 | `TIMERFD_GETTIME64` | `sys_timerfd_gettime64` |
+| 411 | `TIMERFD_SETTIME64` | `sys_timerfd_settime64` |
 | 412 | `UTIMENSAT_TIME64` | `sys_utimensat_time64` |
+| 413 | `PSELECT6_TIME64` | `sys_pselect6_time64` |
+| 414 | `PPOLL_TIME64` | `sys_ppoll_time64` |
 | 421 | `RT_SIGTIMEDWAIT_TIME64` | `sys_rt_sigtimedwait_time64` |
+| 422 | `FUTEX_TIME64` | `sys_futex_time64` |
+| 423 | `SCHED_RR_GET_INTERVAL_TIME64` | `sys_sched_rr_get_interval_time64` |
 | 436 | `CLOSE_RANGE` | `sys_close_range` |
 
 

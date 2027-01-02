@@ -29,8 +29,10 @@ int sys_epoll_pwait(int epfd, void *events, int maxevents, int timeout,
 int sys_timerfd_create(int clockid, int flags);
 int sys_timerfd_settime(int fd, int flags, void *new_value, void *old_value);
 int sys_timerfd_gettime(int fd, void *value);
+int sys_timerfd_settime64(int fd, int flags, void *new_value, void *old_value);
+int sys_timerfd_gettime64(int fd, void *value);
 int sys_signalfd(int fd, void *mask, size_t sigsetsize);
-int sys_signalfd4(int fd, void *mask, int flags, size_t sigsetsize);
+int sys_signalfd4(int fd, void *mask, size_t sigsetsize, int flags);
 int sys_perf_event_open_legacy(void *attr, int pid, int cpu, int group_fd, unsigned long flags);
 
 #endif

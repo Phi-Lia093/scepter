@@ -136,9 +136,11 @@ rejected with `-EINVAL`; `exit_signal` is not separately stored.  Without
   target thread.
 - `getpid()` returns `tgid`; `gettid()` returns `pid`.  `kill(0,...)` and
   process-group kill iterate all tasks as before.
-- `rt_sigqueueinfo`178 and queued real-time siginfo delivery are implemented;
-  exact SIGQUEUE_MAX/signalfd filter edge details and delivery from pure
-  user-mode loops remain incomplete.
+- `rt_sigqueueinfo`178, queued real-time siginfo delivery and signalfd
+  siginfo/filter handling (including the Linux signalfd4 argument order) are
+  implemented; the per-real-UID SIGQUEUE_MAX/RLIMIT_SIGPENDING limit is
+  enforced.  Pending signals are delivered on syscall, exception and IRQ
+  return to user mode, including pure user-mode loops.
 
 ## 7. Syscall summary
 

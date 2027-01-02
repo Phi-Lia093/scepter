@@ -42,6 +42,9 @@
 #define SIGSYS    31
 
 #define NSIG 65
+/* Default RLIMIT_SIGPENDING and per-real-UID queued-signal budget. */
+#define SIGQUEUE_MAX 32
+#define SIGEV_THREAD_ID 4
 #define SIGRTMIN 32
 #define SIGRTMAX 64
 #define SIG_BIT(sig) (1ULL << ((sig) - 1))
@@ -142,6 +145,8 @@ int sys_nice(int inc);
  * @param regs Interrupt/syscall register frame (eip/esp/eflags/eax slots)
  */
 void do_signal(registers_t *regs);
+int signal_pending_deliverable(struct task_struct *task);
+void signal_queue_flush(struct task_struct *task);
 
 /**
  * send_signal - Set the pending bit on a task (no delivery here).

@@ -187,7 +187,7 @@ int sys_mq_timedreceive(int mqd, char *umsg, size_t len, unsigned *uprio, void *
     if ((h->flags & O_ACCMODE) == O_WRONLY) return -EBADF;
     while (!h->q->head) {
         if (h->flags & O_NONBLOCK) return -EAGAIN;
-        if (current->pending) return -EINTR;
+        if (signal_pending_deliverable(current)) return -EINTR;
         sleep_on(&select_wq);
     }
     mq_msg_t *m = h->q->head;

@@ -10,6 +10,7 @@
 #include "fs/fs.h"
 #include "errno.h"
 #include "kernel/sched.h"
+#include "timer.h"
 #include "mm/slab.h"
 #include "lib/list.h"
 #include "lib/string.h"
@@ -28,6 +29,8 @@ typedef struct tmpfs_node {
     uint32_t   size;        /* file size in bytes */
     uint64_t   atime;       /* access time                        */
     uint64_t   mtime;       /* seconds since boot (approx) */
+    uint32_t   atime_nsec;
+    uint32_t   mtime_nsec;
     uint8_t   *data;        /* regular file contents */
     uint32_t   capacity;    /* allocated bytes for data */
     uint32_t   mode;        /* permission bits incl setuid/setgid/sticky */
@@ -219,6 +222,11 @@ static tmpfs_node_t *lookup_parent(tmpfs_node_t *root, const char *path,
  * fs_ops callbacks
  * ============================================================================ */
 
+static uint64_t now_ns(void)
+{
+    return clock_realtime_ns();
+}
+
 static uint32_t now_secs(void)
 {
     extern uint32_t timer_get_ticks(void);
@@ -277,7 +285,7 @@ static int tmpfs_open(void *fs_private, const char *path, int flags,
         n->uid    = current->fsuid;
         n->gid    = current->fsgid;
         n->parent = parent;
-        n->mtime  = now_secs();
+        n->mtime = now_secs(); n->mtime_nsec = (uint32_t)(now_ns() % 1000000000ULL);
         list_add_tail(&n->list, &parent->children);
     }
     if (!n) return -1;
@@ -344,7 +352,7 @@ static int tmpfs_write(void *file_private, const void *buf, size_t count)
     f->offset += (int64_t)count;
     if ((uint64_t)f->offset > n->size)
         n->size = (uint32_t)f->offset;
-    n->mtime = now_secs();
+    n->mtime = now_secs(); n->mtime_nsec = (uint32_t)(now_ns() % 1000000000ULL);
     return (int)count;
 }
 
@@ -387,7 +395,7 @@ static int tmpfs_truncate(void *file_private, uint32_t length)
         memset(n->data + n->size, 0, length - n->size);
     }
     n->size = length;
-    n->mtime = now_secs();
+    n->mtime = now_secs(); n->mtime_nsec = (uint32_t)(now_ns() % 1000000000ULL);
     return 0;
 }
 
@@ -431,7 +439,7 @@ static int tmpfs_mkdir(void *fs_private, const char *path, uint32_t mode)
     n->uid    = current->fsuid;
     n->gid    = current->fsgid;
     n->parent = parent;
-    n->mtime  = now_secs();
+    n->mtime = now_secs(); n->mtime_nsec = (uint32_t)(now_ns() % 1000000000ULL);
     list_add_tail(&n->list, &parent->children);
     return 0;
 }
@@ -497,6 +505,8 @@ static void node_stat(tmpfs_node_t *n, stat_t *st)
     st->ctime = n->mtime;
     st->atime = n->atime;
     st->mtime = n->mtime;
+    st->atime_nsec = n->atime_nsec;
+    st->mtime_nsec = n->mtime_nsec;
     st->mode  = n->mode;
     st->uid   = n->uid;
     st->gid   = n->gid;
@@ -590,6 +600,29 @@ static int tmpfs_futime(void *file_private, uint64_t atime, uint64_t mtime)
     return 0;
 }
 
+static int tmpfs_utime_ns(void *fs_private, const char *path,
+                          uint64_t atime, uint32_t atime_nsec,
+                          uint64_t mtime, uint32_t mtime_nsec)
+{
+    tmpfs_node_t *root = (tmpfs_node_t *)fs_private;
+    tmpfs_node_t *n = lookup(root, path);
+    if (!n) return -1;
+    n->atime = atime; n->atime_nsec = atime_nsec;
+    n->mtime = mtime; n->mtime_nsec = mtime_nsec;
+    return 0;
+}
+
+static int tmpfs_futime_ns(void *file_private,
+                           uint64_t atime, uint32_t atime_nsec,
+                           uint64_t mtime, uint32_t mtime_nsec)
+{
+    tmpfs_file_t *f = (tmpfs_file_t *)file_private;
+    if (!f || !f->node) return -1;
+    f->node->atime = atime; f->node->atime_nsec = atime_nsec;
+    f->node->mtime = mtime; f->node->mtime_nsec = mtime_nsec;
+    return 0;
+}
+
 static int tmpfs_ioctl(void *file_private, uint32_t cmd, uint32_t arg)
 {
     (void)file_private; (void)cmd; (void)arg;
@@ -630,8 +663,8 @@ static int tmpfs_symlink(void *fs_private, const char *target,
     n->capacity = (uint32_t)len + 1;
     n->mode = 0777;
     n->parent = parent;
-    n->mtime = now_secs();
-    n->atime = n->mtime;
+    n->mtime = now_secs(); n->mtime_nsec = (uint32_t)(now_ns() % 1000000000ULL);
+    n->atime = n->mtime; n->atime_nsec = n->mtime_nsec;
     list_add_tail(&n->list, &parent->children);
     return 0;
 }
@@ -676,6 +709,8 @@ fs_ops_t tmpfs_ops = {
     .readlink = tmpfs_readlink,
     .utime    = tmpfs_utime,
     .futime   = tmpfs_futime,
+    .utime_ns = tmpfs_utime_ns,
+    .futime_ns = tmpfs_futime_ns,
     .poll     = tmpfs_poll,
 };
 
@@ -742,8 +777,8 @@ int ramfs_add_file(void *fs_private, const char *path, const void *data,
         memcpy(n->data, data, size);
     }
     n->size = (uint32_t)size;
-    n->mtime = now_secs();
-    n->atime = n->mtime;
+    n->mtime = now_secs(); n->mtime_nsec = (uint32_t)(now_ns() % 1000000000ULL);
+    n->atime = n->mtime; n->atime_nsec = n->mtime_nsec;
     n->mode = mode & 07777;
     n->uid = 0;
     n->gid = 0;
@@ -775,8 +810,8 @@ int ramfs_add_symlink(void *fs_private, const char *path,
     n->size = (uint32_t)size;
     n->capacity = (uint32_t)size + 1;
     n->mode = 0777;
-    n->mtime = now_secs();
-    n->atime = n->mtime;
+    n->mtime = now_secs(); n->mtime_nsec = (uint32_t)(now_ns() % 1000000000ULL);
+    n->atime = n->mtime; n->atime_nsec = n->mtime_nsec;
     return 0;
 }
 

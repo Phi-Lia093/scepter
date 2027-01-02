@@ -211,6 +211,8 @@ int sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void *info);
 void robust_list_walk(struct task_struct *task);
 
 int sys_futex_waitv(void *waiters, uint32_t nr, uint32_t flags, void *timeout, uint32_t clockid);
+int sys_futex_time64(uint32_t *uaddr, int op, uint32_t val, void *timeout,
+                     uint32_t *uaddr2, uint32_t val3);
 int sys_rseq(void *rseq, uint32_t len, int flags, uint32_t sig);
 
 int sys_clone3(registers_t *regs, void *uargs, uint32_t size);

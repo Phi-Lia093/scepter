@@ -3,6 +3,7 @@
 #include "kernel/posix_mq.h"
 #include "kernel/inotify.h"
 #include "kernel/sched.h"
+#include "linux/time.h"
 #include "fs/fs.h"
 #include "uaccess.h"
 #include "errno.h"
@@ -107,7 +108,7 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
         for (;;) {
             if (e->count > 0) break;
             if (nonblock) return -EAGAIN;
-            if (current->pending) return -EINTR;
+            if (signal_pending_deliverable(current)) return -EINTR;
             sleep_on(&e->wq);
         }
         uint64_t v = (e->flags & EFD_SEMAPHORE) ? 1 : e->count;
@@ -154,27 +155,47 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
                 sf.ssi_errno = (uint32_t)si.si_errno;
                 sf.ssi_code = (uint32_t)si.si_code;
                 const uint32_t *fx = (const uint32_t *)si._sifields;
-                /* The first three union words are RT pid/uid/sigval for
-                 * SI_QUEUE/SI_TIMER/SI_MESGQ and pid/uid for SI_USER/SI_TKILL. */
-                sf.ssi_pid = fx[0]; sf.ssi_uid = fx[1];
-                if (si.si_code == -1 || si.si_code == -2 || si.si_code == -3) {
+                switch (si.si_code) {
+                case -1: /* SI_QUEUE: pid, uid, sigval */
+                    sf.ssi_pid = fx[0]; sf.ssi_uid = fx[1];
                     sf.ssi_int = (int32_t)fx[2];
                     sf.ssi_ptr = (uint32_t)fx[2];
-                }
-                if (si.si_code == -2) { /* SI_TIMER: fx[0]=tid, fx[1]=overrun */
+                    break;
+                case -2: /* SI_TIMER: tid, overrun, sigval */
                     sf.ssi_tid = fx[0];
                     sf.ssi_overrun = fx[1];
-                }
-                if (si.si_code >= 1 && si.si_code <= 6) { /* SI_CHLD */
-                    sf.ssi_status = (int32_t)fx[2];
-                    sf.ssi_utime = (uint64_t)fx[3];
-                    sf.ssi_stime = (uint64_t)fx[4];
+                    sf.ssi_int = (int32_t)fx[2];
+                    sf.ssi_ptr = (uint32_t)fx[2];
+                    break;
+                case -3: /* SI_MESGQ: pid, uid, sigval */
+                case -4: /* SI_ASYNCIO */
+                    sf.ssi_pid = fx[0]; sf.ssi_uid = fx[1];
+                    sf.ssi_int = (int32_t)fx[2];
+                    sf.ssi_ptr = (uint32_t)fx[2];
+                    break;
+                case -5: /* SI_SIGIO: band, fd */
+                    sf.ssi_band = fx[0];
+                    sf.ssi_fd = fx[1];
+                    break;
+                case -6: /* SI_TKILL */
+                case -7: /* SI_DETHREAD */
+                case 0:  /* SI_USER */
+                    sf.ssi_pid = fx[0]; sf.ssi_uid = fx[1];
+                    break;
+                default:
+                    if (si.si_code >= 1 && si.si_code <= 6) { /* SI_CHLD */
+                        sf.ssi_pid = fx[0]; sf.ssi_uid = fx[1];
+                        sf.ssi_status = (int32_t)fx[2];
+                        sf.ssi_utime = (uint64_t)fx[3];
+                        sf.ssi_stime = (uint64_t)fx[4];
+                    }
+                    break;
                 }
                 memcpy(buf, &sf, sizeof(sf));
                 return 128;
             }
             if (nonblock) return -EAGAIN;
-            if (current->pending) return -EINTR;
+            if (signal_pending_deliverable(current)) return -EINTR;
             sleep_on(&current->wait);
         }
     }
@@ -184,8 +205,8 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
         for (;;) {
             if (t->next && event_now_ns(t->clockid) >= t->next) break;
             if (nonblock) return -EAGAIN;
-            if (current->pending) return -EINTR;
-            sleep_on(&t->wq);
+            if (signal_pending_deliverable(current)) return -EINTR;
+            sleep_on(&timer_wq);
         }
         uint64_t now = event_now_ns(t->clockid), ticks = 1;
         if (t->interval) ticks = 1 + (now - t->next) / t->interval;
@@ -200,7 +221,7 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
             int r = inotify_read_obj(obj, buf, count);
             if (r != -EAGAIN) return r;
             if (nonblock) return -EAGAIN;
-            if (current->pending) return -EINTR;
+            if (signal_pending_deliverable(current)) return -EINTR;
             sleep_on(&select_wq);
         }
     }
@@ -219,7 +240,7 @@ int event_write(void *obj, int type, const void *buf, size_t count, int nonblock
         if (nonblock) return -EAGAIN;
         for (;;) {
             if (e->count <= U64MAX - v - 1) break;
-            if (current->pending) return -EINTR;
+            if (signal_pending_deliverable(current)) return -EINTR;
             sleep_on(&e->wq);
         }
     }
@@ -376,7 +397,7 @@ int sys_epoll_wait(int epfd, void *uevents, int maxevents, int timeout)
         if (n) return n;
         if (timeout == 0) return 0;
         if (timeout > 0 && clock_monotonic_ns() >= deadline) return 0;
-        if (current->pending) return -EINTR;
+        if (signal_pending_deliverable(current)) return -EINTR;
         sleep_on(&select_wq);
     }
 }
@@ -413,52 +434,116 @@ static int timerfd_clear_get(int fd, timerfd_obj_t **out)
     return 0;
 }
 
-int sys_timerfd_settime(int fd, int flags, void *unew, void *uold)
+static int timerfd_read_its(void *unew, struct linux_itimerspec64 *out, int is64)
+{
+    if (!unew) return -EFAULT;
+    if (is64) {
+        if (!valid_user_pointer(unew, sizeof(*out))) return -EFAULT;
+        if (copy_from_user(out, unew, sizeof(*out)) < 0) return -EFAULT;
+    } else {
+        if (!valid_user_pointer(unew, 16)) return -EFAULT;
+        struct { int32_t sec, nsec; } it[2];
+        if (copy_from_user(it, unew, sizeof(it)) < 0) return -EFAULT;
+        out->it_interval.tv_sec = it[0].sec;
+        out->it_interval.tv_nsec = it[0].nsec;
+        out->it_value.tv_sec = it[1].sec;
+        out->it_value.tv_nsec = it[1].nsec;
+    }
+    return 0;
+}
+
+static int timerfd_write_its(void *uold,
+                             const struct linux_itimerspec64 *in, int is64)
+{
+    if (!uold) return 0;
+    if (is64) {
+        if (!valid_user_pointer(uold, sizeof(*in))) return -EFAULT;
+        return copy_to_user(uold, in, sizeof(*in)) < 0 ? -EFAULT : 0;
+    }
+    if (!valid_user_pointer(uold, 16)) return -EFAULT;
+    struct { int32_t sec, nsec; } it[2];
+    it[0].sec = (int32_t)in->it_interval.tv_sec;
+    it[0].nsec = (int32_t)in->it_interval.tv_nsec;
+    it[1].sec = (int32_t)in->it_value.tv_sec;
+    it[1].nsec = (int32_t)in->it_value.tv_nsec;
+    return copy_to_user(uold, it, sizeof(it)) < 0 ? -EFAULT : 0;
+}
+
+static int timerfd_settime_common(int fd, int flags, void *unew, void *uold,
+                                  int is64)
 {
     timerfd_obj_t *t;
     if (flags & ~0x03) return -EINVAL;
     int r = timerfd_clear_get(fd, &t);
     if (r < 0) return r;
     if (!unew) return -EFAULT;
-    struct { int32_t sec, nsec; } it_interval, it_value, old_it, old_val;
-    if (copy_from_user(&it_interval, unew, 8) < 0) return -EFAULT;
-    if (copy_from_user(&it_value, (char *)unew + 8, 8) < 0) return -EFAULT;
-    uint64_t now = event_now_ns(t->clockid);
-    old_val.sec = t->next ? (int32_t)((t->next > now ? t->next - now : 0) / 1000000000ULL) : 0;
-    old_val.nsec = t->next ? (int32_t)((t->next > now ? t->next - now : 0) % 1000000000ULL) : 0;
-    old_it.sec = (int32_t)(t->interval / 1000000000ULL);
-    old_it.nsec = (int32_t)(t->interval % 1000000000ULL);
-    if (it_interval.sec < 0 || it_interval.nsec < 0 || it_interval.nsec >= 1000000000 ||
-        it_value.sec < 0 || it_value.nsec < 0 || it_value.nsec >= 1000000000)
+    struct linux_itimerspec64 ns;
+    r = timerfd_read_its(unew, &ns, is64);
+    if (r < 0) return r;
+    if (ns.it_interval.tv_sec < 0 || ns.it_interval.tv_nsec < 0 ||
+        ns.it_interval.tv_nsec >= 1000000000LL ||
+        ns.it_value.tv_sec < 0 || ns.it_value.tv_nsec < 0 ||
+        ns.it_value.tv_nsec >= 1000000000LL)
         return -EINVAL;
-    uint64_t iv = (uint64_t)it_interval.sec * 1000000000ULL + it_interval.nsec;
-    uint64_t vv = (uint64_t)it_value.sec * 1000000000ULL + it_value.nsec;
+    uint64_t now = event_now_ns(t->clockid);
+    struct linux_itimerspec64 os;
+    memset(&os, 0, sizeof(os));
+    os.it_interval.tv_sec = (int64_t)(t->interval / 1000000000ULL);
+    os.it_interval.tv_nsec = (int64_t)(t->interval % 1000000000ULL);
+    if (t->next) {
+        uint64_t rem = t->next > now ? t->next - now : 0;
+        os.it_value.tv_sec = (int64_t)(rem / 1000000000ULL);
+        os.it_value.tv_nsec = (int64_t)(rem % 1000000000ULL);
+    }
+    uint64_t iv = (uint64_t)ns.it_interval.tv_sec * 1000000000ULL +
+                  (uint64_t)ns.it_interval.tv_nsec;
+    uint64_t vv = (uint64_t)ns.it_value.tv_sec * 1000000000ULL +
+                  (uint64_t)ns.it_value.tv_nsec;
+    if (uold) {
+        r = timerfd_write_its(uold, &os, is64);
+        if (r < 0) return r;
+    }
     t->interval = iv;
     t->next = vv ? (((flags & 0x01) ? vv : now + vv)) : 0;
-    if (uold) {
-        char ob[16];
-        memcpy(ob, &old_it, 8); memcpy(ob + 8, &old_val, 8);
-        if (copy_to_user(uold, ob, 16) < 0) return -EFAULT;
-    }
+    wake_up(&timer_wq);
+    wake_up(&select_wq);
     return 0;
 }
 
-int sys_timerfd_gettime(int fd, void *uval)
+int sys_timerfd_settime(int fd, int flags, void *unew, void *uold)
+{
+    return timerfd_settime_common(fd, flags, unew, uold, 0);
+}
+
+int sys_timerfd_settime64(int fd, int flags, void *unew, void *uold)
+{
+    return timerfd_settime_common(fd, flags, unew, uold, 1);
+}
+
+static int timerfd_gettime_common(int fd, void *uval, int is64)
 {
     timerfd_obj_t *t;
     int r = timerfd_clear_get(fd, &t);
     if (r < 0) return r;
     if (!uval) return -EFAULT;
-    struct { int32_t sec, nsec; } it, val;
     uint64_t now = event_now_ns(t->clockid);
     uint64_t rem = t->next > now ? t->next - now : 0;
-    it.sec = (int32_t)(t->interval / 1000000000ULL);
-    it.nsec = (int32_t)(t->interval % 1000000000ULL);
-    val.sec = (int32_t)(rem / 1000000000ULL);
-    val.nsec = (int32_t)(rem % 1000000000ULL);
-    char ob[16]; memcpy(ob, &it, 8); memcpy(ob + 8, &val, 8);
-    if (copy_to_user(uval, ob, 16) < 0) return -EFAULT;
-    return 0;
+    struct linux_itimerspec64 os;
+    os.it_interval.tv_sec = (int64_t)(t->interval / 1000000000ULL);
+    os.it_interval.tv_nsec = (int64_t)(t->interval % 1000000000ULL);
+    os.it_value.tv_sec = (int64_t)(rem / 1000000000ULL);
+    os.it_value.tv_nsec = (int64_t)(rem % 1000000000ULL);
+    return timerfd_write_its(uval, &os, is64);
+}
+
+int sys_timerfd_gettime(int fd, void *uval)
+{
+    return timerfd_gettime_common(fd, uval, 0);
+}
+
+int sys_timerfd_gettime64(int fd, void *uval)
+{
+    return timerfd_gettime_common(fd, uval, 1);
 }
 
 
@@ -468,7 +553,7 @@ static uint64_t signalfd_kernel_mask(uint64_t m)
     return m & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 }
 
-int sys_signalfd4(int fd, void *umask, int flags, size_t sigsetsize)
+int sys_signalfd4(int fd, void *umask, size_t sigsetsize, int flags)
 {
     if (sigsetsize != 8) return -EINVAL;
     if (!umask || !valid_user_pointer(umask, 8)) return -EFAULT;
@@ -495,7 +580,7 @@ int sys_signalfd4(int fd, void *umask, int flags, size_t sigsetsize)
 
 int sys_signalfd(int fd, void *umask, size_t sigsetsize)
 {
-    return sys_signalfd4(fd, umask, 0, sigsetsize);
+    return sys_signalfd4(fd, umask, sigsetsize, 0);
 }
 
 int sys_perf_event_open_legacy(void *attr, int pid, int cpu, int group_fd, unsigned long flags)

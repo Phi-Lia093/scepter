@@ -406,6 +406,8 @@ task_struct_t *alloc_task(void)
     task->rlimit_max[RLIMIT_NPROC]  = RLIM_DEFAULT_NPROC;
     task->rlimit_cur[RLIMIT_MEMLOCK] = 0;
     task->rlimit_max[RLIMIT_MEMLOCK] = 0;
+    task->rlimit_cur[RLIMIT_SIGPENDING] = SIGQUEUE_MAX;
+    task->rlimit_max[RLIMIT_SIGPENDING] = SIGQUEUE_MAX;
     
     /* Initialize lists and the private fd table. */
     INIT_LIST_HEAD(&task->task_list);
@@ -584,6 +586,10 @@ void timer_tick(int in_user)
         extern void gfxcon_cursor_tick(void);
         gfxcon_cursor_tick();
     }
+
+    /* Futex waiters sleep on their own queue; wake them each tick so
+     * timed waits can observe expiry and signals promptly. */
+    { extern void futex_wake_all(void); futex_wake_all(); }
 
     /* ITIMER_REAL: counts for every task, every tick. */
     list_for_each(pos, &task_list) {

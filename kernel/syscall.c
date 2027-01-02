@@ -20,6 +20,7 @@
 #include "kernel/kmsg.h"
 #include "kernel/event.h"
 #include "kernel/posix_timer.h"
+#include "kernel/timex.h"
 #include "kernel/posix_mq.h"
 #include "kernel/sysvipc.h"
 #include "kernel/aio.h"
@@ -124,6 +125,9 @@ static void fill_statx(struct linux_statx *dst, const stat_t *src)
     dst->stx_atime.tv_sec = src->atime;
     dst->stx_mtime.tv_sec = src->mtime;
     dst->stx_ctime.tv_sec = src->ctime;
+    dst->stx_atime.tv_nsec = src->atime_nsec;
+    dst->stx_mtime.tv_nsec = src->mtime_nsec;
+    dst->stx_ctime.tv_nsec = src->ctime_nsec;
 }
 
 static void fill_statfs64(struct linux_statfs64 *dst, const fs_statfs_t *src)
@@ -1237,7 +1241,7 @@ static int do_poll(struct pollfd *fds, int nfds, int timeout)
             return 0;
         if (deadline && (int32_t)(timer_get_ticks() - deadline) >= 0)
             return 0;
-        if (current->pending)
+        if (signal_pending_deliverable(current))
             return -EINTR;
 
         sleep_on(&select_wq);
@@ -1958,8 +1962,11 @@ static int utimensat_common(int dirfd, const char *user_path, void *user_times,
                             int flags, int times64)
 {
     char path[MAX_PATH_LEN];
-    uint64_t now = (uint64_t)clock_realtime_sec();
+    uint64_t now_ns = clock_realtime_ns();
+    uint64_t now = now_ns / 1000000000ULL;
+    uint32_t now_nsec = (uint32_t)(now_ns % 1000000000ULL);
     uint64_t atime, mtime;
+    uint32_t atime_nsec = 0, mtime_nsec = 0;
     stat_t old;
     open_file_t *f = NULL;
     int use_fd = (user_path == NULL);
@@ -2006,28 +2013,34 @@ static int utimensat_common(int dirfd, const char *user_path, void *user_times,
             sec[0] = ts[0].tv_sec;   nsec[0] = ts[0].tv_nsec;
             sec[1] = ts[1].tv_sec;   nsec[1] = ts[1].tv_nsec;
         }
-        if (nsec[0] == LINUX_UTIME_NOW)
-            atime = now;
-        else if (nsec[0] == LINUX_UTIME_OMIT)
-            atime = old.atime;
-        else
-            atime = (uint64_t)sec[0];
-        if (nsec[1] == LINUX_UTIME_NOW)
-            mtime = now;
-        else if (nsec[1] == LINUX_UTIME_OMIT)
-            mtime = old.mtime;
-        else
-            mtime = (uint64_t)sec[1];
+        if (nsec[0] == LINUX_UTIME_NOW) {
+            atime = now; atime_nsec = now_nsec;
+        } else if (nsec[0] == LINUX_UTIME_OMIT) {
+            atime = old.atime; atime_nsec = old.atime_nsec;
+        } else {
+            if (nsec[0] < 0 || nsec[0] >= 1000000000LL) return -EINVAL;
+            atime = (uint64_t)sec[0]; atime_nsec = (uint32_t)nsec[0];
+        }
+        if (nsec[1] == LINUX_UTIME_NOW) {
+            mtime = now; mtime_nsec = now_nsec;
+        } else if (nsec[1] == LINUX_UTIME_OMIT) {
+            mtime = old.mtime; mtime_nsec = old.mtime_nsec;
+        } else {
+            if (nsec[1] < 0 || nsec[1] >= 1000000000LL) return -EINVAL;
+            mtime = (uint64_t)sec[1]; mtime_nsec = (uint32_t)nsec[1];
+        }
     } else {
         atime = mtime = now;
+        atime_nsec = mtime_nsec = now_nsec;
     }
 
     (void)flags;
     if (use_fd)
-        return fs_futime(dirfd, atime, mtime) < 0 ? -EBADF : 0;
+        return fs_futime_ns(dirfd, atime, atime_nsec,
+                            mtime, mtime_nsec) < 0 ? -EBADF : 0;
     if (fs_access_perm(path, 2) < 0)
         return -EACCES;
-    if (fs_utime(path, atime, mtime) < 0)
+    if (fs_utime_ns(path, atime, atime_nsec, mtime, mtime_nsec) < 0)
         return -ENOENT;
     return 0;
 }
@@ -2426,10 +2439,10 @@ int sys_settimeofday(struct timeval *user_tv, void *user_tz)
     if (tv.tv_usec < 0 || tv.tv_usec >= 1000000)
         return -EINVAL;
 
-    uint32_t now = rtc_get_real_boot_unix_time() +
-                   (uint32_t)(clock_monotonic_ns() / 1000000000ULL);
-    int32_t  delta = tv.tv_sec - (int32_t)now;
-    rtc_set_time_offset(delta);
+    if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000)
+        return -EINVAL;
+    clock_set_realtime_ns((uint64_t)(int64_t)tv.tv_sec * 1000000000ULL +
+                          (uint64_t)tv.tv_usec * 1000ULL);
 
     (void)user_tz;
     return 0;
@@ -2472,29 +2485,22 @@ int sys_utimes(const char *user_path, void *user_times)
 /* sys_clock_nanosleep - Sleep on a clock.  Only CLOCK_REALTIME and
  * CLOCK_MONOTONIC are supported; TIMER_ABSTIME computes the remaining
  * interval from the given absolute target. */
-int sys_clock_nanosleep(int clockid, int flags, void *user_rqtp,
-                        void *user_rmtp)
+static int clock_nanosleep_common(int clockid, int flags, int64_t sec,
+                                  int64_t nsec, void *user_rmtp, int rem64)
 {
-    if (!valid_user_pointer(user_rqtp, sizeof(timespec_t)))
-        return -EFAULT;
-
-    timespec_t rqtp;
-    if (copy_from_user(&rqtp, user_rqtp, sizeof(rqtp)) < 0)
-        return -EFAULT;
-
+    if (flags & ~0x01) return -EINVAL;
     if (clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC)
         return -EINVAL;
-    if (rqtp.tv_sec < 0 || rqtp.tv_nsec < 0 || rqtp.tv_nsec >= 1000000000L)
+    if (sec < 0 || nsec < 0 || nsec >= 1000000000LL)
         return -EINVAL;
 
     int kclock = (clockid == CLOCK_REALTIME) ? KERNEL_CLOCK_REALTIME
                                              : KERNEL_CLOCK_MONOTONIC;
-    uint64_t req_ns = (uint64_t)rqtp.tv_sec * 1000000000ULL +
-                      (uint64_t)rqtp.tv_nsec;
+    uint64_t req_ns = (uint64_t)sec * 1000000000ULL + (uint64_t)nsec;
     uint64_t now, deadline;
 
     clock_get_ns(kclock, &now);
-    if (flags & 1) {   /* TIMER_ABSTIME: req_ns is the absolute target */
+    if (flags & 0x01) {   /* TIMER_ABSTIME: req_ns is the absolute target */
         if (req_ns <= now)
             return 0;
         deadline = req_ns;
@@ -2508,25 +2514,66 @@ int sys_clock_nanosleep(int clockid, int flags, void *user_rqtp,
             break;
         extern wait_queue_head_t timer_wq;
         sleep_on(&timer_wq);
-        if (current->pending) {
+        if (signal_pending_deliverable(current)) {
             clock_get_ns(kclock, &now);
             uint64_t left = deadline > now ? deadline - now : 0;
-            if (user_rmtp && valid_user_pointer(user_rmtp, sizeof(timespec_t))) {
-                timespec_t rem = {
-                    (int32_t)(left / 1000000000ULL),
-                    (int32_t)(left % 1000000000ULL)
-                };
-                copy_to_user(user_rmtp, &rem, sizeof(rem));
+            if (user_rmtp) {
+                if (rem64) {
+                    struct linux_timespec64 rem = {
+                        (int64_t)(left / 1000000000ULL),
+                        (int64_t)(left % 1000000000ULL)
+                    };
+                    if (valid_user_pointer(user_rmtp, sizeof(rem)))
+                        (void)copy_to_user(user_rmtp, &rem, sizeof(rem));
+                } else if (valid_user_pointer(user_rmtp, sizeof(timespec_t))) {
+                    timespec_t rem = {
+                        (int32_t)(left / 1000000000ULL),
+                        (int32_t)(left % 1000000000ULL)
+                    };
+                    (void)copy_to_user(user_rmtp, &rem, sizeof(rem));
+                }
             }
             return -EINTR;
         }
+        if (signal_pending_deliverable(current)) return -EINTR;
     }
 
-    if (user_rmtp && valid_user_pointer(user_rmtp, sizeof(timespec_t))) {
-        timespec_t rem = { 0, 0 };
-        copy_to_user(user_rmtp, &rem, sizeof(rem));
+    if (user_rmtp) {
+        if (rem64) {
+            struct linux_timespec64 rem = { 0, 0 };
+            if (valid_user_pointer(user_rmtp, sizeof(rem)))
+                (void)copy_to_user(user_rmtp, &rem, sizeof(rem));
+        } else if (valid_user_pointer(user_rmtp, sizeof(timespec_t))) {
+            timespec_t rem = { 0, 0 };
+            (void)copy_to_user(user_rmtp, &rem, sizeof(rem));
+        }
     }
     return 0;
+}
+
+int sys_clock_nanosleep(int clockid, int flags, void *user_rqtp,
+                        void *user_rmtp)
+{
+    if (!valid_user_pointer(user_rqtp, sizeof(timespec_t)))
+        return -EFAULT;
+    timespec_t rqtp;
+    if (copy_from_user(&rqtp, user_rqtp, sizeof(rqtp)) < 0)
+        return -EFAULT;
+    return clock_nanosleep_common(clockid, flags, rqtp.tv_sec, rqtp.tv_nsec,
+                                  user_rmtp, 0);
+}
+
+static int sys_clock_nanosleep_time64(int clockid, int flags, void *user_rqtp,
+                                      void *user_rmtp)
+{
+    if (!user_rqtp || !valid_user_pointer(user_rqtp,
+                                           sizeof(struct linux_timespec64)))
+        return -EFAULT;
+    struct linux_timespec64 rqtp;
+    if (copy_from_user(&rqtp, user_rqtp, sizeof(rqtp)) < 0)
+        return -EFAULT;
+    return clock_nanosleep_common(clockid, flags, rqtp.tv_sec, rqtp.tv_nsec,
+                                  user_rmtp, 1);
 }
 
 /* ============================================================================
@@ -2615,6 +2662,19 @@ int sys_sched_rr_get_interval(int pid, void *user_ts)
     if (!valid_user_pointer(user_ts, sizeof(timespec_t)))
         return -EFAULT;
     timespec_t ts = { 0, 10000000 };   /* 10 ms timeslice */
+    if (copy_to_user(user_ts, &ts, sizeof(ts)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+int sys_sched_rr_get_interval_time64(int pid, void *user_ts)
+{
+    task_struct_t *task;
+    int r = task_of_pid(pid, &task);
+    if (r) return r;
+    if (!valid_user_pointer(user_ts, sizeof(struct linux_timespec64)))
+        return -EFAULT;
+    struct linux_timespec64 ts = { 0, 10000000 };
     if (copy_to_user(user_ts, &ts, sizeof(ts)) < 0)
         return -EFAULT;
     return 0;
@@ -2753,8 +2813,9 @@ int sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void *uinfo)
 {
     if (tgid <= 0 || tid <= 0 || sig < 0 || sig >= NSIG)
         return -EINVAL;
-    task_struct_t *t = find_task_by_pid((uint32_t)tid);
-    if (!t || (int)t->tgid != tgid || t->state == TASK_ZOMBIE || !t->sighand)
+    task_struct_t *t = pidns_find_tid(current->pid_ns, (uint32_t)tid);
+    if (!t || (int)pidns_tgid_in(t, current->pid_ns) != tgid ||
+        t->state == TASK_ZOMBIE || !t->sighand)
         return -ESRCH;
     if (uinfo && !valid_user_pointer(uinfo, sizeof(struct linux_siginfo)))
         return -EFAULT;
@@ -2768,7 +2829,7 @@ int sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void *uinfo)
     if (uinfo && copy_from_user(&info, uinfo, sizeof(info)) < 0) return -EFAULT;
     if (info.si_code > 0) return -EPERM;
     info.si_signo = sig;
-    return send_signal_info((uint32_t)tid, sig, &info);
+    return send_signal_info(t->pid, sig, &info);
 }
 
 int sys_set_tid_address(void *cleartid_ptr)
@@ -4163,9 +4224,7 @@ static int sys_stime_old(uint32_t *ut)
     if (!task_capable(current, CAP_SYS_TIME)) return -EPERM;
     uint32_t t = 0;
     if (!ut || copy_from_user(&t, ut, sizeof(t)) < 0) return -EFAULT;
-    uint32_t now = rtc_get_real_boot_unix_time() +
-                   (uint32_t)(clock_monotonic_ns() / 1000000000ULL);
-    rtc_set_time_offset((int32_t)t - (int32_t)now);
+    clock_set_realtime_ns((uint64_t)t * 1000000000ULL);
     return 0;
 }
 
@@ -4440,13 +4499,13 @@ static int sys_tee_legacy(int in_fd, int out_fd, size_t len, unsigned flags)
             if (pin->writers == 0) return (int)total;
             if (nonblock) return total ? (int)total : -EAGAIN;
             sleep_on(&pin->read_wq);
-            if (current->pending) return total ? (int)total : -EINTR;
+            if (signal_pending_deliverable(current)) return total ? (int)total : -EINTR;
         }
         while (pout->count >= PIPE_SIZE) {
             if (pout->readers == 0) return total ? (int)total : -EPIPE;
             if (nonblock) return total ? (int)total : -EAGAIN;
             sleep_on(&pout->write_wq);
-            if (current->pending) return total ? (int)total : -EINTR;
+            if (signal_pending_deliverable(current)) return total ? (int)total : -EINTR;
         }
         size_t n = len - total;
         if (n > pin->count) n = pin->count;
@@ -4628,7 +4687,7 @@ static int sys_ppoll_legacy(struct pollfd *fds, int nfds, void *utimeout,
             ? clock_monotonic_ns() + (uint64_t)timeout * 1000000ULL : 0;
         for (;;) {
             if (timeout > 0 && clock_monotonic_ns() >= deadline) return 0;
-            if (current->pending) return -EINTR;
+            if (signal_pending_deliverable(current)) return -EINTR;
             sleep_on(&timer_wq);
         }
     }
@@ -4658,26 +4717,92 @@ static int sys_pselect6_legacy(int nfds, void *r, void *w, void *e,
     return res;
 }
 
-static int sys_clock_settime_legacy(int clockid, void *uts)
+static int clock_settime_common(int clockid, int64_t sec, int64_t nsec)
 {
     if (clockid != 0) return -EINVAL;
     if (!task_capable(current, CAP_SYS_TIME)) return -EPERM;
-    if (!uts || !valid_user_pointer(uts, 8)) return -EFAULT;
-    struct { int32_t tv_sec; int32_t tv_nsec; } ts;
-    if (copy_from_user(&ts, uts, sizeof(ts)) < 0) return -EFAULT;
-    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
-        return -EINVAL;
-    uint32_t now = rtc_get_real_boot_unix_time() +
-                   (uint32_t)(clock_monotonic_ns() / 1000000000ULL);
-    rtc_set_time_offset((int32_t)ts.tv_sec - (int32_t)now);
+    if (sec < 0 || nsec < 0 || nsec >= 1000000000LL) return -EINVAL;
+    clock_set_realtime_ns((uint64_t)sec * 1000000000ULL + (uint64_t)nsec);
     return 0;
+}
+
+static int sys_ppoll_time64(struct pollfd *fds, int nfds, void *utimeout,
+                             void *sigmask, size_t sigsetsize)
+{
+    (void)sigmask; (void)sigsetsize;
+    int timeout = -1;
+    if (utimeout) {
+        if (!valid_user_pointer(utimeout, sizeof(struct linux_timespec64)))
+            return -EFAULT;
+        struct linux_timespec64 ts;
+        if (copy_from_user(&ts, utimeout, sizeof(ts)) < 0) return -EFAULT;
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
+            return -EINVAL;
+        int64_t ms = ts.tv_sec * 1000 + (ts.tv_nsec + 999999) / 1000000;
+        if (ms > 0x7fffffffLL) ms = 0x7fffffffLL;
+        timeout = (int)ms;
+    }
+    if (nfds == 0) {
+        if (timeout == 0) return 0;
+        extern wait_queue_head_t timer_wq;
+        uint64_t deadline = timeout > 0
+            ? clock_monotonic_ns() + (uint64_t)timeout * 1000000ULL : 0;
+        for (;;) {
+            if (timeout > 0 && clock_monotonic_ns() >= deadline) return 0;
+            if (signal_pending_deliverable(current)) return -EINTR;
+            sleep_on(&timer_wq);
+        }
+    }
+    return sys_poll(fds, nfds, timeout);
+}
+
+static int sys_pselect6_time64(int nfds, void *r, void *w, void *e,
+                               void *utimeout, void *sigmask)
+{
+    (void)sigmask;
+    int scratch = -1;
+    void *tvptr = NULL;
+    if (utimeout) {
+        if (!valid_user_pointer(utimeout, sizeof(struct linux_timespec64)))
+            return -EFAULT;
+        struct linux_timespec64 ts;
+        if (copy_from_user(&ts, utimeout, sizeof(ts)) < 0) return -EFAULT;
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
+            return -EINVAL;
+        scratch = sys_mmap(0, 4096, 3, LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS, -1, 0);
+        if (scratch < 0) return scratch;
+        int32_t sec = ts.tv_sec > 0x7fffffffLL ? 0x7fffffff : (int32_t)ts.tv_sec;
+        struct timeval tval = { sec, (int32_t)(ts.tv_nsec / 1000) };
+        if (copy_to_user((void *)scratch, &tval, sizeof(tval)) < 0) return -EFAULT;
+        tvptr = (void *)scratch;
+    }
+    int res = sys_select(nfds, r, w, e, tvptr);
+    if (scratch >= 0) (void)mm_unmap_range(current, scratch, scratch + 4096);
+    return res;
+}
+
+static int sys_clock_settime_legacy(int clockid, void *uts)
+{
+    if (!uts || !valid_user_pointer(uts, 8)) return -EFAULT;
+    struct { int32_t tv_sec, tv_nsec; } ts;
+    if (copy_from_user(&ts, uts, sizeof(ts)) < 0) return -EFAULT;
+    return clock_settime_common(clockid, ts.tv_sec, ts.tv_nsec);
+}
+
+static int sys_clock_settime64(int clockid, void *uts)
+{
+    if (!uts || !valid_user_pointer(uts, sizeof(struct linux_timespec64)))
+        return -EFAULT;
+    struct linux_timespec64 ts;
+    if (copy_from_user(&ts, uts, sizeof(ts)) < 0) return -EFAULT;
+    return clock_settime_common(clockid, ts.tv_sec, ts.tv_nsec);
 }
 
 static int sys_rt_sigqueueinfo_legacy(int pid, int sig, void *uinfo)
 {
     if (pid <= 0 || sig < 0 || sig >= NSIG) return -EINVAL;
     if (uinfo && (!valid_user_pointer(uinfo, sizeof(struct linux_siginfo)))) return -EFAULT;
-    task_struct_t *t = find_task_by_pid((uint32_t)pid);
+    task_struct_t *t = pidns_find_tgid(current->pid_ns, (uint32_t)pid);
     if (!t || t->state == TASK_ZOMBIE || !t->sighand) return -ESRCH;
     if (!task_capable(current, CAP_KILL) && current->euid != t->uid && current->uid != t->uid)
         return -EPERM;
@@ -4687,7 +4812,7 @@ static int sys_rt_sigqueueinfo_legacy(int pid, int sig, void *uinfo)
     if (uinfo && copy_from_user(&info, uinfo, sizeof(info)) < 0) return -EFAULT;
     if (info.si_code > 0) return -EPERM;
     info.si_signo = sig;
-    return send_signal_info((uint32_t)pid, sig, &info);
+    return send_signal_info(t->pid, sig, &info);
 }
 
 static int sys_sched_setscheduler_legacy(int pid, int policy, void *uparam)
@@ -4903,39 +5028,38 @@ static int sys_modify_ldt_legacy(int func, void *ptr, uint32_t bytecount)
 }
 
 
-/* Linux adjtimex(2) query/basic offset support (Time and timers area). */
-struct legacy_timex {
-    uint32_t modes;
-    int32_t offset, freq, maxerror, esterror, status, constant;
-    int32_t precision, tolerance;
-    struct timeval time;
-    int32_t tick, ppsfreq, jitter, shift;
-    int32_t stabil, jitcnt, calcnt, errcnt, stbcnt, tai;
-    uint8_t pad[44];
-} __attribute__((packed));
+/* Linux adjtimex(2) / clock_adjtime(2) / clock_adjtime64(2). */
 static int sys_adjtimex_legacy(void *utx)
 {
-    if (!utx || !valid_user_pointer(utx, sizeof(struct legacy_timex)))
+    if (!utx || !valid_user_pointer(utx, sizeof(struct kernel_timex)))
         return -EFAULT;
-    struct legacy_timex tx;
-    memset(&tx, 0, sizeof(tx));
+    struct kernel_timex tx;
     if (copy_from_user(&tx, utx, sizeof(tx)) < 0) return -EFAULT;
-    uint64_t ns = 0;
-    (void)clock_get_ns(KERNEL_CLOCK_REALTIME, &ns);
-    tx.time.tv_sec = (int32_t)(ns / 1000000000ULL);
-    tx.time.tv_usec = (int32_t)((ns % 1000000000ULL) / 1000ULL);
-    tx.precision = 1; tx.tolerance = 500; tx.tick = 10000; tx.status = 64;
-    if (tx.modes) {
-        if (!task_capable(current, CAP_SYS_TIME)) return -EPERM;
-        if (!(tx.modes & 0x0001) && !(tx.modes & 0x8000)) return -EINVAL;
-        int64_t new_sec = (int64_t)tx.time.tv_sec + tx.offset / 1000000;
-        uint32_t mono = (uint32_t)(clock_monotonic_ns() / 1000000000ULL);
-        uint32_t base = rtc_get_real_boot_unix_time() + mono;
-        rtc_set_time_offset((int32_t)new_sec - (int32_t)base);
-        tx.modes = 0;
-    }
+    if (tx.modes && !task_capable(current, CAP_SYS_TIME)) return -EPERM;
+    int r = clock_adjtimex(&tx);
+    if (r < 0) return r;
     if (copy_to_user(utx, &tx, sizeof(tx)) < 0) return -EFAULT;
-    return 0;
+    return r;
+}
+
+static int sys_clock_adjtime_legacy(int clockid, void *utx)
+{
+    if (clockid != 0) return -EINVAL;
+    return sys_adjtimex_legacy(utx);
+}
+
+static int sys_clock_adjtime64(int clockid, void *utx)
+{
+    if (clockid != 0) return -EINVAL;
+    if (!utx || !valid_user_pointer(utx, sizeof(struct kernel_timex64)))
+        return -EFAULT;
+    struct kernel_timex64 tx;
+    if (copy_from_user(&tx, utx, sizeof(tx)) < 0) return -EFAULT;
+    if (tx.modes && !task_capable(current, CAP_SYS_TIME)) return -EPERM;
+    int r = clock_adjtimex64(&tx);
+    if (r < 0) return r;
+    if (copy_to_user(utx, &tx, sizeof(tx)) < 0) return -EFAULT;
+    return r;
 }
 
 static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
@@ -5513,14 +5637,16 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
             return sys_clock_getres_time64((int)arg1,
                                            (struct linux_timespec64 *)arg2);
 
+        case SYS_CLOCK_SETTIME64:
+            return sys_clock_settime64((int)arg1, (void *)arg2);
+
         case SYS_CLOCK_NANOSLEEP:
             return sys_clock_nanosleep((int)arg1, (int)arg2,
                                        (void *)arg3, (void *)arg4);
 
-        /* Time64 nanosleep is only needed for times beyond the 32-bit range;
-         * musl falls back to the 32-bit call on ENOSYS. */
         case SYS_CLOCK_NANOSLEEP_TIME64:
-            return -ENOSYS;
+            return sys_clock_nanosleep_time64((int)arg1, (int)arg2,
+                                              (void *)arg3, (void *)arg4);
 
         case SYS_TKILL:
             return sys_tkill((int)arg1, (int)arg2);
@@ -5730,12 +5856,18 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_IOPRIO_SET: return sys_ioprio_set_legacy((int)arg1, (int)arg2, (int)arg3);
         case SYS_IOPRIO_GET: return sys_ioprio_get_legacy((int)arg1, (int)arg2);
         case SYS_CLOCK_SETTIME: return sys_clock_settime_legacy((int)arg1, (void *)arg2);
+        case SYS_CLOCK_ADJTIME: return sys_clock_adjtime_legacy((int)arg1, (void *)arg2);
+        case SYS_CLOCK_ADJTIME64: return sys_clock_adjtime64((int)arg1, (void *)arg2);
         case SYS_ACCT: return sys_acct_legacy((const char *)arg1);
         case SYS_SYSLOG: return sys_syslog_legacy((int)arg1, (void *)arg2, (int)arg3);
         case SYS_ADJTIMEX: return sys_adjtimex_legacy((void *)arg1);
         case SYS_PERF_EVENT_OPEN: return sys_perf_event_open_legacy((void *)arg1, (int)arg2, (int)arg3, (int)arg4, (unsigned long)arg5);
         case SYS_PSELECT6: return sys_pselect6_legacy((int)arg1, (void *)arg2, (void *)arg3, (void *)arg4, (void *)arg5, (void *)arg6);
+        case SYS_PSELECT6_TIME64: return sys_pselect6_time64((int)arg1, (void *)arg2, (void *)arg3, (void *)arg4, (void *)arg5, (void *)arg6);
         case SYS_PPOLL: return sys_ppoll_legacy((struct pollfd *)arg1, (int)arg2, (void *)arg3, (void *)arg4, (size_t)arg5);
+        case SYS_PPOLL_TIME64: return sys_ppoll_time64((struct pollfd *)arg1, (int)arg2, (void *)arg3, (void *)arg4, (size_t)arg5);
+        case SYS_FUTEX_TIME64: return sys_futex_time64((uint32_t *)arg1, (int)arg2, arg3, (void *)arg4, (uint32_t *)arg5, arg6);
+        case SYS_SCHED_RR_GET_INTERVAL_TIME64: return sys_sched_rr_get_interval_time64((int)arg1, (void *)arg2);
         case SYS_PROCESS_VM_READV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 0);
         case SYS_PROCESS_VM_WRITEV: return sys_process_vm_legacy((int)arg1, (struct iovec *)arg2, (int)arg3, (struct iovec *)arg4, (int)arg5, (unsigned long)arg6, 1);
         case SYS_SETNS: return sys_setns((int)arg1, (int)arg2);
@@ -5745,7 +5877,6 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_PUTPMSG: case SYS_PIVOT_ROOT:
         case SYS_VSERVER:
         case SYS_KEXEC_LOAD:
-        case SYS_CLOCK_ADJTIME:
             return sys_phase3_unavailable();
 
         case SYS_EVENTFD: return sys_eventfd(arg1, (int)arg2);
@@ -5758,6 +5889,8 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_TIMERFD_CREATE: return sys_timerfd_create((int)arg1, (int)arg2);
         case SYS_TIMERFD_SETTIME: return sys_timerfd_settime((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
         case SYS_TIMERFD_GETTIME: return sys_timerfd_gettime((int)arg1, (void *)arg2);
+        case SYS_TIMERFD_SETTIME64: return sys_timerfd_settime64((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
+        case SYS_TIMERFD_GETTIME64: return sys_timerfd_gettime64((int)arg1, (void *)arg2);
         case SYS_MQ_OPEN: return sys_mq_open((const char *)arg1, (int)arg2, (int)arg3, (void *)arg4);
         case SYS_MQ_UNLINK: return sys_mq_unlink((const char *)arg1);
         case SYS_MQ_TIMEDSEND: return sys_mq_timedsend((int)arg1, (const char *)arg2, (size_t)arg3, (unsigned)arg4, (void *)arg5);
@@ -5781,7 +5914,9 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_FANOTIFY_MARK: return sys_fanotify_mark((int)arg1, arg2, ((uint64_t)arg3 | ((uint64_t)arg4 << 32)), (int)arg5, (const char *)arg6);
         case SYS_TIMER_CREATE: return sys_timer_create((int)arg1, (void *)arg2, (void *)arg3);
         case SYS_TIMER_SETTIME: return sys_timer_settime((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
+        case SYS_TIMER_SETTIME64: return sys_timer_settime64((int)arg1, (int)arg2, (void *)arg3, (void *)arg4);
         case SYS_TIMER_GETTIME: return sys_timer_gettime((int)arg1, (void *)arg2);
+        case SYS_TIMER_GETTIME64: return sys_timer_gettime64((int)arg1, (void *)arg2);
         case SYS_TIMER_GETOVERRUN: return sys_timer_getoverrun((int)arg1);
         case SYS_TIMER_DELETE: return sys_timer_delete((int)arg1);
         case SYS_SIGNALFD: return sys_signalfd((int)arg1, (void *)arg2, (size_t)arg3);

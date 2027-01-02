@@ -117,7 +117,7 @@ int sys_io_getevents(unsigned long ctx, long min_nr, long nr, void *uevents, voi
     aio_drain(c);
     while(c->count<min_nr){
         if(timeout && (uint32_t)(timer_get_ticks()-start)>=ticks) break;
-        if(current->pending) return c->count ? (int)c->count : -EINTR;
+        if(signal_pending_deliverable(current)) return c->count ? (int)c->count : -EINTR;
         sleep_on(&select_wq);
         aio_drain(c);
     }

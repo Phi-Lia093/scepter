@@ -9,6 +9,7 @@
  * ========================================================================= */
 
 #include "kernel/sched.h"
+#include "linux/time.h"
 #include "kernel/process.h"
 #include "uaccess.h"
 #include "errno.h"
@@ -51,7 +52,8 @@ static int futex_read_word(uint32_t *uaddr, uint32_t *out)
 }
 
 static int futex_wait_common(uint32_t *uaddr, uint32_t val,
-                             const void *user_timeout, int bitset_wait)
+                             const void *user_timeout, int bitset_wait,
+                             int time64)
 {
     uint32_t cur = 0;
     if (futex_read_word(uaddr, &cur) < 0)
@@ -62,14 +64,27 @@ static int futex_wait_common(uint32_t *uaddr, uint32_t val,
     uint32_t deadline = 0;
     int has_timeout = 0;
     if (user_timeout) {
-        /* Linux i386 timespec: two 32-bit longs. */
-        struct { int32_t tv_sec; int32_t tv_nsec; } ts;
-        if (copy_from_user(&ts, user_timeout, sizeof(ts)) < 0)
-            return -EFAULT;
-        int64_t nsec = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
-        if (nsec < 0)
+        int64_t sec, nsec;
+        if (time64) {
+            struct linux_timespec64 ts;
+            if (!valid_user_pointer(user_timeout, sizeof(ts)))
+                return -EFAULT;
+            if (copy_from_user(&ts, user_timeout, sizeof(ts)) < 0)
+                return -EFAULT;
+            sec = ts.tv_sec; nsec = ts.tv_nsec;
+        } else {
+            /* Linux i386 timespec: two 32-bit longs. */
+            struct { int32_t tv_sec; int32_t tv_nsec; } ts;
+            if (copy_from_user(&ts, user_timeout, sizeof(ts)) < 0)
+                return -EFAULT;
+            sec = ts.tv_sec; nsec = ts.tv_nsec;
+        }
+        if (sec < 0 || nsec < 0 || nsec >= 1000000000LL)
             return -EINVAL;
-        uint32_t ticks = (uint32_t)((nsec + 9999999LL) / 10000000LL);
+        int64_t nsec_total = sec * 1000000000LL + nsec;
+        uint64_t ticks64 = (uint64_t)((nsec_total + 9999999LL) / 10000000LL);
+        if (ticks64 > 0xFFFFFFFEULL) ticks64 = 0xFFFFFFFEULL;
+        uint32_t ticks = (uint32_t)ticks64;
         deadline = timer_get_ticks() + ticks;
         has_timeout = 1;
         if (!ticks)
@@ -80,7 +95,7 @@ static int futex_wait_common(uint32_t *uaddr, uint32_t val,
     current->futex_wait_addr = (uintptr_t)uaddr;
     uintptr_t addr = (uintptr_t)uaddr;
     for (;;) {
-        if (current->pending)
+        if (signal_pending_deliverable(current))
             return -EINTR;
         addr = current->futex_wait_addr;
         if (futex_read_word((uint32_t *)addr, &cur) < 0)
@@ -169,7 +184,7 @@ static int futex_lock_pi(uint32_t *uaddr, int trylock)
             return -EDEADLK;
         if (trylock)
             return -EBUSY;
-        if (current->pending)
+        if (signal_pending_deliverable(current))
             return -EINTR;
         (void)futex_write_word(uaddr, word | FUTEX_WAITERS);
         sleep_on(&futex_wq);
@@ -265,7 +280,7 @@ int sys_futex_waitv(void *user_waiters, uint32_t nr_futexes,
         }
         if (!all_equal)
             return 0;
-        if (current->pending)
+        if (signal_pending_deliverable(current))
             return -EINTR;
         if (user_timeout) {
             int32_t ts[2];
@@ -285,7 +300,7 @@ int sys_futex(uint32_t *uaddr, int op, uint32_t val, void *timeout,
     futex_wq_init();
     if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET)
         return futex_wait_common(uaddr, val, timeout,
-                                 cmd == FUTEX_WAIT_BITSET);
+                                 cmd == FUTEX_WAIT_BITSET, 0);
     if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET) {
         if (!uaddr || !valid_user_pointer(uaddr, sizeof(uint32_t)))
             return -EFAULT;
@@ -319,12 +334,28 @@ int sys_futex(uint32_t *uaddr, int op, uint32_t val, void *timeout,
         return futex_requeue_addr(uaddr, uaddr2, nr_wake, nr_requeue);
     }
     if (cmd == FUTEX_WAIT_REQUEUE_PI) {
-        int r = futex_wait_common(uaddr, val, timeout, 0);
+        int r = futex_wait_common(uaddr, val, timeout, 0, 0);
         if (r == 0)
             return futex_lock_pi(uaddr, 0);
         return r;
     }
     return -ENOSYS;
+}
+
+int sys_futex_time64(uint32_t *uaddr, int op, uint32_t val, void *timeout,
+                     uint32_t *uaddr2, uint32_t val3)
+{
+    int cmd = op & 0x7f;
+    futex_wq_init();
+    if (cmd == FUTEX_WAIT || cmd == FUTEX_WAIT_BITSET)
+        return futex_wait_common(uaddr, val, timeout,
+                                 cmd == FUTEX_WAIT_BITSET, 1);
+    if (cmd == FUTEX_WAIT_REQUEUE_PI) {
+        int r = futex_wait_common(uaddr, val, timeout, 0, 1);
+        if (r == 0) return futex_lock_pi(uaddr, 0);
+        return r;
+    }
+    return sys_futex(uaddr, op, val, timeout, uaddr2, val3);
 }
 
 void futex_wake_all(void)

@@ -3,6 +3,7 @@
  * ============================================================================ */
 
 #include "kernel/process.h"
+#include "kernel/posix_timer.h"
 #include "kernel/sysvipc.h"
 #include "kernel/ptrace.h"
 #include "kernel/pidns.h"
@@ -50,6 +51,7 @@ static void do_exit_common(int status, int group)
     task_struct_t *task = current;
     int is_leader = (task->pid == task->tgid);
     if (is_leader && task->pid != 0) sysvipc_sem_exit(task);
+    if (is_leader && task->pid != 0) posix_timer_cleanup_tgid(task->tgid);
     if (task->mm && task->mm->refcount == 1) sysvipc_shm_release_task(task);
     
     /* Encode the wait status (POSIX layout):
@@ -63,6 +65,7 @@ static void do_exit_common(int status, int group)
 
     if (is_leader && task->pid != 0) acct_process_exit(task);
     cgroup_mem_uncharge(task);
+    signal_queue_flush(task);
 
     /* PTRACE_EVENT_EXIT: stop the tracee before it is torn down. */
     if (task->pid != 0)
@@ -819,11 +822,6 @@ int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
             remove_task(child);
             free_task(child);
 
-            /* A reaped child's SIGCHLD is now satisfied; clear it so a
-             * later blocking syscall doesn't see a stale pending SIGCHLD
-             * and spuriously return -EINTR. */
-            parent->pending &= ~SIG_BIT(SIGCHLD);
-
             return cpid;
         }
 
@@ -916,7 +914,6 @@ int sys_waitid(int which, int pid, void *uinfo, int options, void *rusage)
                 wait_account_child(parent, child);
                 list_del(&child->sibling);
                 remove_task(child); free_task(child);
-                parent->pending &= ~SIG_BIT(SIGCHLD);
                 return 0;
             }
             if (child->state == TASK_STOPPED && !child->stop_reported &&
@@ -996,7 +993,7 @@ int sys_nanosleep(timespec_t *user_req, timespec_t *user_rem)
         if (clock_monotonic_ns() >= deadline)
             break;
         sleep_on(&timer_wq);
-        if (current->pending) {
+        if (signal_pending_deliverable(current)) {
             uint64_t now = clock_monotonic_ns();
             uint64_t left = deadline > now ? deadline - now : 0;
             if (user_rem && valid_user_pointer(user_rem, sizeof(timespec_t))) {
@@ -1343,6 +1340,7 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     task->robust_len = 0;
     task->rseq_ptr = 0;
     task->rseq_len = 0;
+    signal_queue_flush(task);
     task->pending    = 0;
     task->blocked    = 0;
     task->sigsuspend_active = 0;

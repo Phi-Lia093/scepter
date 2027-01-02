@@ -67,6 +67,9 @@ uint32_t clock_resolution_ns(void);
 /* Monotonic nanoseconds since boot; realtime is RTC boot time + monotonic. */
 uint64_t clock_monotonic_ns(void);
 uint64_t clock_realtime_ns(void);
+/* Set CLOCK_REALTIME to an absolute 64-bit nanosecond value (stepped clock
+ * set or NTP offset application). */
+void clock_set_realtime_ns(uint64_t target_ns);
 
 /* Realtime seconds since the Unix epoch (same source as time()/gettimeofday). */
 uint32_t clock_realtime_sec(void);

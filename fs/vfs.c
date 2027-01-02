@@ -2370,7 +2370,8 @@ int fs_mknod(const char *path, uint32_t mode, uint32_t dev)
     }
 }
 
-int fs_utime(const char *path, uint64_t atime, uint64_t mtime)
+int fs_utime_ns(const char *path, uint64_t atime, uint32_t atime_nsec,
+                uint64_t mtime, uint32_t mtime_nsec)
 {
     if (!path) return -1;
     char abs[MAX_PATH_LEN];
@@ -2380,22 +2381,30 @@ int fs_utime(const char *path, uint64_t atime, uint64_t mtime)
     const char *rel;
     mount_point_t *mp = resolve_mount(abs, &rel);
     if (!mp) return -1;
-
-    if (!fs_drivers[mp->fs_id].ops.utime)
+    fs_ops_t *ops = &fs_drivers[mp->fs_id].ops;
+    if (!ops->utime && !ops->utime_ns)
         return -1;
     {
         stat_t st;
         if (vfs_stat_abs(abs, &st) == 0 && current->fsuid != 0 &&
             current->fsuid != st.uid) {
-            /* Owner, or any user with write permission (explicit times). */
             if (vfs_perm_check(&st, 2) < 0)
                 return -EACCES;
         }
     }
-    return fs_drivers[mp->fs_id].ops.utime(mp->fs_private, rel, atime, mtime);
+    if (ops->utime_ns)
+        return ops->utime_ns(mp->fs_private, rel, atime, atime_nsec,
+                             mtime, mtime_nsec);
+    return ops->utime(mp->fs_private, rel, atime, mtime);
 }
 
-int fs_futime(int fd, uint64_t atime, uint64_t mtime)
+int fs_utime(const char *path, uint64_t atime, uint64_t mtime)
+{
+    return fs_utime_ns(path, atime, 0, mtime, 0);
+}
+
+int fs_futime_ns(int fd, uint64_t atime, uint32_t atime_nsec,
+                 uint64_t mtime, uint32_t mtime_nsec)
 {
     fd_entry_t *fde = find_fd_entry(fd);
     if (!fde || !fde->file)
@@ -2409,11 +2418,20 @@ int fs_futime(int fd, uint64_t atime, uint64_t mtime)
             current->fsuid != st.uid && vfs_perm_check(&st, 2) < 0)
             return -EACCES;
     }
+    if (ops && ops->futime_ns)
+        return ops->futime_ns(file->file_private, atime, atime_nsec,
+                              mtime, mtime_nsec);
     if (ops && ops->futime)
         return ops->futime(file->file_private, atime, mtime);
     if (file->path[0])
-        return fs_utime(file->path, atime, mtime) < 0 ? -ENOENT : 0;
+        return fs_utime_ns(file->path, atime, atime_nsec,
+                           mtime, mtime_nsec) < 0 ? -ENOENT : 0;
     return -ENOSYS;
+}
+
+int fs_futime(int fd, uint64_t atime, uint64_t mtime)
+{
+    return fs_futime_ns(fd, atime, 0, mtime, 0);
 }
 
 int fs_chown(const char *path, int uid, int gid)

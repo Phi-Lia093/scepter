@@ -89,6 +89,12 @@ irq\num:
     call  irq_dispatch
     addl  $8, %esp          /* pop the two arguments */
 
+    /* User-mode IRQ return is a signal delivery point (Linux delivers
+     * pending signals on every return to user mode, not just syscalls). */
+    pushl %esp               /* pointer to the saved register frame */
+    call  irq_user_return
+    addl  $4, %esp
+
     popl  %eax
     movl  %eax, %cr3
     popl  %gs

@@ -270,6 +270,22 @@ static void send_sigchld_info(task_struct_t *parent, task_struct_t *child,
 
 /* Queued siginfo support.  Standard signals (1..31) do not queue multiple
  * instances; every queued record is consumed by do_signal/sigtimedwait. */
+int signal_pending_deliverable(struct task_struct *task)
+{
+    return task && (task->pending & ~task->blocked) != 0;
+}
+
+void signal_queue_flush(struct task_struct *task)
+{
+    if (!task) return;
+    list_head_t *pos, *tmp;
+    list_for_each_safe(pos, tmp, &task->sigqueue) {
+        sigqueue_node_t *n = list_entry(pos, sigqueue_node_t, node);
+        list_del(&n->node);
+        kfree(n);
+    }
+}
+
 int signal_dequeue_siginfo(task_struct_t *task, int sig, struct linux_siginfo *out)
 {
     list_head_t *pos, *tmp;
@@ -373,8 +389,14 @@ int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
     }
 
     int qr = signal_queue_info(task, signum, info);
-    if (qr < 0)
-        return qr;
+    if (qr < 0) {
+        /* Standard signals and SIGKILL/SIGSTOP must not be lost merely
+         * because a siginfo queue exhausted RLIMIT_SIGPENDING.  They can be
+         * delivered with a basic SI_USER siginfo; queued real-time signals
+         * still report EAGAIN to their senders. */
+        if (signum >= SIGRTMIN && signum != SIGKILL && signum != SIGSTOP)
+            return qr;
+    }
     task->pending |= SIG_BIT(signum);
     wake_up(&timer_wq);
 
