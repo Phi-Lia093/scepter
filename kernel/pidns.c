@@ -12,6 +12,8 @@
 #include "kernel/process.h"
 #include "lib/string.h"
 #include "kernel/signal.h"
+#include "kernel/spinlock.h"
+#include "kernel/lockdep.h"
 
 #define PIDNS_MAX 64
 #define PIDNS_MAX_DEPTH 8
@@ -27,15 +29,21 @@ typedef struct {
 static pidns_entry_t pidns_table[PIDNS_MAX];
 static uint32_t next_pidns_id = 0x51000001u;
 static uint32_t root_pidns_id;
+static spinlock_t pidns_lock = SPINLOCK_INITIALIZER("pidns", LOCK_CLASS_PIDNS);
 
 uint32_t pidns_root_id(void)
 {
     if (!root_pidns_id) {
-        root_pidns_id = next_pidns_id++;
-        pidns_table[0].used = 1;
-        pidns_table[0].id = root_pidns_id;
-        pidns_table[0].parent = 0;
-        pidns_table[0].next_nr = 1;
+        unsigned long flags = spin_lock_irqsave(&pidns_lock);
+        if (!root_pidns_id) {
+            uint32_t id = next_pidns_id++;
+            pidns_table[0].used = 1;
+            pidns_table[0].id = id;
+            pidns_table[0].parent = 0;
+            pidns_table[0].next_nr = 1;
+            root_pidns_id = id;   /* publish after table entry is initialized */
+        }
+        spin_unlock_irqrestore(&pidns_lock, flags);
     }
     return root_pidns_id;
 }
@@ -43,24 +51,33 @@ uint32_t pidns_root_id(void)
 uint32_t pidns_create(uint32_t parent_ns)
 {
     pidns_root_id();
+    unsigned long flags = spin_lock_irqsave(&pidns_lock);
     for (int i = 0; i < PIDNS_MAX; i++) {
         if (!pidns_table[i].used) {
             pidns_table[i].used = 1;
             pidns_table[i].id = next_pidns_id++;
             pidns_table[i].parent = parent_ns;
             pidns_table[i].next_nr = 1;
-            return pidns_table[i].id;
+            uint32_t id = pidns_table[i].id;
+            spin_unlock_irqrestore(&pidns_lock, flags);
+            return id;
         }
     }
+    spin_unlock_irqrestore(&pidns_lock, flags);
     return 0;
 }
 
 static uint32_t pidns_parent(uint32_t ns)
 {
+    unsigned long flags = spin_lock_irqsave(&pidns_lock);
+    uint32_t parent = 0;
     for (int i = 0; i < PIDNS_MAX; i++)
-        if (pidns_table[i].used && pidns_table[i].id == ns)
-            return pidns_table[i].parent;
-    return 0;
+        if (pidns_table[i].used && pidns_table[i].id == ns) {
+            parent = pidns_table[i].parent;
+            break;
+        }
+    spin_unlock_irqrestore(&pidns_lock, flags);
+    return parent;
 }
 
 int pidns_is_ancestor(uint32_t anc_ns, uint32_t ns)
@@ -79,11 +96,16 @@ int pidns_is_ancestor(uint32_t anc_ns, uint32_t ns)
 
 static uint32_t pidns_alloc_nr(uint32_t ns)
 {
+    unsigned long flags = spin_lock_irqsave(&pidns_lock);
+    uint32_t nr = 1;
     for (int i = 0; i < PIDNS_MAX; i++) {
-        if (pidns_table[i].used && pidns_table[i].id == ns)
-            return pidns_table[i].next_nr++;
+        if (pidns_table[i].used && pidns_table[i].id == ns) {
+            nr = pidns_table[i].next_nr++;
+            break;
+        }
     }
-    return 1;
+    spin_unlock_irqrestore(&pidns_lock, flags);
+    return nr;
 }
 
 void pidns_init_task(task_struct_t *t)
@@ -148,10 +170,12 @@ void pidns_init_child_tids(task_struct_t *child, task_struct_t *parent,
                 child->pid = nr;
                 sched_reserve_pid(nr);
             } else {
+                unsigned long pflags = spin_lock_irqsave(&pidns_lock);
                 for (int k = 0; k < PIDNS_MAX; k++)
                     if (pidns_table[k].used && pidns_table[k].id == ids[i] &&
                         pidns_table[k].next_nr <= nr)
                         pidns_table[k].next_nr = nr + 1;
+                spin_unlock_irqrestore(&pidns_lock, pflags);
             }
         }
         child->pid_ns_ids[i] = ids[i];
@@ -252,17 +276,24 @@ task_struct_t *pidns_find_tid(uint32_t ns, int tid)
 
 int pidns_is_dead(uint32_t ns)
 {
+    int dead = 0;
+    unsigned long flags = spin_lock_irqsave(&pidns_lock);
     for (int i = 0; i < PIDNS_MAX; i++)
-        if (pidns_table[i].used && pidns_table[i].id == ns)
-            return pidns_table[i].dead;
-    return 0;
+        if (pidns_table[i].used && pidns_table[i].id == ns) {
+            dead = pidns_table[i].dead;
+            break;
+        }
+    spin_unlock_irqrestore(&pidns_lock, flags);
+    return dead;
 }
 
 void pidns_mark_dead(uint32_t ns)
 {
+    unsigned long flags = spin_lock_irqsave(&pidns_lock);
     for (int i = 0; i < PIDNS_MAX; i++)
         if (pidns_table[i].used && pidns_table[i].id == ns)
             pidns_table[i].dead = 1;
+    spin_unlock_irqrestore(&pidns_lock, flags);
 }
 
 void pidns_kill_all(uint32_t ns, task_struct_t *except)

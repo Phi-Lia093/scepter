@@ -286,6 +286,29 @@ int main(void)
             failures++;
     }
 
+    /* PID namespace table coverage: child unshares CLONE_NEWPID and forks a
+     * grandchild (namespace PID 1) which exits; exercises pidns_create,
+     * pidns_alloc_nr, pidns_table locking and namespace teardown.  If
+     * unshare is denied, skip without failing the rest of the stress. */
+    {
+        pid_t p = fork();
+        if (p == 0) {
+            if (syscall(SYS_unshare, 0x20000000u) != 0)
+                _exit(0);
+            pid_t g = fork();
+            if (g == 0) {
+                usleep(5000);
+                _exit(55);
+            }
+            int st = 0;
+            pid_t w;
+            do { w = waitpid(-1, &st, 0); } while (w < 0 && errno == EINTR);
+            _exit(w > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 55 ? 0 : 1);
+        }
+        if (!wait_status(p, 0))
+            failures++;
+    }
+
     /* select(0) timer waits and longer nanosleeps. */
     for (int i = 0; i < 8; i++) {
         struct timeval tv;

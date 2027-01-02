@@ -383,7 +383,7 @@ void ptrace_tracer_exit(task_struct_t *tracer, task_struct_t *tracee)
         tracee->ptrace_regs = NULL;
         tracee->stop_sig = 0;
         tracee->stop_reported = 0;
-        tracee->state = TASK_READY;
+        sched_set_state(tracee, TASK_READY);
     }
 }
 
@@ -426,7 +426,7 @@ static int ptrace_resume(task_struct_t *t, int request, uint32_t data)
     }
     t->ptrace_stopped = 0;
     t->stop_reported = 0;
-    t->state = TASK_READY;
+    sched_set_state(t, TASK_READY);
     wake_up(&t->wait);
     return 0;
 }
@@ -485,7 +485,7 @@ int sys_ptrace(int request, int pid, void *addr, void *data)
         t->ptrace_syscall_phase = 0;
         t->ptrace_stopped = 0;
         if (t->state == TASK_STOPPED) {
-            t->state = TASK_READY;
+            sched_set_state(t, TASK_READY);
             t->stop_sig = 0;
             t->stop_reported = 0;
             t->continued = 0;
@@ -765,7 +765,7 @@ int sys_ptrace(int request, int pid, void *addr, void *data)
             t->ptrace_stopped = 0;
             t->ptrace_regs = NULL;
             t->stop_reported = 0;
-            t->state = TASK_READY;
+            sched_set_state(t, TASK_READY);
         } else {
             t->ptrace_traced = 0;
             (void)send_signal_info(t->pid, SIGKILL, NULL);
@@ -793,7 +793,7 @@ int sys_ptrace(int request, int pid, void *addr, void *data)
         t->ptrace_stopped = 0;
         t->ptrace_regs = NULL;
         t->stop_reported = 0;
-        t->state = TASK_READY;
+        sched_set_state(t, TASK_READY);
         ptrace_restore_parent(t);
         if (kind != PTRACE_STOP_SIGNAL && (uint32_t)(uintptr_t)data > 0)
             (void)send_signal_info(t->pid, (int)(uintptr_t)data, NULL);

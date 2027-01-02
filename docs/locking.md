@@ -140,7 +140,9 @@ lock (`signal_lock_irqsave`, class 112) for send/pending/sigqueue/signal
 syscalls; P3.4 extends it to do_signal pending consumption/action snapshots and
 external pending consumers via `signal_take_*`/`signal_raise_pending()`;
 RT siginfo allocation/free, user copies, do_exit and schedule happen outside
-it.  P3.7 adds a per-parent children lock (class 6) for `children`/`sibling` list
+it.  P3.8 adds a pidns table lock (class 113), publishing root under lock and
+protecting create/parent/alloc/dead state, plus ptrace state transitions via
+`sched_set_state()`.  P3.7 adds a per-parent children lock (class 6) for `children`/`sibling` list
 operations: exit reparent/auto-reap, fork add, ptrace moves, and wait4/waitid
 children snapshots (reaping through helpers; destructors outside lock).
 P3.6 adds scheduler task-state helpers (`sched_set_state`/`sched_mark_zombie`/

@@ -25,7 +25,7 @@ last verified mode (UP, non-preemptible) until its own gate says otherwise.
 | P0 | baseline, config scaffolding (`ARCH`, `CONFIG_*`, `QEMU_SMP`/`MACHINE`), P0 test | **done** | `d5b3fb8` | `bash tools/test_p0.sh` (+ `P0_MATRIX=1`) |
 | P1 | mechanical `/arch/ia32` split (no behaviour change) | **done** | `ba91784` | `bash tools/test_p1.sh` (+ `P1_MATRIX=1`) |
 | P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | **done** | `f38f1a6` | `bash tools/test_p2.sh` (+ `P2_MATRIX=1 P2_DEBUG_MATRIX=1`) |
-| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.7 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
+| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.8 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
 | P4 | UP preemption (voluntary then tick) | pending | | |
 | P5 | per-CPU model, still CPU0 online | pending | | |
 | P6 | AP trampoline/INIT-SIPI, parked APs, IPIs/TLB shootdown | pending | | |
@@ -683,7 +683,57 @@ checks)**.
   P5/P6); AHCI/driver state, pagecache/VMA/swap, VFS/files/events, IPC/AIO/
   net/futex PI/ptrace and console/panic remain P3.8+.
 
-## P3.8–P8 — pending
+### P3.8 — pidns table lock and remaining task-state transitions (done)
+
+Delivered in the P3.8 commit:
+
+* **PID namespace table lock:** `pidns_lock` (`LOCK_CLASS_PIDNS=113`, between
+  signal 112 and waitqueue 115).  `pidns_root_id()` publishes Root only after
+  initializing entry 0 under the lock; `pidns_create`, `pidns_parent`,
+  `pidns_alloc_nr`, requested-TID `next_nr` updates,
+  `pidns_is_dead`/`mark_dead` all take it.  `pidns_init_child_tids`,
+  `pidns_find_tgid/tid`, `pidns_nr_in/tgid_in` and `pidns_kill_all` remain
+  task-list/lock-reader paths; callers must not hold pidns lock across them.
+* **Ptrace state transitions:** ptrace tracee exit/release, resume, attach
+  STOPPED->READY, KILL and DETACH use `sched_set_state()` so task state is
+  changed under `sched_lock`; signal STOPPED/READY transitions were already
+  converted in P3.6.
+* **Stress addition:** a child unshares `CLONE_NEWPID`, forks a grandchild
+  (namespace PID 1) which exits 55 and is reaped with `waitpid(-1)`; exercises
+  `pidns_create`/`pidns_alloc_nr`/table locking and namespace teardown (skipped
+  without failing if unshare is denied), plus all earlier phases.
+
+### P3.8 verification record
+
+Run: `P3_MATRIX=1 P3_DEBUG_MATRIX=1 bash tools/test_p3.sh` — **PASS (9
+checks)**.
+
+* Default and DEBUG_LOCKS stress: `P3STRESS PASS (0 failures)`.
+* DEBUG_LOCKS: `[LOCKDEP] order selftest PASS (violations=1)`; no lock
+  warnings or `[ATOMIC]` reports (including the pidns root/child path).
+* Default and DEBUG_LOCKS model matrices: all five models PASS.
+* Kernel SHA-256 `a15368ce7a0e9342af4c513b88bb5e457db667bdb4c629d4f64b1b9a037cc769`,
+  image SHA-256 `f3b4ee2844d0719df9ee2269b1d85504deb458b66c7847fb2279d3203c075d7c`,
+  stress init SHA-256 `434349ea2445b07f08ff980147cbe020ff611783bbb35956a518f8d7c984ea62`
+  (`build/p3-baseline.txt`; logs `build/p3-*`).
+
+### P3.8 deviations / remaining P3 work
+
+* Task lookups still return unpinned pointers; `sys_tkill`/`tgkill`/
+  `rt_sigqueueinfo` read task state/sighand without refs; wait stop/continue
+  flags (`stop_reported`/`continued`) are direct writes; per-CPU/task pinning
+  is P5.  PID namespace group/session edge translation remains incomplete as
+  documented in `docs/syscall-plan.md`.
+* `mm/highmem.c` retains nested irq_save kmap slots (needs per-CPU kmap in
+  P5/P6); AHCI/driver state remains.
+* Core MM shared state (pagecache, VMA/mmap, page tables/COW, swap) and VFS/
+  files/pipe/events/block, IPC/AIO/net/futex PI/ptrace and console/panic are
+  still pending.  P3.9 starts the MM side: pagecache + VMA/mmap locking.
+* P3 is not yet at its gate: all tests are green and lockdep is clean, but
+  lock coverage of the remaining subsystems and a full no-raw-irq audit are
+  still required before P4.
+
+## P3.9–P8 — pending
 
 Each Part's exact deliverables, gates and risks are in the audit plan:
 §7 (P0–P8), §6.5/§6.6 (memory/AP boot), §6.8/§6.9 (locking/transitional

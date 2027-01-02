@@ -8,6 +8,7 @@
  * and must preserve this ordering. */
 #define LOCK_CLASS_CHILDREN    6
 #define LOCK_CLASS_SIGNAL      112
+#define LOCK_CLASS_PIDNS       113
 #define LOCK_CLASS_WAIT        115
 #define LOCK_CLASS_MUTEX       116
 #define LOCK_CLASS_SCHED       118
