@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "lib/list.h"
+#include "kernel/spinlock.h"
+#include "kernel/lockdep.h"
 #include "fs/fs.h"
 #include "kernel/signal.h"
 #include "linux/signal.h"
@@ -40,13 +42,21 @@ typedef enum {
  * Wait Queue Head (forward declaration of the waiter type is below)
  * ========================================================================= */
 
-/* A wait queue head – a linked list of wait_queue_t nodes.
- * Defined before task_struct so tasks can embed one. */
+/* A wait queue head – a lock-protected list of wait_queue_t nodes.
+ * Defined before task_struct so tasks can embed one.  Waiters are stack
+ * nodes only while linked; wake_up() removes and clears them before return. */
 typedef struct {
+    spinlock_t lock;
     list_head_t task_list;
 } wait_queue_head_t;
 
-#define init_waitqueue_head(wq) INIT_LIST_HEAD(&(wq)->task_list)
+static inline void waitqueue_head_init(wait_queue_head_t *wq)
+{
+    spin_lock_init(&wq->lock, "waitqueue", LOCK_CLASS_WAIT);
+    INIT_LIST_HEAD(&wq->task_list);
+}
+
+#define init_waitqueue_head(wq) waitqueue_head_init(wq)
 
 /* =========================================================================
  * Memory Management Structure (Per-Process)
@@ -497,6 +507,10 @@ void sleep_on(wait_queue_head_t *wq);
  * Safe to call from interrupt context (IRQ handlers run with IF=0).
  */
 void wake_up(wait_queue_head_t *wq);
+
+/* P3.1 scheduler hooks used by the lock-safe waitqueue protocol. */
+void sched_wake_task(task_struct_t *task);
+void sched_block_current(void);
 
 /* =========================================================================
  * Context Switching (implemented in context.s)

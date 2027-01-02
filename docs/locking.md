@@ -1,9 +1,9 @@
 # Locking and atomic-context rules (SMP/preemption target)
 
-Status: **P2 primitives and first locks are implemented** (see
-[smp-progress.md](smp-progress.md)); the legacy IF=0/sleep_on model is still
-in use outside the converted buddy/slab/kmsg/printk paths until P3.  This is
-the contract for every lock and critical section.  See
+Status: **P2 primitives and first locks plus P3.1 waitqueue/scheduler core
+locks are implemented** (see [smp-progress.md](smp-progress.md)); the legacy
+IF=0 model and remaining subsystems are converted in P3.2+.  This is the
+contract for every lock and critical section.  See
 [smp-preempt-audit.md](smp-preempt-audit.md) for the audit and phased rollout.
 
 This file is the contract every new lock and every changed critical section
@@ -127,6 +127,16 @@ Document for each lock whether its users are task-only, IRQ-only, or both.
 `include/kernel/mutex.h`, `include/kernel/wait.h`, `include/kernel/refcount.h`,
 `include/kernel/preempt.h`, `include/kernel/percpu.h`, and
 `kernel/lockdep.c` (lockdep-lite; `CONFIG_DEBUG_LOCKS=1`).
+
+P3.1 adds: lock-safe legacy wait queues (`wait_queue_head_t.lock`,
+`sleep_on`/`wake_up` under `LOCK_CLASS_WAIT=115`), and a single
+tasklist/scheduler lock (`sched_lock`, `LOCK_CLASS_SCHED=118`) covering
+`task_list`/`next_pid`/`current`/state/pick/reap collection, dropped before
+`switch_to()` and before freeing reaped tasks.  `LOCK_CLASS_MUTEX=116` is the
+mutex internal wait lock.  Implemented class IDs currently are:
+WAIT=115, MUTEX=116, SCHED=118, PRINTK=119, KMSG=120, SLAB=75, DMA=76,
+BUDDY=80, HIGHMEM=90, RESOURCE=100.  P3.2+ fills the remaining canonical
+classes and updates this table.
 
 * `arch/ia32/include/arch/atomic.h`: `atomic_t`, `atomic64_t` only when
   needed, `arch_atomic_*`, `cmpxchg`, `xchg`, `fetch_add/sub`,

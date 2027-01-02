@@ -6,8 +6,9 @@
 /* Canonical lock classes (outer -> inner).  Keep in sync with docs/locking.md.
  * P2 only registers the locks converted in P2; P3 adds the remaining classes
  * and must preserve this ordering. */
-#define LOCK_CLASS_MUTEX       40
-#define LOCK_CLASS_WAIT        45
+#define LOCK_CLASS_WAIT        115
+#define LOCK_CLASS_MUTEX       116
+#define LOCK_CLASS_SCHED       118
 #define LOCK_CLASS_SLAB        75
 #define LOCK_CLASS_DMA         76
 #define LOCK_CLASS_BUDDY       80

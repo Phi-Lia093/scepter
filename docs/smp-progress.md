@@ -24,8 +24,8 @@ last verified mode (UP, non-preemptible) until its own gate says otherwise.
 | --- | --- | --- | --- | --- |
 | P0 | baseline, config scaffolding (`ARCH`, `CONFIG_*`, `QEMU_SMP`/`MACHINE`), P0 test | **done** | `d5b3fb8` | `bash tools/test_p0.sh` (+ `P0_MATRIX=1`) |
 | P1 | mechanical `/arch/ia32` split (no behaviour change) | **done** | `ba91784` | `bash tools/test_p1.sh` (+ `P1_MATRIX=1`) |
-| P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | **done** | see git log | `bash tools/test_p2.sh` (+ `P2_MATRIX=1 P2_DEBUG_MATRIX=1`) |
-| P3 | lock coverage under UP non-preemptible | pending | | |
+| P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | **done** | `f38f1a6` | `bash tools/test_p2.sh` (+ `P2_MATRIX=1 P2_DEBUG_MATRIX=1`) |
+| P3 | lock coverage under UP non-preemptible | **in progress (P3.1 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
 | P4 | UP preemption (voluntary then tick) | pending | | |
 | P5 | per-CPU model, still CPU0 online | pending | | |
 | P6 | AP trampoline/INIT-SIPI, parked APs, IPIs/TLB shootdown | pending | | |
@@ -246,7 +246,84 @@ checks)**.
   `current` conversion are P5.
 * `CONFIG_DEBUG_LOCKS` changes `lockdep`/magic checks but not the ABI.
 
-## P3–P8 — pending
+## P3 — lock coverage (in progress)
+
+### P3.1 — waitqueues + scheduler/tasklist core (done)
+
+Delivered in the P3.1 commit:
+
+* **Lock-safe legacy wait queues:** `wait_queue_head_t` now owns a ticket
+  spinlock (`LOCK_CLASS_WAIT`, 115); `init_waitqueue_head()` initializes it.
+  `sleep_on()` registers the stack waiter and marks the task `TASK_BLOCKED`
+  under the queue lock, drops it before `schedule()`, then cleans up under the
+  lock.  `wake_up()` removes/clears waiters and wakes each task under the
+  queue lock via `sched_wake_task()`.  No waiter node is left wakeable after
+  `sleep_on()` returns.  `task->wait`, `timer_wq`, `select_wq`, `lock_wq`,
+  pipe/event/tty/char/AHCI/net queues all use the same initializer.
+* **Scheduler/tasklist core lock:** `sched_lock` (`LOCK_CLASS_SCHED`, 118)
+  protects `task_list`, `next_pid`, `current`/task-state transitions,
+  scheduler class/accounting updates, `pick_next_task()` and task lookup.
+  `add_task`, `remove_task`, `find_task_by_pid`, `sched_reserve_pid`,
+  `alloc_task` pid assignment and the `pick_next_task()` wrapper take it with
+  irqsave.  `schedule()` holds it across reap collection/pick/state/
+  `current`/TSS/CR3/TLS/FPU/debug-reg updates, drops it **before**
+  `switch_to()` and before freeing reaped tasks.  `reap_thread_zombies_locked`
+  moves zombie tasks to a local list; `free_reaped_tasks` runs destructors
+  outside the lock (closing files/wait queues must not nest in sched lock).
+* **Lock order:** waitqueue (115) -> sched (118); mutex internal wait lock is
+  116.  `sched_wake_task`/`sched_block_current` are the only task-state hooks
+  taken under a waitqueue lock; `find_task_by_pid` is not called under sched
+  lock.
+* **Stress test:** `tests/user/p3_stress.c` runs as a custom `/init`
+  (initramfs) and exercises 12 rounds of fork/exit/usleep/wait, blocking
+  pipe read/write (4096 bytes each), pause woken by 3 SIGUSR1 signals, 8
+  select(0) timer waits and a 15 ms nanosleep; prints `P3STRESS PASS (0
+  failures)` and powers off via reboot.  `tools/test_p3.sh` builds it with
+  the musl toolchain, creates a custom initramfs/image, and runs it on both
+  default and `CONFIG_DEBUG_LOCKS=1` kernels, then runs optional model
+  matrices and restores the default kernel/initramfs/image.
+
+### P3.1 verification record
+
+Run: `P3_MATRIX=1 P3_DEBUG_MATRIX=1 bash tools/test_p3.sh` — **PASS (9
+checks)**.
+
+* Config defaults unchanged; SMP/PREEMPT/BKL still gated; arch boundary PASS;
+  default clean build/image/validate PASS.
+* Default stress boot: `P3STRESS BEGIN`, `P3STRESS PASS (0 failures)`,
+  `[CONC] selftest PASS`; no lockdep/atomic/panic markers.
+* Default model matrix: all 5 models PASS with no lock warnings.
+* DEBUG_LOCKS stress boot: `P3STRESS PASS (0 failures)`,
+  `[LOCKDEP] order selftest PASS (violations=1)`, `[CONC] selftest PASS`;
+  no lock-order/identity/IRQ violations or `[ATOMIC]` warnings during the
+  fork/pipe/signal/sleep stress.
+* DEBUG_LOCKS model matrix: all 5 models PASS with no lock warnings.
+* Default kernel/image restored at end.  Kernel SHA-256
+  `e4d03ccfadbfae508b21c58f575a942f4f190d82a3e943cc02813f3dcbc89186`,
+  image SHA-256 `3cc7a40e9577f4ac81142ec272f603b3b2de9aa9cb93ec4b504fc7c2e0a6f95d`,
+  stress init SHA-256 `8ed3a66597d994eb19521bc48dc812dd5a5e6f85dea3b7c5340b6627661d2121`
+  (`build/p3-baseline.txt`; logs `build/p3-*`).
+
+### P3.1 deviations / remaining P3 work
+
+* Condition checks remain outside the waitqueue lock (legacy callers still
+  rely on IF=0 for the check/sleep atomicity); full condition-lock +
+  `TASK_WAKING`/refcounted-waiter protocol is required before P4 preemption
+  and P5 SMP.  Waiters are still stack nodes (removed before return).
+* `timer_tick()`, signal/kill paths, `task_list_head()` raw iterations
+  (signal/process/pidns/cgroup/futex/sysvipc/posix_timer/syscall) and
+  `find_task_by_pid()` returning an unpinned pointer are not fully locked;
+  P3.2 covers timer tick, signals, exit/reap handshake and task-list readers.
+* MM/refcounts/VMA/page tables/pagecache/swap (P3.2), VFS/files/pipe/events/
+  block (P3.3), IPC/AIO/net/perf/futex/PI/ptrace (P3.4), and remaining
+  drivers/console/panic (P3.5) are still pending; P3 is not complete.
+* `sched_lock` is one combined tasklist+scheduler lock in P3.1 (class 118,
+  "outer" tasklist class is not separately modeled yet); P5 splits
+  tasklist/pid/rq with per-CPU runqueues and pins lookup results.
+* `wake_up()` takes `sched_lock` once per waiter while holding the queue
+  lock; fine for UP/P3.1, optimize/hand-off in P5.
+
+## P3.2–P8 — pending
 
 Each Part's exact deliverables, gates and risks are in the audit plan:
 §7 (P0–P8), §6.5/§6.6 (memory/AP boot), §6.8/§6.9 (locking/transitional

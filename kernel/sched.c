@@ -3,6 +3,8 @@
  * ============================================================================ */
 
 #include "kernel/sched.h"
+#include "kernel/spinlock.h"
+#include "kernel/lockdep.h"
 #include "kernel/process.h"
 #include "kernel/pidns.h"
 #include "kernel/rseq.h"
@@ -39,6 +41,12 @@ task_struct_t *current = &kernel_task;
 
 /* Next PID to assign */
 static uint32_t next_pid = 1;
+
+/* P3.1: protects task_list, next_pid, current/state transitions and the
+ * scheduler-class/accounting fields.  Task lookup/insert/remove take it with
+ * irqsave; schedule() drops it before switch_to and before freeing zombies.
+ * P5 splits tasklist/pid/rq lock domains with per-CPU runqueues. */
+static spinlock_t sched_lock = SPINLOCK_INITIALIZER("sched", LOCK_CLASS_SCHED);
 
 /* ============================================================================
  * Memory Management Initialization
@@ -453,8 +461,12 @@ task_struct_t *alloc_task(void)
     init_waitqueue_head(&task->wait);
     
     /* Assign a per-thread tid and a process/task-group id. */
-    task->pid = next_pid++;
-    task->tgid = task->pid;
+    {
+        unsigned long pid_flags = spin_lock_irqsave(&sched_lock);
+        task->pid = next_pid++;
+        task->tgid = task->pid;
+        spin_unlock_irqrestore(&sched_lock, pid_flags);
+    }
     task->pi_policy = -1;
     task->sched_vruntime = 0;
     pidns_init_task(task);
@@ -565,13 +577,16 @@ void free_task(task_struct_t *task)
 void add_task(task_struct_t *task)
 {
     if (!task) return;
-    
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
     list_add_tail(&task->task_list, &task_list);
+    spin_unlock_irqrestore(&sched_lock, flags);
 }
 
 void sched_reserve_pid(uint32_t pid)
 {
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
     if (pid >= next_pid) next_pid = pid + 1;
+    spin_unlock_irqrestore(&sched_lock, flags);
 }
 
 /* Accessor so other kernel subsystems (e.g. signal.c) can iterate the
@@ -658,13 +673,14 @@ void timer_tick(int in_user)
 task_struct_t *find_task_by_pid(uint32_t pid)
 {
     list_head_t *pos;
+    task_struct_t *found = NULL;
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
     list_for_each(pos, &task_list) {
         task_struct_t *task = list_entry(pos, task_struct_t, task_list);
-        if (task->pid == pid) {
-            return task;
-        }
+        if (task->pid == pid) { found = task; break; }
     }
-    return NULL;
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return found;
 }
 
 /* ============================================================================
@@ -684,53 +700,75 @@ task_struct_t *find_task_by_pid(uint32_t pid)
 void sleep_on(wait_queue_head_t *wq)
 {
     wait_queue_t wait;
+    unsigned long flags;
+
     wait.task = current;
     wait.active = 1;
     INIT_LIST_HEAD(&wait.node);
-    current->wait_node = &wait;
 
+    flags = spin_lock_irqsave(&wq->lock);
+    current->wait_node = &wait;
     list_add_tail(&wait.node, &wq->task_list);
-    current->state = TASK_BLOCKED;
+    sched_block_current();          /* WAIT -> SCHED lock order */
+    spin_unlock_irqrestore(&wq->lock, flags);
+
     schedule();
 
-    /* Woken up: wake_up() may already have removed our node. */
+    /* Woken up: wake_up() normally removed our node already; clean up on
+     * any other return path while holding the queue lock. */
+    flags = spin_lock_irqsave(&wq->lock);
     if (wait.active) {
         wait.active = 0;
         list_del(&wait.node);
     }
     current->wait_node = NULL;
+    spin_unlock_irqrestore(&wq->lock, flags);
 }
 
-/**
- * wake_up - Wake all tasks sleeping on a wait queue and clear it.
- *
- * Safe to call from interrupt context: IRQ handlers (kbd, pit) run with
- * IF=0 so list manipulation is atomic on this single-CPU kernel.
- */
+void sched_wake_task(task_struct_t *task)
+{
+    if (!task)
+        return;
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
+    if (task->state == TASK_BLOCKED) {
+        task->state = TASK_READY;
+        if (!sched_is_rt(task) && task->sched_vruntime < sched_min_vruntime)
+            task->sched_vruntime = sched_min_vruntime;
+        task->sched_slice_left = 0;
+    }
+    spin_unlock_irqrestore(&sched_lock, flags);
+}
+
+void sched_block_current(void)
+{
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
+    current->state = TASK_BLOCKED;
+    spin_unlock_irqrestore(&sched_lock, flags);
+}
+
 void wake_up(wait_queue_head_t *wq)
 {
     list_head_t *pos, *tmp;
+    unsigned long flags = spin_lock_irqsave(&wq->lock);
     list_for_each_safe(pos, tmp, &wq->task_list) {
         wait_queue_t *w = list_entry(pos, wait_queue_t, node);
-        if (w->task && w->task->state == TASK_BLOCKED) {
-            w->task->state = TASK_READY;
-            if (!sched_is_rt(w->task) &&
-                w->task->sched_vruntime < sched_min_vruntime)
-                w->task->sched_vruntime = sched_min_vruntime;
-            w->task->sched_slice_left = 0;
-        }
-        if (w->task && w->task->wait_node == w)
-            w->task->wait_node = NULL;
-        w->active = 0;
         list_del(&w->node);
+        w->active = 0;
+        if (w->task) {
+            if (w->task->wait_node == w)
+                w->task->wait_node = NULL;
+            sched_wake_task(w->task);   /* WAIT -> SCHED */
+        }
     }
+    spin_unlock_irqrestore(&wq->lock, flags);
 }
 
 void remove_task(task_struct_t *task)
 {
     if (!task || task == &kernel_task) return;
-    
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
     list_del(&task->task_list);
+    spin_unlock_irqrestore(&sched_lock, flags);
 }
 
 /* ============================================================================
@@ -920,7 +958,7 @@ static task_struct_t *sched_pick_normal(task_struct_t *cur, int *any_nonidle)
     return best;
 }
 
-task_struct_t *pick_next_task(void)
+static task_struct_t *pick_next_task_locked(void)
 {
     /* A frozen or CPU-disallowed current task must yield. */
     if (current && current->pid != 0 &&
@@ -977,7 +1015,15 @@ task_struct_t *pick_next_task(void)
     return &kernel_task;
 }
 
-static void reap_thread_zombies(void)
+task_struct_t *pick_next_task(void)
+{
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
+    task_struct_t *task = pick_next_task_locked();
+    spin_unlock_irqrestore(&sched_lock, flags);
+    return task;
+}
+
+static void reap_thread_zombies_locked(list_head_t *dead)
 {
     list_head_t *pos, *tmp;
     list_for_each_safe(pos, tmp, &task_list) {
@@ -987,8 +1033,20 @@ static void reap_thread_zombies(void)
         if (t->state == TASK_ZOMBIE && t->thread_reap &&
             !t->wait_node) {
             list_del(&t->task_list);
-            free_task(t);
+            list_add_tail(&t->task_list, dead);
         }
+    }
+}
+
+/* Destructors run after sched_lock is dropped: closing files/Wait queues/
+ * allocator locks must never nest inside the scheduler lock. */
+static void free_reaped_tasks(list_head_t *dead)
+{
+    list_head_t *pos, *tmp;
+    list_for_each_safe(pos, tmp, dead) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        list_del(&t->task_list);
+        free_task(t);
     }
 }
 
@@ -1005,18 +1063,24 @@ static void debugreg_load(task_struct_t *t)
 
 void schedule(void)
 {
-    reap_thread_zombies();
+    list_head_t dead;
+    INIT_LIST_HEAD(&dead);
+
+    unsigned long flags = spin_lock_irqsave(&sched_lock);
+    reap_thread_zombies_locked(&dead);
     task_struct_t *prev = current;
-    task_struct_t *next = pick_next_task();
-    
+    task_struct_t *next = pick_next_task_locked();
     if (next == prev) {
+        spin_unlock_irqrestore(&sched_lock, flags);
+        free_reaped_tasks(&dead);
         return;
     }
+
     if (prev && prev->pid != 0) rseq_on_preempt(prev);
-    
+
     /* Update states.  The idle (kernel) task yields the CPU permanently
-     * once user tasks exist; pick_next_task's fallback still returns it
-     * when nothing else is runnable, so the kernel idles in sti;hlt. */
+     * once user tasks exist; pick_next_task_locked's fallback still returns
+     * it when nothing else is runnable, so the kernel idles in sti;hlt. */
     if (prev->state == TASK_RUNNING) {
         if (prev->pid == 0 && next->pid != 0) {
             prev->state = TASK_BLOCKED;
@@ -1038,14 +1102,10 @@ void schedule(void)
             next->sched_vruntime = sched_min_vruntime;
     }
     if (prev && prev->pid != 0) prev->perf_ctx_switches++;
-    
-    /* Update current */
+
     current = next;
-    
-    /* Update the ring-0 stack used for user->kernel transitions.
-     * This is CRITICAL for ring-3 tasks: when a timer fires while PID N is
-     * in ring 3, the CPU uses TSS.esp0 as the ring-0 stack pointer.
-     * If esp0 points to the wrong stack, the interrupt frame goes to garbage. */
+
+    /* Update the ring-0 stack used for user->kernel transitions. */
     if (next->pid != 0) {
         set_kernel_stack(next->kernel_stack + KERNEL_STACK_SIZE);
     }
@@ -1054,26 +1114,20 @@ void schedule(void)
     /* Get CR3 (physical address of page directory) */
     uint32_t new_cr3;
     if (next->pid == 0) {
-        /* Kernel task: use stored physical address directly */
         new_cr3 = kernel_pgdir_phys();
     } else {
         new_cr3 = mmu_get_pgd_phys(next);
     }
-    
-    /* Install the incoming task's TLS base in the shared GDT slot.  The
-     * task's user GS selector is restored by its interrupt/syscall return
-     * path after the switch. */
-    tls_switch(next);
 
-    /* Eagerly swap x87/FXSR state.  The kernel never uses the FPU, so it is
-     * safe to load the next task's state before the stack/CR3 switch. */
+    tls_switch(next);
     fpu_save_task(prev);
     fpu_restore_task(next);
-
-    /* Per-task i386 hardware debug registers (DR0-DR3, DR6, DR7). */
     debugreg_load(next);
 
-    /* Perform context switch */
+    /* Never call switch_to() while holding sched_lock: the next task does
+     * not own this lock and would resume without a matching unlock. */
+    spin_unlock_irqrestore(&sched_lock, flags);
+    free_reaped_tasks(&dead);
     switch_to(&prev->kernel_esp, next->kernel_esp, new_cr3);
 }
 
