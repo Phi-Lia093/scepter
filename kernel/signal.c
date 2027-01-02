@@ -387,6 +387,58 @@ int signal_dequeue_siginfo(task_struct_t *task, int sig, struct linux_siginfo *o
     return found;
 }
 
+uint64_t signal_pending_mask(task_struct_t *task, uint64_t mask)
+{
+    if (!task) return 0;
+    unsigned long flags = signal_lock_irqsave();
+    uint64_t v = task->pending & mask;
+    signal_unlock_irqrestore(flags);
+    return v;
+}
+
+void signal_raise_pending(task_struct_t *task, int sig)
+{
+    if (!task || sig < 1 || sig >= NSIG) return;
+    unsigned long flags = signal_lock_irqsave();
+    task->pending |= SIG_BIT(sig);
+    signal_unlock_irqrestore(flags);
+}
+
+int signal_take_pending(task_struct_t *task, int sig, struct linux_siginfo *out)
+{
+    if (!task || sig < 1 || sig >= NSIG) return 0;
+    sigqueue_node_t *victim = NULL;
+    unsigned long flags = signal_lock_irqsave();
+    task->pending &= ~SIG_BIT(sig);
+    int found = signal_dequeue_siginfo_locked(task, sig, out, &victim);
+    signal_unlock_irqrestore(flags);
+    if (victim)
+        kfree(victim);
+    return found;
+}
+
+/* Returns -1 if sig is not pending+unblocked (caller continues scanning),
+ * 0 if taken with no queued siginfo (caller fills a default siginfo),
+ * 1 if taken with queued siginfo copied into out. */
+int signal_take_deliverable(task_struct_t *task, int sig,
+                            struct linux_siginfo *out)
+{
+    if (!task || sig < 1 || sig >= NSIG) return -1;
+    uint64_t mask = SIG_BIT(sig);
+    sigqueue_node_t *victim = NULL;
+    unsigned long flags = signal_lock_irqsave();
+    if (!(task->pending & mask) || (task->blocked & mask)) {
+        signal_unlock_irqrestore(flags);
+        return -1;
+    }
+    task->pending &= ~mask;
+    int found = signal_dequeue_siginfo_locked(task, sig, out, &victim);
+    signal_unlock_irqrestore(flags);
+    if (victim)
+        kfree(victim);
+    return found ? 1 : 0;
+}
+
 static int signal_queue_info_locked(task_struct_t *task, int sig,
                                     const struct linux_siginfo *info,
                                     sigqueue_node_t *n, int *node_used)
@@ -1077,7 +1129,9 @@ int sys_sigreturn(registers_t *regs)
     if (copy_from_user(&frame, (void *)frame_addr, sizeof(frame)) < 0)
         return sigreturn_force_segv(regs);
 
+    unsigned long sflags = signal_lock_irqsave();
     current->blocked = linux_mask_to_kernel((uint64_t)frame.sc.oldmask);
+    signal_unlock_irqrestore(sflags);
     uint32_t saved_eax = frame.sc.eax;
     int r = restore_sigcontext(regs, &frame.sc);
     restore_signal_fpu(&frame.sc);
@@ -1100,10 +1154,12 @@ int sys_rt_sigreturn(registers_t *regs)
     if (copy_from_user(&frame, (void *)frame_addr, sizeof(frame)) < 0)
         return sigreturn_force_segv(regs);
 
+    unsigned long rflags = signal_lock_irqsave();
     current->blocked = linux_mask_to_kernel(
         (uint64_t)frame.uc.uc_sigmask[0] |
         ((uint64_t)frame.uc.uc_sigmask[1] << 32));
     apply_altstack(current, &frame.uc.uc_stack);
+    signal_unlock_irqrestore(rflags);
     uint32_t saved_eax = frame.uc.uc_mcontext.eax;
     int r = restore_sigcontext(regs, &frame.uc.uc_mcontext);
     restore_signal_fpu(&frame.uc.uc_mcontext);
@@ -1176,20 +1232,16 @@ void do_signal(registers_t *regs)
         task->ptrace_orig_eax = was_syscall ? task->syscall_nr : 0xffffffffu;
 
 restart_scan:
-    if (task->pending == 0)
+    if (signal_pending_mask(task, ~0ULL) == 0)
         return;
 
     for (int sig = 1; sig < NSIG; sig++) {
         uint64_t mask = SIG_BIT(sig);
-        if (!(task->pending & mask))
-            continue;
-        if (task->blocked & mask)
-            continue;
-
-        /* Consume the signal now and take any queued siginfo payload. */
-        task->pending &= ~mask;
         struct linux_siginfo sig_info;
-        if (!signal_dequeue_siginfo(task, sig, &sig_info))
+        int tr = signal_take_deliverable(task, sig, &sig_info);
+        if (tr < 0)
+            continue;
+        if (tr == 0)
             fill_siginfo(&sig_info, sig);
 
         /* Traced tasks report a signal-delivery-stop before disposition.
@@ -1201,13 +1253,15 @@ restart_scan:
                 continue;
             }
             if (rs != sig) {
-                task->pending |= SIG_BIT(rs);
+                signal_raise_pending(task, rs);
                 goto restart_scan;
             }
             memcpy(&sig_info, task->ptrace_siginfo, sizeof(sig_info));
         }
 
+        unsigned long sflags = signal_lock_irqsave();
         uint32_t handler = task->sighand->handlers[sig];
+        signal_unlock_irqrestore(sflags);
 
         /* Ignored? */
         if (handler == SIG_IGN) {
@@ -1224,10 +1278,12 @@ restart_scan:
             }
             if (sig_default_stops(sig)) {
                 /* Stop the task.  It resumes (here) when SIGCONT arrives. */
+                sflags = signal_lock_irqsave();
                 task->state = TASK_STOPPED;
                 task->stop_sig = sig;
                 task->stop_reported = 0;
                 task->continued = 0;
+                signal_unlock_irqrestore(sflags);
 
                 /* Notify/wake a parent waiting in waitpid(WUNTRACED). */
                 task_struct_t *parent = find_task_by_pid(task->ppid);
@@ -1244,10 +1300,11 @@ restart_scan:
             continue;                       /* default ignore: SIGCHLD, ... */
         }
 
-        /* Catchable handler. */
+        /* Catchable handler: snapshot mutable action/mask state under the
+         * signal lock; user-frame preparation runs outside it. */
+        sflags = signal_lock_irqsave();
         if (task->sighand->hflags[sig] & SA_RESETHAND)
             task->sighand->handlers[sig] = SIG_DFL;
-
         uint32_t flags = task->sighand->hflags[sig];
         uint64_t old_blocked = task->blocked;
         if (task->sigsuspend_active) {
@@ -1257,6 +1314,8 @@ restart_scan:
         uint64_t add = task->sighand->hmask[sig];
         if (!(flags & SA_NODEFER))
             add |= mask;
+        uint32_t restorer = task->sighand->restorer[sig];
+        signal_unlock_irqrestore(sflags);
 
         uint32_t old_esp = REGS_USER_SP(regs);
         uint32_t signal_esp = old_esp;
@@ -1283,7 +1342,6 @@ restart_scan:
             REGS_IP(regs) = task->syscall_eip - 2;
         }
 
-        uint32_t restorer = task->sighand->restorer[sig];
         uint32_t frame_addr, frame_size, fpu_addr = 0;
         uint32_t pinfo = 0, puc = 0;
         int have_fpu = cpu_has_feature(CPU_FEAT_FPU);
@@ -1375,11 +1433,11 @@ restart_scan:
             regs->ecx = 0;
         }
 
+        sflags = signal_lock_irqsave();
         task->blocked |= add;
+        signal_unlock_irqrestore(sflags);
         REGS_USER_SP(regs) = frame_addr;
         REGS_IP(regs) = handler;
         return;
     }
 }
-
-

@@ -355,7 +355,7 @@ void ptrace_fork_event(task_struct_t *parent, task_struct_t *child,
     child->ptracer_pid = parent->ptracer_pid;
     child->ptrace_options = 0;
     child->ptrace_syscall_trace = 0;
-    child->pending |= SIG_BIT(SIGSTOP);
+    signal_raise_pending(child, SIGSTOP);
     if (tracer && tracer != child && tracer != parent) {
         list_del(&child->sibling);
         child->ppid = tracer->pid;

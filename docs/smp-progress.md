@@ -25,7 +25,7 @@ last verified mode (UP, non-preemptible) until its own gate says otherwise.
 | P0 | baseline, config scaffolding (`ARCH`, `CONFIG_*`, `QEMU_SMP`/`MACHINE`), P0 test | **done** | `d5b3fb8` | `bash tools/test_p0.sh` (+ `P0_MATRIX=1`) |
 | P1 | mechanical `/arch/ia32` split (no behaviour change) | **done** | `ba91784` | `bash tools/test_p1.sh` (+ `P1_MATRIX=1`) |
 | P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | **done** | `f38f1a6` | `bash tools/test_p2.sh` (+ `P2_MATRIX=1 P2_DEBUG_MATRIX=1`) |
-| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.3 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
+| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.4 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
 | P4 | UP preemption (voluntary then tick) | pending | | |
 | P5 | per-CPU model, still CPU0 online | pending | | |
 | P6 | AP trampoline/INIT-SIPI, parked APs, IPIs/TLB shootdown | pending | | |
@@ -457,7 +457,68 @@ checks)**.
 * `pidns_test`/event/signalfd regression should be covered when P3.4
   converts their pending/sigqueue accesses.
 
-## P3.4–P8 — pending
+### P3.4 — signal delivery path + external pending consumers (done)
+
+Delivered in the P3.4 commit:
+
+* **Locked pending helpers:** `signal_pending_mask()`, `signal_raise_pending()`,
+  `signal_take_pending()` and `signal_take_deliverable()` (take pending bit +
+  dequeue siginfo atomically under the signal lock, free the dequeued node
+  after dropping it; `signal_take_deliverable` also checks the blocked mask
+  and returns -1/0/1 so callers can refill default siginfo).
+* **`do_signal()` delivery path:** signal selection/consume uses
+  `signal_take_deliverable()`; ptrace restart sets the replacement pending
+  bit via `signal_raise_pending()`; handler lookup, `SA_RESETHAND` reset,
+  handler flags/mask/restorer snapshot and `sigsuspend_active` handling are
+  done under the signal lock; the final `blocked |= add` and STOP state field
+  updates take the lock.  User-frame construction, user copies, ptrace stop,
+  `do_exit`, `schedule` and `wake_up` run outside the signal lock.
+* **sigreturn blocked masks:** `sys_sigreturn` / `sys_rt_sigreturn` restore
+  `current->blocked` (and altstack on rt frame) under the signal lock after
+  user-frame copies.
+* **External pending consumers:** signalfd read consumes via
+  `signal_take_pending` and poll checks via `signal_pending_mask`; `rseq`
+  SIGSEGV, ptrace SIGSTOP, seccomp SIGSYS and trap exception pending sets use
+  `signal_raise_pending`; legacy `signal`/`sigaction`/`sigprocmask`/
+  `sigsuspend`/`sigpending` and `sys_idle` in `syscall.c` use the signal lock
+  helpers with user copies outside.
+
+### P3.4 verification record
+
+Run: `P3_MATRIX=1 P3_DEBUG_MATRIX=1 bash tools/test_p3.sh` — **PASS (9
+checks)** with the same stress image (existing pause/SIGUSR1 handler frames,
+ITIMER_REAL delivery, kill(0), sigtimedwait/RT and signal masks exercise the
+delivery path).
+
+* Default and DEBUG_LOCKS stress: `P3STRESS PASS (0 failures)`.
+* DEBUG_LOCKS: `[LOCKDEP] order selftest PASS (violations=1)`; no lock
+  warnings or `[ATOMIC]` reports through handler delivery/sigreturn/RT wait.
+* Default and DEBUG_LOCKS model matrices: all five models PASS.
+* Kernel SHA-256 `f6e73d7ee328cb9b0ae0ce192ef1c7da3fe4dd1f5ef20195c342b06ce9c7468d`,
+  image SHA-256 `d9e27fd5f645e95455f13db694200fae20465f9aa544db6602c98583bd4f088e`,
+  stress init SHA-256 `07212551946cddf19c0db22fb38115611ca05baa29696be337d5ecd08bd37379`
+  (`build/p3-baseline.txt`; logs `build/p3-*`).
+
+### P3.4 deviations / remaining P3 work
+
+* `do_signal()` still updates `task->state` for STOP under the signal lock
+  (scheduler reads task state under `sched_lock`); STOP/READY state locking
+  and the exit/reap handshake are P3.5.  `altstack` fields read in do_signal
+  and `sys_sigaltstack` writes remain outside the signal lock.
+* `sys_tkill`/`sys_tgkill`/`sys_rt_tgsigqueueinfo` and similar callers still
+  read task state/sighand without pinning; exit/reap and remaining
+  `task_list_head()` readers (`process.c` exit group/children/wait loops,
+  pidns kill-all/table, cgroup/futex/sysvipc/posix_timer/syscall) are P3.5.
+* `signal_pending_deliverable()` is called from futex/sysvipc/aio/event code
+  that does not yet hold higher-class subsystem locks; when those are
+  converted (P3.6+) verify SIGNAL=112 ordering (or use pending helpers
+  outside their locks).
+* MM/VMA/pagecache/swap, VFS/files/pipe/events/block, IPC/AIO/net/futex/PI/
+  ptrace and remaining drivers/console/panic are still pending (P3.5+).
+* No new stress phase was needed for P3.4 (the existing signal handler /
+  sigtimedwait phases cover the delivery path); the init hash is unchanged.
+
+## P3.5–P8 — pending
 
 Each Part's exact deliverables, gates and risks are in the audit plan:
 §7 (P0–P8), §6.5/§6.6 (memory/AP boot), §6.8/§6.9 (locking/transitional

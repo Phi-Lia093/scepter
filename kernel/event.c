@@ -374,14 +374,13 @@ int event_read(void *obj, int type, void *buf, size_t count, int nonblock)
         signalfd_obj_t *sf = (signalfd_obj_t *)obj;
         if (count < 128) return -EINVAL;
         for (;;) {
-            uint64_t avail = current->pending & sf->mask;
+            uint64_t avail = signal_pending_mask(current, sf->mask);
             if (avail) {
                 int sig = 1;
                 while (sig < NSIG && !(avail & SIG_BIT(sig))) sig++;
-                current->pending &= ~SIG_BIT(sig);
                 struct linux_siginfo si;
                 memset(&si, 0, sizeof(si));
-                if (!signal_dequeue_siginfo(current, sig, &si)) {
+                if (!signal_take_pending(current, sig, &si)) {
                     si.si_signo = sig;
                     si.si_code = 0;
                 }
@@ -511,7 +510,7 @@ int event_poll_obj(void *obj, int type, int flags)
     }
     if (type == EVENT_TYPE_SIGNALFD) {
         signalfd_obj_t *sf = (signalfd_obj_t *)obj;
-        return (current->pending & sf->mask) ? POLLIN : 0;
+        return signal_pending_mask(current, sf->mask) ? POLLIN : 0;
     }
     if (type == EVENT_TYPE_PERF) {
         perf_obj_t *p = (perf_obj_t *)obj;

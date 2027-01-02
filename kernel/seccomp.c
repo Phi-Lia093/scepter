@@ -297,7 +297,7 @@ int seccomp_check_syscall(struct task_struct *t, int nr,
         if (retval) *retval = -(int)data;
         return 1;
     case SECCOMP_RET_TRAP:
-        t->pending |= (1ULL << (SIGSYS - 1));
+        signal_raise_pending(t, SIGSYS);
         if (retval) *retval = -ENOSYS;
         return 1;
     case SECCOMP_RET_TRACE:

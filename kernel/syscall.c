@@ -3197,7 +3197,7 @@ int sys_idle(void)
 {
     extern void schedule(void);
     for (;;) {
-        if (current->pending) return -EINTR;
+        if (signal_pending_mask(current, ~0ULL)) return -EINTR;
         schedule();
     }
 }
@@ -4447,11 +4447,13 @@ static int legacy_statfs_common(const char *path, int fd, void *ubuf)
 static int sys_signal_old(int sig, uint32_t handler)
 {
     if (sig < 1 || sig >= NSIG) return -EINVAL;
+    unsigned long flags = signal_lock_irqsave();
     uint32_t old = current->sighand->handlers[sig];
     current->sighand->handlers[sig] = handler;
     current->sighand->hmask[sig] = 0;
     current->sighand->hflags[sig] = 0;
     current->sighand->restorer[sig] = 0;
+    signal_unlock_irqrestore(flags);
     return (int)old;
 }
 
@@ -4460,6 +4462,7 @@ static int sys_sigaction_old(int sig, void *uact, void *uold)
     if (sig < 1 || sig >= NSIG) return -EINVAL;
     struct legacy_sigaction act, old;
     if (uact && copy_from_user(&act, uact, sizeof(act)) < 0) return -EFAULT;
+    unsigned long flags = signal_lock_irqsave();
     old.sa_handler = current->sighand->handlers[sig];
     old.sa_mask = current->sighand->hmask[sig] >> 1;
     old.sa_flags = current->sighand->hflags[sig];
@@ -4470,40 +4473,55 @@ static int sys_sigaction_old(int sig, void *uact, void *uold)
         current->sighand->hflags[sig] = act.sa_flags;
         current->sighand->restorer[sig] = act.sa_restorer;
     }
+    signal_unlock_irqrestore(flags);
     if (uold && copy_to_user(uold, &old, sizeof(old)) < 0) return -EFAULT;
     return 0;
 }
 
 static int sys_sigprocmask_old(int how, void *uset, void *uold)
 {
-    uint32_t set = 0, old = (uint32_t)current->blocked;
+    uint32_t set = 0;
     if (uset && copy_from_user(&set, uset, sizeof(set)) < 0) return -EFAULT;
+    unsigned long flags = signal_lock_irqsave();
+    uint32_t old = (uint32_t)current->blocked;
+    if (uset) {
+        uint64_t k = set;
+        if (how == 0) current->blocked |= k;
+        else if (how == 1) current->blocked &= ~k;
+        else if (how == 2) current->blocked = k;
+        else { signal_unlock_irqrestore(flags); return -EINVAL; }
+        current->blocked &= ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
+    }
+    signal_unlock_irqrestore(flags);
     if (uold && copy_to_user(uold, &old, sizeof(old)) < 0) return -EFAULT;
-    if (!uset) return 0;
-    uint64_t k = set;
-    if (how == 0) current->blocked |= k;
-    else if (how == 1) current->blocked &= ~k;
-    else if (how == 2) current->blocked = k;
-    else return -EINVAL;
-    current->blocked &= ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
     return 0;
 }
 
 static int sys_sigsuspend_old(uint32_t mask)
 {
     task_struct_t *t = current;
+    unsigned long flags = signal_lock_irqsave();
     t->sigsuspend_saved_mask = t->blocked;
     t->sigsuspend_active = 1;
     t->blocked = mask;
     t->blocked &= ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
-    while (!(t->pending & ~t->blocked))
+    signal_unlock_irqrestore(flags);
+    for (;;) {
+        flags = signal_lock_irqsave();
+        int pending = (t->pending & ~t->blocked) != 0;
+        signal_unlock_irqrestore(flags);
+        if (pending)
+            break;
         sleep_on(&t->wait);
+    }
     return -EINTR;
 }
 
 static int sys_sigpending_old(void *uset)
 {
+    unsigned long flags = signal_lock_irqsave();
     uint32_t v = (uint32_t)(current->pending & current->blocked);
+    signal_unlock_irqrestore(flags);
     if (!uset || copy_to_user(uset, &v, sizeof(v)) < 0) return -EFAULT;
     return 0;
 }

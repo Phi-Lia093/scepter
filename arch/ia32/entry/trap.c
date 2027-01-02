@@ -201,7 +201,7 @@ static void deliver_user_exception(regs_t *r, int sig)
     registers_t f;
 
     exception_to_registers(r, &f);
-    current->pending |= SIG_BIT(sig);
+    signal_raise_pending(current, sig);
     do_signal(&f);
     registers_to_exception(r, &f);
 }

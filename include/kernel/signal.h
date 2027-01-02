@@ -153,6 +153,13 @@ void signal_queue_flush(struct task_struct *task);
 unsigned long signal_lock_irqsave(void);
 void signal_unlock_irqrestore(unsigned long flags);
 
+/* Locked pending-mask helpers for signal consumers outside signal.c. */
+uint64_t signal_pending_mask(struct task_struct *task, uint64_t mask);
+void signal_raise_pending(struct task_struct *task, int sig);
+int signal_take_pending(struct task_struct *task, int sig, struct linux_siginfo *out);
+int signal_take_deliverable(struct task_struct *task, int sig,
+                            struct linux_siginfo *out);
+
 /**
  * send_signal - Set the pending bit on a task (no delivery here).
  * Safe to call from interrupt context (IF=0).

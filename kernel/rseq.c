@@ -120,17 +120,17 @@ void rseq_notify_resume(registers_t *regs)
     if (copy_to_user((void *)ptr, &rs, 8) < 0) return;
     if (!need || cs_lo == 0) return;
     if ((cs_lo & 3u) || cs_lo >= 0xF0000000u) {
-        t->pending |= SIG_BIT(SIGSEGV);
+        signal_raise_pending(t, SIGSEGV);
         return;
     }
     struct rseq_cs_user cs;
     if (copy_from_user(&cs, (void *)(uintptr_t)cs_lo, sizeof(cs)) < 0) {
-        t->pending |= SIG_BIT(SIGSEGV);
+        signal_raise_pending(t, SIGSEGV);
         return;
     }
     if (cs.version != 0 || cs.flags != 0 || cs.abort_ip >= 0xC0000000ULL ||
         cs.start_ip >= 0xC0000000ULL || cs.post_commit_offset > 0xffffffffULL) {
-        t->pending |= SIG_BIT(SIGSEGV);
+        signal_raise_pending(t, SIGSEGV);
         return;
     }
     uint64_t ip = regs->eip;
