@@ -1,8 +1,10 @@
 # Locking and atomic-context rules (SMP/preemption target)
 
-Status: **forward-looking policy; the current kernel has no locks.**  See
-[smp-preempt-audit.md](smp-preempt-audit.md) for the audit, evidence and
-phased rollout.
+Status: **P2 primitives and first locks are implemented** (see
+[smp-progress.md](smp-progress.md)); the legacy IF=0/sleep_on model is still
+in use outside the converted buddy/slab/kmsg/printk paths until P3.  This is
+the contract for every lock and critical section.  See
+[smp-preempt-audit.md](smp-preempt-audit.md) for the audit and phased rollout.
 
 This file is the contract every new lock and every changed critical section
 must satisfy.  If a rule cannot be met, the change needs an explicit exception
@@ -119,7 +121,12 @@ IRQ-safety column: a lock taken in a path that can be interrupted by a handler
 using the same lock must use `_irqsave` (or be explicitly irq-disabled).
 Document for each lock whether its users are task-only, IRQ-only, or both.
 
-## 4. Required primitives (to implement in P2)
+## 4. Required primitives (implemented in P2 where marked)
+
+*Implemented:* `arch/ia32/include/arch/atomic.h`, `include/kernel/spinlock.h`,
+`include/kernel/mutex.h`, `include/kernel/wait.h`, `include/kernel/refcount.h`,
+`include/kernel/preempt.h`, `include/kernel/percpu.h`, and
+`kernel/lockdep.c` (lockdep-lite; `CONFIG_DEBUG_LOCKS=1`).
 
 * `arch/ia32/include/arch/atomic.h`: `atomic_t`, `atomic64_t` only when
   needed, `arch_atomic_*`, `cmpxchg`, `xchg`, `fetch_add/sub`,

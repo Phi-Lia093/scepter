@@ -2,6 +2,8 @@
 #include "driver/char/char.h"
 #include "fs/devfs.h"
 #include "cpu.h"
+#include "kernel/spinlock.h"
+#include "kernel/lockdep.h"
 #include "lib/printk.h"
 #include <stdint.h>
 
@@ -26,10 +28,11 @@ int kmsg_console_level = 7;     /* 0=off; normal printk uses level 4 */
 static volatile uint32_t kmsg_write_pos;
 /* Position where the next (partial) line starts. */
 static volatile uint32_t kmsg_read_pos;
+static spinlock_t kmsg_lock = SPINLOCK_INITIALIZER("kmsg", LOCK_CLASS_KMSG);
 
 void kmsg_putchar(char c)
 {
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&kmsg_lock);
 
     kmsg_buf[kmsg_write_pos] = c;
     uint32_t next = (kmsg_write_pos + 1) % KMSG_BUFSIZE;
@@ -40,18 +43,20 @@ void kmsg_putchar(char c)
     }
     kmsg_write_pos = next;
 
-    irq_restore(flags);
+    spin_unlock_irqrestore(&kmsg_lock, flags);
 }
 
 int kmsg_poll(void)
 {
+    unsigned long flags = spin_lock_irqsave(&kmsg_lock);
     uint32_t pos = kmsg_read_pos;
+    int found = 0;
     while (pos != kmsg_write_pos) {
-        if (kmsg_buf[pos] == '\n')
-            return 1;
+        if (kmsg_buf[pos] == '\n') { found = 1; break; }
         pos = (pos + 1) % KMSG_BUFSIZE;
     }
-    return 0;
+    spin_unlock_irqrestore(&kmsg_lock, flags);
+    return found;
 }
 
 int kmsg_read(char *buf, int max)
@@ -59,7 +64,7 @@ int kmsg_read(char *buf, int max)
     if (!buf || max <= 0)
         return 0;
 
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&kmsg_lock);
 
     /* Measure the distance to the next '\n' (or the write cursor). */
     uint32_t pos = kmsg_read_pos;
@@ -78,7 +83,7 @@ int kmsg_read(char *buf, int max)
     }
 
     if (!has_nl) {
-        irq_restore(flags);
+        spin_unlock_irqrestore(&kmsg_lock, flags);
         return 0;   /* no complete line yet */
     }
 
@@ -91,14 +96,14 @@ int kmsg_read(char *buf, int max)
     }
     kmsg_read_pos = pos;
 
-    irq_restore(flags);
+    spin_unlock_irqrestore(&kmsg_lock, flags);
     return copied;
 }
 
 int kmsg_peek_all(char *buf, int max)
 {
     if (!buf || max <= 0) return 0;
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&kmsg_lock);
     uint32_t pos = kmsg_read_pos;
     uint32_t avail = (kmsg_write_pos >= pos) ? (kmsg_write_pos - pos)
                                               : (KMSG_BUFSIZE - pos + kmsg_write_pos);
@@ -107,24 +112,24 @@ int kmsg_peek_all(char *buf, int max)
         buf[i] = kmsg_buf[pos];
         pos = (pos + 1) % KMSG_BUFSIZE;
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&kmsg_lock, flags);
     return n;
 }
 
 void kmsg_clear(void)
 {
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&kmsg_lock);
     kmsg_read_pos = kmsg_write_pos;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&kmsg_lock, flags);
 }
 
 int kmsg_unread_bytes(void)
 {
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&kmsg_lock);
     uint32_t pos = kmsg_read_pos;
     uint32_t avail = (kmsg_write_pos >= pos) ? (kmsg_write_pos - pos)
                                               : (KMSG_BUFSIZE - pos + kmsg_write_pos);
-    irq_restore(flags);
+    spin_unlock_irqrestore(&kmsg_lock, flags);
     return (int)avail;
 }
 

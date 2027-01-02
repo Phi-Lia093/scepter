@@ -23,8 +23,8 @@ last verified mode (UP, non-preemptible) until its own gate says otherwise.
 | Part | Scope (short) | Status | Commit | Test |
 | --- | --- | --- | --- | --- |
 | P0 | baseline, config scaffolding (`ARCH`, `CONFIG_*`, `QEMU_SMP`/`MACHINE`), P0 test | **done** | `d5b3fb8` | `bash tools/test_p0.sh` (+ `P0_MATRIX=1`) |
-| P1 | mechanical `/arch/ia32` split (no behaviour change) | **done** | see git log | `bash tools/test_p1.sh` (+ `P1_MATRIX=1`) |
-| P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | pending | | |
+| P1 | mechanical `/arch/ia32` split (no behaviour change) | **done** | `ba91784` | `bash tools/test_p1.sh` (+ `P1_MATRIX=1`) |
+| P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | **done** | see git log | `bash tools/test_p2.sh` (+ `P2_MATRIX=1 P2_DEBUG_MATRIX=1`) |
 | P3 | lock coverage under UP non-preemptible | pending | | |
 | P4 | UP preemption (voluntary then tick) | pending | | |
 | P5 | per-CPU model, still CPU0 online | pending | | |
@@ -166,7 +166,87 @@ Run: `P1_MATRIX=1 bash tools/test_p1.sh` — **PASS (9 checks)**.
   pre-P1 paths as evidence; this progress file is authoritative for the
   current tree.
 
-## P2–P8 — pending
+## P2 — concurrency primitives and first IRQ-shared locks
+
+Delivered in the P2 commit:
+
+* **Arch primitives:** `arch/ia32/include/arch/atomic.h` (`atomic_t`, lock
+  add/sub/inc/dec/xadd/cmpxchg/xchg, barriers, `arch_cpu_relax`),
+  `arch/ia32/include/arch/percpu.h` + `arch/ia32/cpu/percpu.c` (CPU0 static
+  `cpu_local[]`, `arch_cpu_id()==0`, `arch_this_cpu()`), generic
+  `include/kernel/{atomic,percpu,preempt}.h` and `kernel/preempt.c`
+  (`preempt_count`, `in_atomic`, `in_interrupt`, `might_sleep`).
+* **Locking:** `include/kernel/spinlock.h` ticket spinlocks with
+  preempt-disable, irqsave/restore, trylock and debug magic/owner/class;
+  `include/kernel/lockdep.h` + `kernel/lockdep.c` lockdep-lite (order,
+  identity/LIFO, IRQ-without-irqsave checks, selftest; `CONFIG_DEBUG_LOCKS`
+  enabled); `include/kernel/mutex.h` + `kernel/mutex.c` sleepable mutex;
+  `include/kernel/wait.h` + `kernel/wait.c` lock-backed waitqueue primitives
+  (`waitq_*`); `include/kernel/refcount.h` atomic refcount.
+* **First lock conversions:** global ticket locks around all `mm/buddy.c`
+  allocator state, slab caches (`kalloc/kfree/add_slab/slab_stats`),
+  `kernel/kmsg.c` ring access, and `lib/printk.c` whole-line output.
+  Class order: SLAB(75) -> BUDDY(80) -> PRINTK(119) -> KMSG(120);
+  MUTEX(40)/WAIT(45) exist for primitives.
+* **Selftest:** `kernel/concurrency_selftest.c`, called from `kernel_main`
+  after `sched_init`: atomics/refcount/spinlock+irqsave/trylock/mutex/
+  waitqueue/preempt-count and lockdep order selftest.  Expected markers:
+  `[CONC] selftest PASS ...` and, in debug builds,
+  `[LOCKDEP] order selftest PASS (violations=1)`.
+* **Config:** `CONFIG_DEBUG_LOCKS=1` is now accepted and builds the lockdep
+  kernel; `CONFIG_SMP=1`, `CONFIG_PREEMPT!=none`, `CONFIG_SMP_BRINGUP_BKL=1`
+  remain gated.  `tools/test_p0.sh` no longer expects DEBUG_LOCKS=1 to fail;
+  `tools/check_arch_boundary.sh` now knows the P2 arch files.
+
+### P2 verification record
+
+Run: `P2_MATRIX=1 P2_DEBUG_MATRIX=1 bash tools/test_p2.sh` — **PASS (9
+checks)**.
+
+* Config: defaults unchanged, `CONFIG_DEBUG_LOCKS=1` accepted, SMP/PREEMPT/
+  BKL still rejected; arch boundary PASS.
+* Default build: clean kernel + initramfs/image, validate PASS; boot reaches
+  `[KERNEL] Initialization complete` with `[CONC] selftest PASS` and no
+  `[LOCKDEP]` warnings (disabled build prints `[LOCKDEP] disabled`).
+* Default model matrix: `486`, `pentium`, `pentium3`, `qemu32`, `max` all PASS
+  with no lock/atomic/selftest warnings in matrix logs.
+* DEBUG_LOCKS build: clean lockdep kernel + image; boot reaches init with
+  `[LOCKDEP] order selftest PASS (violations=1)` and `[CONC] selftest PASS`;
+  no lock-order/identity/IRQ violations, no `[ATOMIC] might_sleep` warnings.
+* DEBUG_LOCKS model matrix: all five models PASS with lockdep enabled and no
+  warnings in the matrix logs (buddy/slab/printk/kmsg exercised by boot,
+  modules and swap).
+* Default kernel restored at end of test.  Final kernel SHA-256
+  `bb20d90e90b8bf398568c6545cfd0840f00677ea389504e3a2e81d070012b98f`,
+  image SHA-256 `4c8fbd5bb61b2068d0e42c33870c454136e4353687bde9ac4eb01ba5578595e0`
+  (`build/p2-baseline.txt`; logs `build/p2-*`, `build/matrix-*`).
+
+### P2 deviations / follow-ups (P3+)
+
+* Only buddy, slab, kmsg and printk are converted.  `mm/dma.c`,
+  `mm/highmem.c`, kernel page tables/resource tables, VFS, IPC, event/AIO,
+  networking, drivers, scheduler and waitqueues still use the old implicit
+  IF=0/sleep_on model; P3 converts them using the new APIs.
+* New `mutex`/`waitq` primitives are selftested but the legacy
+  `sleep_on`/`wake_up` and all existing waiters are not yet migrated
+  (P3).  `mutex_lock`/`mutex_unlock` currently wake a waiter under the
+  internal lock and rely on UP/non-preempt scheduling; P3 adds the full
+  condition/wait protocol and per-CPU remote wake handling.
+* `irq_enter()/irq_exit()` exist but are not yet wired into the real IRQ
+  entry path; doing so requires moving `schedule()` out of `timer_isr` and
+  the EOI/preemption rework in P4 (otherwise IRQ nesting would leak across a
+  context switch).
+* `might_sleep()` currently only reports under `CONFIG_DEBUG_LOCKS`; no
+  sleeping API is called under spinlocks in the converted paths (boot and
+  matrix debug runs are clean).  Full atomic-context audit is P3/P4.
+* Lockdep-lite is an order/identity/IRQ-state checker, not a dependency-graph
+  or held-lock cycle detector; per-CPU lockdep state is static and CPU0 only.
+* Per-CPU data is CPU0-only (`arch_cpu_id()` returns 0, `cpu_local[]` static);
+  `current`, TSS/GDT/LAPIC/timers remain global.  Per-CPU selection and
+  `current` conversion are P5.
+* `CONFIG_DEBUG_LOCKS` changes `lockdep`/magic checks but not the ABI.
+
+## P3–P8 — pending
 
 Each Part's exact deliverables, gates and risks are in the audit plan:
 §7 (P0–P8), §6.5/§6.6 (memory/AP boot), §6.8/§6.9 (locking/transitional

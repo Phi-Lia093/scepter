@@ -15,8 +15,9 @@ Boundary rules (see [docs/arch-ia32.md](../../docs/arch-ia32.md)):
   `paging.h`, `irq.h`, ...) are resolved through this directory's `include/`
   overlay, which the Makefile puts before the generic `include/`.
 * Hardware mechanisms belong here; policy (scheduler classes, VFS, IPC,
-  allocators, pagecache, waitqueues) stays in generic code.  P2+ will add
-  atomics/spinlocks/mutex/per-CPU/IPI/SMP and AP startup under this tree.
+  allocators, pagecache, waitqueues) stays in generic code.  P2 added
+  `include/arch/atomic.h`, `include/arch/percpu.h` and `cpu/percpu.c` (CPU0
+  static per-CPU data); P5+ adds per-CPU GS selection/IPI/SMP and AP startup.
 
 Current layout (P1 mechanical split):
 

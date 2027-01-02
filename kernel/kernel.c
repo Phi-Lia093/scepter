@@ -393,6 +393,7 @@ void kernel_main(boot_info_t *boot)
      * ------------------------------------------------------------------ */
     pagefault_init();
     sched_init();
+    { extern void concurrency_selftest(void); concurrency_selftest(); }
     resource_init();
     cache_init();
 

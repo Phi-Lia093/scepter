@@ -79,9 +79,6 @@ endif
 ifneq ($(filter $(CONFIG_DEBUG_LOCKS),0 1),$(CONFIG_DEBUG_LOCKS))
 $(error CONFIG_DEBUG_LOCKS must be 0 or 1, got '$(CONFIG_DEBUG_LOCKS)')
 endif
-ifneq ($(CONFIG_DEBUG_LOCKS),0)
-$(error CONFIG_DEBUG_LOCKS=1 requires the P2 lock primitives/lockdep implementation)
-endif
 ifneq ($(filter $(CONFIG_SMP_BRINGUP_BKL),0 1),$(CONFIG_SMP_BRINGUP_BKL))
 $(error CONFIG_SMP_BRINGUP_BKL must be 0 or 1, got '$(CONFIG_SMP_BRINGUP_BKL)')
 endif

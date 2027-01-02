@@ -41,7 +41,6 @@ for args in \
     'CONFIG_NR_CPUS=5' \
     'CONFIG_PREEMPT=full' \
     'CONFIG_PREEMPT=voluntary' \
-    'CONFIG_DEBUG_LOCKS=1' \
     'CONFIG_SMP_BRINGUP_BKL=1' \
     'QEMU_SMP=0'; do
     # shellcheck disable=SC2086

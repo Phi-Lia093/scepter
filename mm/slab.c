@@ -2,6 +2,8 @@
 #include "mm/buddy.h"
 #include "lib/list.h"
 #include "lib/printk.h"
+#include "kernel/spinlock.h"
+#include "kernel/lockdep.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -46,6 +48,7 @@ typedef struct {
 static slab_cache_t slab_caches[MAX_SLAB_CACHES];
 static int num_caches = 0;
 static int slab_ready = 0;
+static spinlock_t slab_lock = SPINLOCK_INITIALIZER("slab", LOCK_CLASS_SLAB);
 
 int slab_allocator_ready(void)
 {
@@ -141,7 +144,7 @@ void slab_init(void)
  * Public API - Allocation
  * ========================================================================= */
 
-void *kalloc(size_t size)
+static void *kalloc_locked(size_t size)
 {
     if (size == 0)
         return NULL;
@@ -181,11 +184,25 @@ void *kalloc(size_t size)
     return (void *)obj;
 }
 
+/* Public entry: lock the cache around the slab fast path; large allocations
+ * go to the buddy allocator (class SLAB -> BUDDY order). */
+void *kalloc(size_t size)
+{
+    if (size == 0)
+        return NULL;
+    if (size > 2048)
+        return page_alloc(size);
+    unsigned long flags = spin_lock_irqsave(&slab_lock);
+    void *obj = kalloc_locked(size);
+    spin_unlock_irqrestore(&slab_lock, flags);
+    return obj;
+}
+
 /* =========================================================================
  * Public API - Deallocation
  * ========================================================================= */
 
-void kfree(void *addr)
+static void kfree_locked(void *addr)
 {
     if (!addr)
         return;
@@ -227,6 +244,19 @@ void kfree(void *addr)
     }
 }
 
+void kfree(void *addr)
+{
+    if (!addr)
+        return;
+    if (!is_slab_page(addr)) {
+        page_free(addr);
+        return;
+    }
+    unsigned long flags = spin_lock_irqsave(&slab_lock);
+    kfree_locked(addr);
+    spin_unlock_irqrestore(&slab_lock, flags);
+}
+
 /* =========================================================================
  * Public API - Cache Management
  * ========================================================================= */
@@ -238,7 +268,10 @@ int add_slab(size_t obj_size)
         return -1;
 
     /* get_cache creates the cache if it doesn't exist */
-    return get_cache(size) ? 0 : -1;
+    unsigned long flags = spin_lock_irqsave(&slab_lock);
+    int ok = get_cache(size) != NULL;
+    spin_unlock_irqrestore(&slab_lock, flags);
+    return ok ? 0 : -1;
 }
 
 /* =========================================================================
@@ -248,6 +281,7 @@ int add_slab(size_t obj_size)
 void slab_stats(uint32_t *total_allocated, uint32_t *total_free)
 {
     uint32_t allocated = 0, free = 0;
+    unsigned long flags = spin_lock_irqsave(&slab_lock);
 
     for (int i = 0; i < num_caches; i++) {
         slab_cache_t *cache = &slab_caches[i];
@@ -262,6 +296,7 @@ void slab_stats(uint32_t *total_allocated, uint32_t *total_free)
         }
     }
 
+    spin_unlock_irqrestore(&slab_lock, flags);
     if (total_allocated) *total_allocated = allocated;
     if (total_free)      *total_free      = free;
 }

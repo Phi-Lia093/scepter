@@ -6,6 +6,8 @@
 #include "pic.h"
 #include "driver/char/serial.h"
 #include "lib/printk.h"
+#include "kernel/percpu.h"
+#include "kernel/lockdep.h"
 
 extern volatile uint32_t kernel_page_table;
 
@@ -278,6 +280,8 @@ void io_bitmap_load(task_struct_t *task)
 
 void cpu_init(void)
 {
+    arch_percpu_init_bsp();
+    lockdep_init();
     gdt_init();
     tss_init();
     idt_init();

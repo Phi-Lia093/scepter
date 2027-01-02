@@ -3,6 +3,8 @@
 #include "lib/printk.h"
 #include "lib/string.h"
 #include "cpu.h"
+#include "kernel/spinlock.h"
+#include "kernel/lockdep.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -20,6 +22,8 @@
  * block (order + 1) and a reserved bit (0x80) for holes.  Interior pages
  * and free pages have page_meta == 0.
  * ========================================================================= */
+
+static spinlock_t buddy_lock = SPINLOCK_INITIALIZER("buddy", LOCK_CLASS_BUDDY);
 
 #define BUDDY_RESERVED 0x80u
 #define BUDDY_ORDER_MASK 0x0Fu
@@ -376,7 +380,7 @@ uint32_t buddy_metadata_size(uintptr_t base_phys, uint64_t managed_end)
 void buddy_init(uintptr_t base_phys, uint64_t managed_end,
                 uintptr_t lowmem_end, uintptr_t metadata_phys)
 {
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&buddy_lock);
 
     if (base_phys & (PAGE_SIZE - 1))
         base_phys = (base_phys + PAGE_SIZE - 1) & ~(uintptr_t)(PAGE_SIZE - 1);
@@ -443,7 +447,7 @@ void buddy_init(uintptr_t base_phys, uint64_t managed_end,
             printk("[BUDDY] invalid metadata area phys=0x%08lx bytes=%u\n",
                    (unsigned long)metadata_phys, (uint32_t)total);
             buddy_page_count = 0;
-            irq_restore(flags);
+            spin_unlock_irqrestore(&buddy_lock, flags);
             return;
         }
         page_meta = (uint8_t *)PHYS_TO_VIRT(metadata_phys);
@@ -468,7 +472,7 @@ void buddy_init(uintptr_t base_phys, uint64_t managed_end,
     buddy_free_high_count = 0;
     buddy_ready = 0;
 
-    irq_restore(flags);
+    spin_unlock_irqrestore(&buddy_lock, flags);
 
     printk("[BUDDY] init base=0x%08lx endpoint=0x%08x%08x lowmem_end=0x%08lx pages=%u\n",
            (unsigned long)base_phys,
@@ -491,10 +495,10 @@ void buddy_reserve_range(uint64_t start_phys, uint64_t end_phys)
     if (end_phys <= start_phys)
         return;
 
-    flags = irq_save();
+    flags = spin_lock_irqsave(&buddy_lock);
     if (buddy_ready) {
         printk("[BUDDY] reserve after finalize ignored\n");
-        irq_restore(flags);
+        spin_unlock_irqrestore(&buddy_lock, flags);
         return;
     }
 
@@ -505,7 +509,7 @@ void buddy_reserve_range(uint64_t start_phys, uint64_t end_phys)
         if (rel < buddy_page_count)
             page_meta[rel] |= BUDDY_RESERVED;
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&buddy_lock, flags);
 }
 
 void buddy_finalize(void)
@@ -513,9 +517,9 @@ void buddy_finalize(void)
     uint32_t total_bits = 0;
     uint32_t offset = 0;
 
-    unsigned long flags = irq_save();
+    unsigned long flags = spin_lock_irqsave(&buddy_lock);
     if (buddy_ready || !buddy_page_count) {
-        irq_restore(flags);
+        spin_unlock_irqrestore(&buddy_lock, flags);
         return;
     }
 
@@ -528,7 +532,7 @@ void buddy_finalize(void)
     if ((uint64_t)total_bits > (uint64_t)free_storage_bytes * 8u) {
         printk("[BUDDY] fatal: bitmap metadata too small (%u bits)\n",
                total_bits);
-        irq_restore(flags);
+        spin_unlock_irqrestore(&buddy_lock, flags);
         return;
     }
     for (int o = 0; o <= MAX_ORDER; o++) {
@@ -571,7 +575,7 @@ void buddy_finalize(void)
     }
 
     buddy_ready = 1;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&buddy_lock, flags);
 
     printk("[BUDDY] ready: %u pages, %u free "
            "(dma %u/%u, low %u/%u, high %u/%u)\n",
@@ -587,31 +591,31 @@ void buddy_finalize(void)
 
 void *page_alloc_flags(size_t size, uint32_t flags)
 {
-    unsigned long irq = irq_save();
+    unsigned long irq = spin_lock_irqsave(&buddy_lock);
     uint64_t need_pages;
     int order = 0;
     uintptr_t phys;
 
     if (size == 0 || !buddy_ready) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&buddy_lock, irq);
         return NULL;
     }
     need_pages = ((uint64_t)size + PAGE_SIZE - 1) >> PAGE_SHIFT;
     while ((1u << order) < need_pages)
         order++;
     if (order > MAX_ORDER || need_pages > (1u << MAX_ORDER)) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&buddy_lock, irq);
         return NULL;
     }
 
     phys = alloc_pages_order(order, (flags & MEM_DMA) != 0);
     if (!phys) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&buddy_lock, irq);
         buddy_compact();
-        irq = irq_save();
+        irq = spin_lock_irqsave(&buddy_lock);
         phys = alloc_pages_order(order, (flags & MEM_DMA) != 0);
     }
-    irq_restore(irq);
+    spin_unlock_irqrestore(&buddy_lock, irq);
     if (!phys)
         return NULL;
     if (flags & MEM_PHY)
@@ -621,18 +625,18 @@ void *page_alloc_flags(size_t size, uint32_t flags)
 
 uint64_t page_alloc_user_page(void)
 {
-    unsigned long irq = irq_save();
+    unsigned long irq = spin_lock_irqsave(&buddy_lock);
     uint32_t rel;
     uint64_t phys = 0;
 
     if (!buddy_ready) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&buddy_lock, irq);
         return 0;
     }
     if (alloc_from_zone(0, 2, &rel) < 0 &&
         alloc_from_zone(0, 1, &rel) < 0 &&
         alloc_from_zone(0, 0, &rel) < 0) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&buddy_lock, irq);
         return 0;
     }
     page_meta[rel] = 1;
@@ -641,26 +645,26 @@ uint64_t page_alloc_user_page(void)
     account_alloc(rel, 0);
     buddy_site_record(PAGE_SIZE);
     phys = (uint64_t)buddy_base_phys + ((uint64_t)rel << PAGE_SHIFT);
-    irq_restore(irq);
+    spin_unlock_irqrestore(&buddy_lock, irq);
     return phys;
 }
 
 uint64_t page_alloc_user_page_above(uint64_t min_phys)
 {
-    unsigned long irq = irq_save();
+    unsigned long irq = spin_lock_irqsave(&buddy_lock);
     uint32_t start = 0;
     uint32_t idx;
     uint64_t phys;
 
     if (!buddy_ready) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&buddy_lock, irq);
         return 0;
     }
     if (min_phys > (uint64_t)buddy_base_phys) {
         uint64_t pages = (min_phys - (uint64_t)buddy_base_phys +
                           PAGE_SIZE - 1) >> PAGE_SHIFT;
         if (pages >= buddy_page_count) {
-            irq_restore(irq);
+            spin_unlock_irqrestore(&buddy_lock, irq);
             return 0;
         }
         start = (uint32_t)pages;
@@ -668,7 +672,7 @@ uint64_t page_alloc_user_page_above(uint64_t min_phys)
     if (start < buddy_low_pages_count)
         start = buddy_low_pages_count;
     if (find_and_take(0, start, buddy_page_count, &idx) < 0) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&buddy_lock, irq);
         return 0;
     }
 
@@ -678,7 +682,7 @@ uint64_t page_alloc_user_page_above(uint64_t min_phys)
     account_alloc(idx, 0);
     buddy_site_record(PAGE_SIZE);
     phys = (uint64_t)buddy_base_phys + ((uint64_t)idx << PAGE_SHIFT);
-    irq_restore(irq);
+    spin_unlock_irqrestore(&buddy_lock, irq);
     return phys;
 }
 
@@ -699,27 +703,27 @@ void page_free_phys(uint64_t phys_addr)
     if (phys_addr & (PAGE_SIZE - 1))
         return;
 
-    irq = irq_save();
+    irq = spin_lock_irqsave(&buddy_lock);
     if (!buddy_ready || phys_addr < (uint64_t)buddy_base_phys ||
         phys_addr >= buddy_end_phys) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&buddy_lock, irq);
         return;
     }
     rel = (uint32_t)((phys_addr - (uint64_t)buddy_base_phys) >> PAGE_SHIFT);
     if (rel >= buddy_page_count) {
-        irq_restore(irq);
+        spin_unlock_irqrestore(&buddy_lock, irq);
         return;
     }
 
     uint8_t meta = page_meta[rel];
     if (meta & BUDDY_RESERVED) {
         printk("[BUDDY] free of reserved page rel %u\n", rel);
-        irq_restore(irq);
+        spin_unlock_irqrestore(&buddy_lock, irq);
         return;
     }
     if ((meta & BUDDY_ORDER_MASK) == 0) {
         printk("[BUDDY] free of non-block-start page rel %u\n", rel);
-        irq_restore(irq);
+        spin_unlock_irqrestore(&buddy_lock, irq);
         return;
     }
     {
@@ -728,12 +732,12 @@ void page_free_phys(uint64_t phys_addr)
             (rel & ((1u << order) - 1u)) != 0 ||
             order_blocks[order] <= (rel >> order)) {
             printk("[BUDDY] corrupt block metadata at rel %u\n", rel);
-            irq_restore(irq);
+            spin_unlock_irqrestore(&buddy_lock, irq);
             return;
         }
         free_block_at(rel, order);
     }
-    irq_restore(irq);
+    spin_unlock_irqrestore(&buddy_lock, irq);
 }
 
 void page_free(void *addr)
@@ -789,7 +793,7 @@ void page_ref_inc(uint64_t phys_addr)
     rel = (uint32_t)((phys_addr - (uint64_t)buddy_base_phys) >> PAGE_SHIFT);
     if (rel >= buddy_page_count)
         return;
-    irq = irq_save();
+    irq = spin_lock_irqsave(&buddy_lock);
     if (page_refs[rel] == 0xFFFF) {
         printk("[BUDDY] refcount overflow at rel %u\n", rel);
     } else if (page_refs[rel] == 0) {
@@ -797,7 +801,7 @@ void page_ref_inc(uint64_t phys_addr)
     } else {
         page_refs[rel]++;
     }
-    irq_restore(irq);
+    spin_unlock_irqrestore(&buddy_lock, irq);
 }
 
 void page_set_owner(uint64_t phys_addr, uint8_t owner)
@@ -856,23 +860,23 @@ uint64_t page_alloc_gfp(uint32_t order, uint32_t gfp_flags)
 
     if (!buddy_ready || order > MAX_ORDER)
         return 0;
-    irq = irq_save();
+    irq = spin_lock_irqsave(&buddy_lock);
     if (gfp_flags & ALLOC_DMA) {
         if (alloc_from_zone((int)order, 0, &rel) < 0) {
-            irq_restore(irq);
+            spin_unlock_irqrestore(&buddy_lock, irq);
             return 0;
         }
     } else if (gfp_flags & ALLOC_HIGH) {
         if (alloc_from_zone((int)order, 2, &rel) < 0 &&
             alloc_from_zone((int)order, 1, &rel) < 0 &&
             alloc_from_zone((int)order, 0, &rel) < 0) {
-            irq_restore(irq);
+            spin_unlock_irqrestore(&buddy_lock, irq);
             return 0;
         }
     } else {
         if (alloc_from_zone((int)order, 1, &rel) < 0 &&
             alloc_from_zone((int)order, 0, &rel) < 0) {
-            irq_restore(irq);
+            spin_unlock_irqrestore(&buddy_lock, irq);
             return 0;
         }
     }
@@ -885,7 +889,7 @@ uint64_t page_alloc_gfp(uint32_t order, uint32_t gfp_flags)
     account_alloc(rel, order);
     buddy_site_record((size_t)1u << (order + PAGE_SHIFT));
     phys = (uint64_t)buddy_base_phys + ((uint64_t)rel << PAGE_SHIFT);
-    irq_restore(irq);
+    spin_unlock_irqrestore(&buddy_lock, irq);
     if (gfp_flags & ALLOC_ZERO) {
         uint8_t *v = (uint8_t *)PHYS_TO_VIRT((uint32_t)phys);
         for (uint32_t i = 0; i < ((1u << order) << PAGE_SHIFT); i++)
@@ -931,7 +935,7 @@ void buddy_reserved_to_free(uint64_t start_phys, uint64_t end_phys)
     end = end_phys & ~(uint64_t)(PAGE_SIZE - 1);
     if (end <= start)
         return;
-    flags = irq_save();
+    flags = spin_lock_irqsave(&buddy_lock);
     for (uint64_t a = start; a < end; a += PAGE_SIZE) {
         uint32_t rel = (uint32_t)((a - buddy_base_phys) >> PAGE_SHIFT);
         if (rel >= buddy_page_count)
@@ -944,7 +948,7 @@ void buddy_reserved_to_free(uint64_t start_phys, uint64_t end_phys)
         account_free(rel, 0);
         add_free_block(0, rel);
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&buddy_lock, flags);
 }
 int page_is_managed(uint64_t phys_addr)
 {

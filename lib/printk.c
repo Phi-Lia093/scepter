@@ -1,5 +1,7 @@
 #include "lib/printk.h"
 #include "driver/driver.h"
+#include "kernel/spinlock.h"
+#include "kernel/lockdep.h"
 #include <stdint.h>
 
 /* =========================================================================
@@ -27,6 +29,7 @@
  * tty_clear / IOCTL_TTY_CLEAR).  After that, kernel output goes to serial
  * only, so kernel and user output never interleave on the VGA. */
 int kernel_vga_enabled = 1;
+static spinlock_t printk_lock = SPINLOCK_INITIALIZER("printk", LOCK_CLASS_PRINTK);
 
 static void put_char_early(char c)
 {
@@ -370,7 +373,9 @@ static void vprintk_internal(const char *fmt, va_list args, int use_early)
 
 void vprintk_early(const char *fmt, va_list args)
 {
+    unsigned long flags = spin_lock_irqsave(&printk_lock);
     vprintk_internal(fmt, args, 1);
+    spin_unlock_irqrestore(&printk_lock, flags);
 }
 
 void printk_early(const char *fmt, ...)
@@ -383,7 +388,9 @@ void printk_early(const char *fmt, ...)
 
 void vprintk(const char *fmt, va_list args)
 {
+    unsigned long flags = spin_lock_irqsave(&printk_lock);
     vprintk_internal(fmt, args, 0);
+    spin_unlock_irqrestore(&printk_lock, flags);
 }
 
 void printk(const char *fmt, ...)

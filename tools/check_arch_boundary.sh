@@ -29,6 +29,7 @@ required=(
     arch/ia32/cpu/cpu_detect.c
     arch/ia32/cpu/cpu_probe.s
     arch/ia32/cpu/tls.c
+    arch/ia32/cpu/percpu.c
     arch/ia32/cpu/machine.c
     arch/ia32/fpu/fpu.c
     arch/ia32/fpu/fpu_emu.c
@@ -50,6 +51,8 @@ required=(
     arch/ia32/include/msr.h
     arch/ia32/include/abi.h
     arch/ia32/include/arch/machine.h
+    arch/ia32/include/arch/atomic.h
+    arch/ia32/include/arch/percpu.h
     arch/ia32/include/arch/ldt.h
     arch/ia32/include/mm/layout.h
     arch/ia32/include/mm/highmem.h
