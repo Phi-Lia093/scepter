@@ -204,7 +204,13 @@ typedef struct task_struct {
     int           policy;          /* SCHED_* policy */
     int           rt_priority;     /* real-time priority 1..99 */
     int           ioprio;          /* I/O priority class/level */
-    uint32_t      wait_ticks;      /* ticks spent READY but not running (aging) */
+    uint64_t      sched_vruntime;  /* CFS-style weighted virtual runtime */
+    uint32_t      sched_slice_left;/* remaining ticks in current timeslice */
+    uint8_t       sched_yield;     /* caller explicitly yielded */
+    int           pi_policy;       /* PI-boosted effective policy (-1 = none) */
+    int           pi_rtprio;       /* PI-boosted RT priority */
+    int           pi_nice;         /* PI-boosted nice value */
+    uint32_t      wait_ticks;      /* ticks spent READY but not running */
     uint64_t      child_uticks;    /* reaped children user CPU ticks */
     uint64_t      child_sticks;    /* reaped children system CPU ticks */
     uint64_t      perf_pf_minor;   /* soft page faults for perf SW events */
@@ -242,12 +248,19 @@ typedef struct task_struct {
     
     /* ---- Exit Status ---- */
     int           exit_code;
-    int           thread_reap;      /* non-leader zombie ready for cleanup */
+    uint32_t      exit_signal;      /* signal sent to parent on leader exit; 0=auto-reap */
+    int           thread_reap;      /* zombie ready for scheduler cleanup */
+    struct task_struct *vfork_parent; /* for CLONE_VFORK child */
+    uint8_t       vfork_done;       /* parent wait flag for CLONE_VFORK */
+    uint64_t      rseq_abort_ip;    /* deferred rseq abort IP */
+    uint8_t       rseq_preempted;   /* task was preempted while registered */
     uintptr_t     robust_list;      /* set_robust_list() head */
     size_t        robust_len;
     uintptr_t     rseq_ptr;         /* registered rseq area (0 = none) */
     uint32_t      rseq_len;
+    uint32_t      rseq_sig;
     uintptr_t     futex_wait_addr;  /* current futex address while blocked */
+    uintptr_t     pi_wait_addr;     /* PI futex lock currently blocked on */
 
     /* ---- Signals ---- */
     uint64_t      pending;            /* pending signal mask (bit i = signal i) */
@@ -395,6 +408,15 @@ void remove_task(task_struct_t *task);
  */
 list_head_t *task_list_head(void);
 void timer_tick(int in_user);
+
+/* Effective scheduling attributes (PI boosts overlay the base policy). */
+int sched_effective_policy(task_struct_t *t);
+int sched_effective_rtprio(task_struct_t *t);
+int sched_effective_nice(task_struct_t *t);
+void sched_pi_set_boost(task_struct_t *t, int policy, int rtprio, int nice);
+void sched_pi_clear_boost(task_struct_t *t);
+void sched_tick(void);
+void sched_reserve_pid(uint32_t pid);
 
 /**
  * Allocate a new task structure

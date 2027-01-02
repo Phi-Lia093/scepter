@@ -16,6 +16,8 @@ void cgroup_mem_uncharge(struct task_struct *t);
 int cgroup_task_frozen(struct task_struct *t);
 int cgroup_task_cpus_allowed(struct task_struct *t);
 int cgroup_task_mems_allowed(struct task_struct *t);
+uint32_t cgroup_task_cpu_shares(struct task_struct *t);
 int cgroup_device_check(char type, int major, int minor, int perm);
+int cgroup_fd_to_id(int fd, uint32_t *id);
 
 #endif

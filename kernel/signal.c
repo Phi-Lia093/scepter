@@ -22,6 +22,7 @@
 
 #include "kernel/signal.h"
 #include "kernel/sched.h"
+#include "kernel/rseq.h"
 #include "kernel/ptrace.h"
 #include "kernel/pidns.h"
 #include "kernel/process.h"
@@ -995,15 +996,15 @@ int sys_nice(int inc)
 {
     task_struct_t *task = current;
     int prio = task->priority + inc;
-    if (prio < -20)
-        prio = -20;
-    if (prio > 19)
-        prio = 19;
-    /* Unprivileged processes may only lower their priority (raise nice),
-     * never gain a higher scheduling priority (no CAP_SYS_NICE). */
-    if (!task_priv(task) && prio < task->priority)
-        return -EPERM;
+    if (prio < -20) prio = -20;
+    if (prio > 19) prio = 19;
+    if (!task_capable(task, CAP_SYS_NICE) && prio < task->priority) {
+        uint32_t lim = task->rlimit_cur[RLIMIT_NICE];
+        if (lim == RLIM_INFINITY) lim = 40;
+        if ((uint32_t)(20 - prio) > lim) return -EACCES;
+    }
     task->priority = prio;
+    task->sched_slice_left = 0;
     return prio;
 }
 
@@ -1040,6 +1041,7 @@ void do_signal(registers_t *regs)
     task_struct_t *task = current;
     if (!task || task->pid == 0)
         return;
+    rseq_notify_resume(regs);
 
     int was_syscall = task->syscall_active;
     task->syscall_active = 0;

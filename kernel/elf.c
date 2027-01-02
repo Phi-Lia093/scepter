@@ -477,6 +477,102 @@ static int load_elf(struct task_struct *task, int fd, uint32_t file_size,
  * Format detection / dispatch
  * ============================================================================ */
 
+/* ============================================================================
+ * Legacy i386 a.out (OMAGIC/NMAGIC/ZMAGIC/QMAGIC) support.
+ * ============================================================================ */
+struct aout_exec_user {
+    uint32_t a_info;
+    uint32_t a_text, a_data, a_bss, a_syms, a_entry;
+    uint32_t a_trsize, a_drsize;
+};
+
+#define AOUT_OMAGIC 0x0107u
+#define AOUT_NMAGIC 0x0108u
+#define AOUT_ZMAGIC 0x010bu
+#define AOUT_QMAGIC 0x00ccu
+
+static int aout_info(const struct aout_exec_user *e, uint32_t *txtaddr,
+                     uint32_t *txtoff, uint32_t *dataddr, uint32_t *datoff)
+{
+    uint32_t magic = e->a_info & 0xffffu;
+    if (magic != AOUT_OMAGIC && magic != AOUT_NMAGIC &&
+        magic != AOUT_ZMAGIC && magic != AOUT_QMAGIC)
+        return -1;
+    *txtaddr = (magic == AOUT_QMAGIC) ? 0x1000u : 0u;
+    *txtoff  = (magic == AOUT_ZMAGIC) ? 0x400u :
+               (magic == AOUT_QMAGIC) ? 0u : 0x20u;
+    if (magic == AOUT_OMAGIC) {
+        *dataddr = *txtaddr + e->a_text;
+    } else {
+        uint32_t end = *txtaddr + e->a_text;
+        *dataddr = (end + 1023u) & ~1023u;
+    }
+    *datoff = *txtoff + e->a_text;
+    return 0;
+}
+
+static int aout_check_header(int fd, uint32_t file_size)
+{
+    struct aout_exec_user e;
+    if (file_size < sizeof(e) ||
+        fs_pread(fd, &e, sizeof(e), 0) != (int)sizeof(e))
+        return -ENOEXEC;
+    uint32_t ta, to, da, doff;
+    if (aout_info(&e, &ta, &to, &da, &doff) < 0)
+        return -ENOEXEC;
+    if (e.a_text == 0 || e.a_data > (48u << 20) ||
+        e.a_bss > (48u << 20) || e.a_text > (48u << 20))
+        return -ENOEXEC;
+    if ((uint64_t)e.a_text + e.a_data + e.a_bss > (48u << 20))
+        return -ENOEXEC;
+    if ((uint64_t)to + e.a_text > file_size ||
+        (uint64_t)doff + e.a_data > file_size)
+        return -ENOEXEC;
+    if ((uint64_t)da + e.a_data + e.a_bss > (uint64_t)(USER_STACK_TOP - USER_STACK_SIZE) ||
+        e.a_entry >= USER_STACK_TOP)
+        return -ENOEXEC;
+    if (e.a_entry < ta ||
+        e.a_entry >= ta + e.a_text + e.a_data + e.a_bss)
+        return -ENOEXEC;
+    return 0;
+}
+
+static int load_aout(struct task_struct *task, int fd, uint32_t file_size,
+                     exec_image_t *img)
+{
+    struct aout_exec_user e;
+    if (file_size < sizeof(e) ||
+        fs_pread(fd, &e, sizeof(e), 0) != (int)sizeof(e))
+        return -ENOEXEC;
+    uint32_t ta, to, da, doff;
+    if (aout_info(&e, &ta, &to, &da, &doff) < 0)
+        return -ENOEXEC;
+    if (aout_check_header(fd, file_size) < 0)
+        return -ENOEXEC;
+    elf_seg_t segs[2];
+    memset(segs, 0, sizeof(segs));
+    segs[0].vaddr = ta;
+    segs[0].filesz = e.a_text;
+    segs[0].memsz = e.a_text;
+    segs[0].offset = to;
+    segs[0].flags = 5u;       /* PF_R | PF_X */
+    segs[1].vaddr = da;
+    segs[1].filesz = e.a_data;
+    segs[1].memsz = e.a_data + e.a_bss;
+    segs[1].offset = doff;
+    segs[1].flags = 7u;       /* PF_R | PF_W | PF_X (traditional a.out data) */
+    int r = elf_load_common(task, fd, segs, 2, img);
+    if (r < 0) return r;
+    img->entry = e.a_entry;
+    img->main_entry = e.a_entry;
+    img->interp_base = 0;
+    img->load_base = 0;
+    img->phdr = 0; img->phent = 0; img->phnum = 0;
+    printk("[EXEC] %s: a.out image magic=0x%x entry=0x%x\n",
+           task->name, e.a_info & 0xffffu, e.a_entry);
+    return 0;
+}
+
 /**
  * exec_format_check - cheap pre-flight check that the file at fd is a
  * loadable executable.  Only ELF32 headers are accepted.  Call this BEFORE
@@ -491,11 +587,19 @@ int exec_format_check(int fd, uint32_t file_size)
     if (n < 0)
         return -EIO;
 
-    if (n != 4 || magic[0] != ELFMAG0 || magic[1] != ELFMAG1 ||
-        magic[2] != ELFMAG2 || magic[3] != ELFMAG3)
-        return -ENOEXEC;
+    if (n != 4) return -ENOEXEC;
+    if (magic[0] == ELFMAG0 && magic[1] == ELFMAG1 &&
+        magic[2] == ELFMAG2 && magic[3] == ELFMAG3)
+        return elf_check_header(fd, file_size);
 
-    return elf_check_header(fd, file_size);
+    uint32_t info = 0;
+    if (fs_pread(fd, &info, sizeof(info), 0) == (int)sizeof(info)) {
+        uint32_t m = info & 0xffffu;
+        if (m == AOUT_OMAGIC || m == AOUT_NMAGIC ||
+            m == AOUT_ZMAGIC || m == AOUT_QMAGIC)
+            return aout_check_header(fd, file_size);
+    }
+    return -ENOEXEC;
 }
 
 /**
@@ -516,12 +620,18 @@ int load_binary(struct task_struct *task, int fd, uint32_t file_size,
     if (n < 0)
         return -EIO;
 
-    if (n != 4 || magic[0] != ELFMAG0 || magic[1] != ELFMAG1 ||
-        magic[2] != ELFMAG2 || magic[3] != ELFMAG3) {
-        printk("[EXEC] %s: not an ELF32 executable\n", task->name);
-        return -ENOEXEC;
+    if (n == 4 && magic[0] == ELFMAG0 && magic[1] == ELFMAG1 &&
+        magic[2] == ELFMAG2 && magic[3] == ELFMAG3) {
+        printk("[EXEC] %s: ELF image\n", task->name);
+        return load_elf(task, fd, file_size, img);
     }
-
-    printk("[EXEC] %s: ELF image\n", task->name);
-    return load_elf(task, fd, file_size, img);
+    uint32_t info = 0;
+    if (n == 4 && fs_pread(fd, &info, sizeof(info), 0) == (int)sizeof(info)) {
+        uint32_t m = info & 0xffffu;
+        if (m == AOUT_OMAGIC || m == AOUT_NMAGIC ||
+            m == AOUT_ZMAGIC || m == AOUT_QMAGIC)
+            return load_aout(task, fd, file_size, img);
+    }
+    printk("[EXEC] %s: unrecognized executable format\n", task->name);
+    return -ENOEXEC;
 }

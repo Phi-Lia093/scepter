@@ -41,30 +41,45 @@ into / removed from `kernel/syscall.c` and `include/fs/fs.h`.
 - **Identity:** only the 32-bit Linux i386 identity calls (`*32`) are provided.
   The legacy 16-bit uid/gid calls were removed. Supplementary groups are
   capped at 16 entries.
-- **Process/thread creation:** `fork` and `vfork` produce COW child processes.
-  `clone` with `CLONE_VM|CLONE_THREAD|CLONE_SIGHAND` creates a true shared-VM
-  thread with a per-thread kernel stack, TLS and pending/blocked signal masks;
-  CLONE_SETTLS, CLONE_PARENT_SETTID, CLONE_CHILD_SETTID and
-  CLONE_CHILD_CLEARTID are honored (the i386 tls argument is a
-  `struct user_desc`). Without CLONE_THREAD, clone keeps the COW/child-stack
-  path. `fork`/`vfork` children get their own tgid; threads share the leader
-  tgid. `exit` ends the calling thread, `exit_group` ends the group; `gettid`
+- **Process/thread creation:** `fork` produces a COW child process; `vfork`
+  shares the parent address space and blocks the parent until the child
+  execs or exits (exec detaches a fresh mm). `clone` with
+  `CLONE_VM|CLONE_THREAD|CLONE_SIGHAND` creates a true shared-VM thread with a
+  per-thread kernel stack, TLS and pending/blocked signal masks; CLONE_SETTLS,
+  CLONE_PARENT_SETTID, CLONE_CHILD_SETTID and CLONE_CHILD_CLEARTID are honored
+  (the i386 tls argument is a `struct user_desc`). CLONE_VM without
+  CLONE_THREAD shares the mm; CLONE_PARENT and CLONE_CLEAR_SIGHAND are honored.
+  `fork`/`vfork` children get their own tgid; threads share the leader tgid.
+  `exit` ends the calling thread, `exit_group` ends the group; `gettid`
   returns the per-thread tid and `getpid` returns the tgid. `tkill` targets a
   tid and `tgkill` verifies the tgid. CLONE_FILES/CLONE_FS/CLONE_SIGHAND use
-  reference-counted shared fd/cwd/sighand objects when set; `clone3`435, `unshare`310 and
-  `setns`346 are implemented.  UTS, mount, IPC, PID, user, cgroup and basic
-  network namespaces exist (see [linux-cap.md](linux-cap.md) for remaining
-  isolation gaps); `/proc/self/ns/*` and `/proc/<pid>/ns/*` expose namespace
-  handles. `execve` from a multithreaded group kills sibling threads.
-- **Thread synchronization:** `futex` implements address-aware WAIT/WAKE and
-  WAIT_BITSET/WAKE_BITSET, relative WAIT timeout, REQUEUE/CMP_REQUEUE,
-  LOCK/UNLOCK/TRYLOCK PI owner tracking, WAKE_OP and `futex_waitv`449.
-  Waiters share one queue and recheck the user word; PI priority boosting and
-  full waitv timeout semantics are partial. `set_tid_address` records a
-  clear-tid pointer; `set_robust_list`/`get_robust_list` register/return the
-  list and thread exit walks it (FUTEX_OWNER_DIED + wake). `rseq`386 registers
-  an area and writes CPU 0 ids. Single-CPU `sched_setaffinity`/
-  `sched_getaffinity` accept/write CPU 0.
+  reference-counted shared fd/cwd/sighand objects when set; `clone3`435
+  implements set_tid/set_tid_size (root and new PID namespace), CLONE_PIDFD
+  with waitid(P_PIDFD), CLONE_INTO_CGROUP, CLONE_PARENT/CLONE_CLEAR_SIGHAND and
+  a separate exit_signal; `unshare`310 and `setns`346 are implemented.
+  `process_vm_readv`/`process_vm_writev` stream cross-process iovec arrays with
+  VMA/COW and permission checks. `wait4`/`waitid` implement WNOHANG, WUNTRACED,
+  WCONTINUED, WNOWAIT, P_ALL/P_PID/P_PGID/P_PIDFD and __WALL/__WCLONE filters.
+  `#!` scripts (single optional arg, recursion limit 4) and legacy a.out
+  OMAGIC/NMAGIC/ZMAGIC/QMAGIC binaries execute alongside ELF32.  UTS, mount,
+  IPC, PID, user, cgroup and basic network namespaces exist (see
+  [linux-cap.md](linux-cap.md) for remaining isolation gaps); `/proc/self/ns/*`
+  and `/proc/<pid>/ns/*` expose namespace handles. `execve` from a multithreaded
+  group kills sibling threads.
+- **Thread synchronization:** `futex` (and `futex_time64`) implements exact
+  address/bitset WAIT/WAKE, relative WAIT and absolute WAIT_BITSET timeouts,
+  exact REQUEUE/CMP_REQUEUE movement without spurious wakes, PI LOCK/UNLOCK/
+  TRYLOCK with priority inheritance/handoff/deadlock checks,
+  WAIT_REQUEUE_PI/CMP_REQUEUE_PI, WAKE_OP and `futex_waitv`449 with the
+  24-byte waiter ABI, index return and 64-bit absolute timeout. `set_tid_address`
+  records a clear-tid pointer and wakes only that address; `set_robust_list`
+  (len 12)/`get_robust_list` walk robust lists on thread exit, setting
+  FUTEX_OWNER_DIED/waking waiters and handling PI/death and group-exit cleanup.
+  `rseq`386 registers a 32-byte-aligned area, maintains CPU ids and aborts
+  `rseq_cs` critical sections to `abort_ip` on preemption/signal delivery.
+  Single-CPU `sched_setaffinity`/`sched_getaffinity` accept/write CPU 0;
+  RT/FIFO/RR and weighted-fair scheduling (nice + cgroup cpu.shares) are
+  implemented, and ioprio is honored by the block admission scheduler.
 - **Signals:** Linux real-time signal ABI handlers, masks, alternate stacks,
   `rt_sigreturn`/`sigreturn`, `pause`, `alarm` and interval timers work.
   Per-thread pending masks, `tkill`/`tgkill`, process-wide `kill(2)` fanout,
@@ -176,7 +191,8 @@ certificates. Shared-VM threads,
 shared CLONE_FILES/CLONE_FS/CLONE_SIGHAND objects, `gettid`, `tkill`/`tgkill`,
 `kill` fanout, `rt_sigqueueinfo`/`rt_tgsigqueueinfo`, `exit_group`, futex
 WAIT/WAKE/REQUEUE/PI/WAKE_OP and `futex_waitv`, robust-list exit walking, rseq
-registration, clone3, namespaces with `/proc/<pid>/ns` handles and `setns`,
+abort/restart, clone3 set_tid/pidfd/cgroup/exit_signal, vfork/process_vm,
+scripts/a.out exec, namespaces with `/proc/<pid>/ns` handles and `setns`,
 exec sibling termination and single-CPU affinity stubs are implemented.
 System V IPC, POSIX message queues, AIO, `epoll`/`eventfd`/`timerfd`/
 `signalfd`, `inotify`/`fanotify`, keyctl and cgroupfs are implemented as

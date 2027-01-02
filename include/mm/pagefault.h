@@ -39,4 +39,11 @@ int mm_prepare_user_write(uint32_t addr);
  * Used by mlock()/mlockall(MCL_CURRENT) to make pages resident. */
 int mm_fault_in_page(uint32_t addr);
 
+/* Resolve (and if necessary fault in / COW-break) a user page belonging to
+ * an arbitrary task.  Used by process_vm_readv/writev and ptrace-like
+ * cross-process access.  Returns 0 and stores the physical page in *phys. */
+struct task_struct;
+int mm_task_user_page(struct task_struct *task, uint32_t addr, int write,
+                      uint64_t *phys);
+
 #endif /* PAGEFAULT_H */

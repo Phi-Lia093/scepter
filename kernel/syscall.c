@@ -17,6 +17,7 @@
 #include "kernel/nsfs.h"
 #include "kernel/userns.h"
 #include "kernel/seccomp.h"
+#include "kernel/rseq.h"
 #include "kernel/sysctl.h"
 #include "kernel/bpf.h"
 #include "kernel/pidns.h"
@@ -37,6 +38,7 @@
 #include "mm/pagecache.h"
 #include "mm/buddy.h"
 #include "mm/pagefault.h"
+#include "mm/highmem.h"
 #include "mm/swap.h"
 #include "paging.h"
 #include "mm/slab.h"
@@ -2639,6 +2641,8 @@ static int sys_clock_nanosleep_time64(int clockid, int flags, void *user_rqtp,
 
 int sys_sched_yield(void)
 {
+    if (current && current->pid != 0)
+        current->sched_yield = 1;
     schedule();
     return 0;
 }
@@ -2674,23 +2678,44 @@ int sys_sched_getparam(int pid, void *user_param)
         return -EFAULT;
     return 0;
 }
+static int sched_param_valid(int policy, int prio)
+{
+    if (policy == 1 || policy == 2)
+        return prio >= 1 && prio <= 99;
+    if (policy == 0 || policy == 3 || policy == 5)
+        return prio == 0;
+    return 0;
+}
+
+static int sched_set_perm_ok(task_struct_t *t, int policy, int prio)
+{
+    if (!t) return -ESRCH;
+    if (task_capable(current, CAP_SYS_NICE)) return 0;
+    if (t != current) return -EPERM;
+    if (policy == 1 || policy == 2) {
+        uint32_t lim = current->rlimit_cur[RLIMIT_RTPRIO];
+        if (lim == RLIM_INFINITY) return 0;
+        if (prio > (int)lim) return -EPERM;
+    }
+    return 0;
+}
+
 int sys_sched_setparam(int pid, void *user_param)
 {
     task_struct_t *task;
     int r = task_of_pid(pid, &task);
     if (r) return r;
-    if (task != current && !task_capable(current, CAP_SYS_NICE))
-        return -EPERM;
     if (!valid_user_pointer(user_param, sizeof(struct sched_param)))
         return -EFAULT;
     struct sched_param p;
     if (copy_from_user(&p, user_param, sizeof(p)) < 0)
         return -EFAULT;
-    int maxp = (task->policy == 1 || task->policy == 2) ? 99 : 0;
-    int minp = (task->policy == 1 || task->policy == 2) ? 1 : 0;
-    if (p.sched_priority < minp || p.sched_priority > maxp)
+    if (!sched_param_valid(task->policy, p.sched_priority))
         return -EINVAL;
+    r = sched_set_perm_ok(task, task->policy, p.sched_priority);
+    if (r) return r;
     task->rt_priority = p.sched_priority;
+    task->sched_slice_left = 0;
     return 0;
 }
 int sys_sched_getscheduler(int pid)
@@ -2764,42 +2789,75 @@ int sys_getpriority(int which, int who)
     return v < 1 ? 1 : (v > 40 ? 40 : v);
 }
 
+static int setpriority_one(task_struct_t *t, int niceval)
+{
+    if (!t) return 0;
+    if (!task_capable(current, CAP_SYS_NICE)) {
+        if (t != current && current->euid != t->uid && current->uid != t->uid)
+            return -EPERM;
+        if (niceval < t->priority) return -EACCES;
+    }
+    t->priority = niceval;
+    t->sched_slice_left = 0;
+    return 0;
+}
+
 int sys_setpriority(int which, int who, int niceval)
 {
     if (which < 0 || which > 2)
         return -EINVAL;
-
     if (niceval < -20) niceval = -20;
     if (niceval > 19)  niceval = 19;
-    if (!task_capable(current, CAP_SYS_NICE)) {
-        int my = current->priority;
-        if (niceval < my) return -EPERM; /* cannot raise priority */
-    }
 
     switch (which) {
         case 0: {
             int pid = who ? who : (int)current->pid;
             task_struct_t *task = find_task_by_pid((uint32_t)pid);
             if (!task) return -ESRCH;
-            task->priority = niceval;
-            return 0;
+            return setpriority_one(task, niceval);
         }
         case 1:
         case 2: {
-            /* Apply to all tasks in the group / all user tasks. */
             extern list_head_t *task_list_head(void);
             list_head_t *pos;
+            int any = 0;
+            uint32_t pg = who ? (uint32_t)who : current->pgid;
+            uint32_t uid = who ? (uint32_t)who : current->uid;
             list_for_each(pos, task_list_head()) {
                 task_struct_t *t = list_entry(pos, task_struct_t, task_list);
                 if (t->pid == 0) continue;
-                if (which == 1 && who != 0 && t->pgid != (uint32_t)who)
-                    continue;
-                if (which == 2 && who != 0 && t->uid != (uint32_t)who)
-                    continue;
-                t->priority = niceval;
+                if (which == 1 && t->pgid != pg) continue;
+                if (which == 2 && t->uid != uid) continue;
+                int r = setpriority_one(t, niceval);
+                if (r < 0) return r;
+                any = 1;
             }
-            return 0;
+            return any ? 0 : -ESRCH;
         }
+    }
+    return -EINVAL;
+}
+
+/* ulimit(2): legacy BSD file-size limit interface (512-byte blocks). */
+int sys_ulimit_legacy(long cmd, long arg)
+{
+    if (cmd == 1) {                 /* UL_GETFSIZE */
+        uint32_t v = current->rlimit_cur[RLIMIT_FSIZE];
+        if (v == RLIM_INFINITY) return 0x7fffffff;
+        uint64_t blocks = v / 512u;
+        return blocks > 0x7fffffffULL ? 0x7fffffff : (int)blocks;
+    }
+    if (cmd == 2) {                 /* UL_SETFSIZE */
+        if (arg < 0) return -EINVAL;
+        uint64_t bytes = (uint64_t)arg * 512ULL;
+        if (bytes > 0xffffffffULL) return -EINVAL;
+        if (bytes > current->rlimit_max[RLIMIT_FSIZE] &&
+            !task_capable(current, CAP_SYS_RESOURCE))
+            return -EPERM;
+        current->rlimit_cur[RLIMIT_FSIZE] = (uint32_t)bytes;
+        if (bytes > current->rlimit_max[RLIMIT_FSIZE])
+            current->rlimit_max[RLIMIT_FSIZE] = (uint32_t)bytes;
+        return 0;
     }
     return -EINVAL;
 }
@@ -2847,23 +2905,7 @@ int sys_tgkill(int tgid, int tid, int sig)
 
 int sys_rseq(void *rseq, uint32_t len, int flags, uint32_t sig)
 {
-    if (flags != 0 || sig != 0)
-        return -EINVAL;
-    if (!rseq) {
-        current->rseq_ptr = 0;
-        current->rseq_len = 0;
-        return 0;
-    }
-    if (len < 32 || ((uintptr_t)rseq & 3))
-        return -EINVAL;
-    if (!valid_user_pointer(rseq, len))
-        return -EFAULT;
-    uint32_t zero[2] = { 0, 0 };
-    if (copy_to_user(rseq, zero, sizeof(zero)) < 0)
-        return -EFAULT;
-    current->rseq_ptr = (uintptr_t)rseq;
-    current->rseq_len = len;
-    return 0;
+    return rseq_syscall(rseq, len, flags, sig);
 }
 
 int sys_rt_tgsigqueueinfo(int tgid, int tid, int sig, const void *uinfo)
@@ -2899,12 +2941,11 @@ int sys_set_tid_address(void *cleartid_ptr)
 
 int sys_set_robust_list(uintptr_t head, size_t len)
 {
-    if (head && !valid_user_pointer((void *)head, sizeof(uintptr_t)))
+    if (len != 12) return -EINVAL;
+    if (head && ((head & 3u) || !valid_user_pointer((void *)head, 12)))
         return -EFAULT;
-    if (len > 4096)
-        return -EINVAL;
     current->robust_list = head;
-    current->robust_len = len;
+    current->robust_len = head ? len : 0;
     return 0;
 }
 
@@ -5279,55 +5320,109 @@ static int sys_sched_setscheduler_legacy(int pid, int policy, void *uparam)
     if (pid > 0 && (t = find_task_by_pid((uint32_t)pid)) == NULL) return -ESRCH;
     if (!sched_policy_valid(policy)) return -EINVAL;
     int prio = 0;
-    if (uparam) {
-        if (!valid_user_pointer(uparam, sizeof(struct sched_param))) return -EFAULT;
-        struct sched_param p;
-        if (copy_from_user(&p, uparam, sizeof(p)) < 0) return -EFAULT;
-        prio = p.sched_priority;
-    } else if (policy == 1 || policy == 2) return -EINVAL;
-    if (policy == 1 || policy == 2) {
-        if (prio < 1 || prio > 99) return -EINVAL;
-    } else {
-        if (prio != 0) return -EINVAL;
-    }
-    if (t != current && !task_capable(current, CAP_SYS_NICE)) return -EPERM;
+    if (!uparam) return -EINVAL;
+    if (!valid_user_pointer(uparam, sizeof(struct sched_param))) return -EFAULT;
+    struct sched_param p;
+    if (copy_from_user(&p, uparam, sizeof(p)) < 0) return -EFAULT;
+    prio = p.sched_priority;
+    if (!sched_param_valid(policy, prio)) return -EINVAL;
+    int pr = sched_set_perm_ok(t, policy, prio);
+    if (pr) return pr;
     t->policy = policy;
-    t->rt_priority = prio;
+    t->rt_priority = (policy == 1 || policy == 2) ? prio : 0;
+    t->sched_slice_left = 0;
     return 0;
 }
 
+static int ioprio_valid(int ioprio)
+{
+    if (ioprio < 0) return 0;
+    int cls = (ioprio >> 13) & 7;
+    int data = ioprio & 0x1fff;
+    if (ioprio & ~0xffff) return 0;
+    if (cls == 0) return data == 0;
+    if (cls == 1) return data <= 7;
+    if (cls == 2) return data <= 7;
+    if (cls == 3) return data == 0;
+    return 0;
+}
+static int ioprio_may_set(task_struct_t *t)
+{
+    if (!t) return 0;
+    if (task_capable(current, CAP_SYS_NICE)) return 1;
+    return t == current || current->euid == t->uid || current->uid == t->uid;
+}
+static int ioprio_set_one(task_struct_t *t, int ioprio)
+{
+    if (!t) return 0;
+    if (!ioprio_may_set(t)) return -EPERM;
+    t->ioprio = ioprio;
+    return 0;
+}
 static int sys_ioprio_set_legacy(int which, int who, int ioprio)
 {
     if (which < 1 || which > 3) return -EINVAL;
-    if ((ioprio >> 13) > 3 || (ioprio & 0x1fff) > 7) return -EINVAL;
+    if (!ioprio_valid(ioprio)) return -EINVAL;
+    int cls = (ioprio >> 13) & 7;
+    if (cls == 1 && !task_capable(current, CAP_SYS_ADMIN))
+        return -EPERM;
     if (which == 1) {
-        task_struct_t *t = who ? find_task_by_pid((uint32_t)who) : current;
+        task_struct_t *t = who ?
+            pidns_find_tid(current->pid_ns, who) : current;
         if (!t) return -ESRCH;
-        if (t != current && !task_capable(current, CAP_SYS_NICE)) return -EPERM;
-        t->ioprio = ioprio;
-        return 0;
+        return ioprio_set_one(t, ioprio);
     }
-    if (!task_capable(current, CAP_SYS_NICE)) return -EPERM;
-    extern list_head_t *task_list_head(void);
+    if (!task_capable(current, CAP_SYS_NICE)) {
+        /* Same-UID group/user target is still allowed if every task matches. */
+    }
+    uint32_t pg = who ? (uint32_t)who : current->pgid;
+    uint32_t uid = who ? (uint32_t)who : current->uid;
     list_head_t *pos;
+    int any = 0;
     list_for_each(pos, task_list_head()) {
         task_struct_t *t = list_entry(pos, task_struct_t, task_list);
         if (t->pid == 0) continue;
-        if (which == 2 && t->pgid != (uint32_t)(who ? who : (int)current->pgid)) continue;
-        if (which == 3 && t->uid != (uint32_t)(who ? who : (int)current->uid)) continue;
-        t->ioprio = ioprio;
+        if (which == 2 && t->pgid != pg) continue;
+        if (which == 3 && t->uid != uid) continue;
+        int r = ioprio_set_one(t, ioprio);
+        if (r < 0) return r;
+        any = 1;
     }
-    return 0;
+    return any ? 0 : -ESRCH;
+}
+static int ioprio_rank(int ioprio)
+{
+    int cls = (ioprio >> 13) & 7;
+    int data = ioprio & 0x1fff;
+    if (cls == 1) return 0 + data;          /* RT: 0..7 */
+    if (cls == 2 || cls == 0) return 8 + data; /* BE/NONE */
+    if (cls == 3) return 16;                /* IDLE */
+    return 32;
 }
 static int sys_ioprio_get_legacy(int which, int who)
 {
     if (which < 1 || which > 3) return -EINVAL;
     if (which == 1) {
-        task_struct_t *t = who ? find_task_by_pid((uint32_t)who) : current;
+        task_struct_t *t = who ?
+            pidns_find_tid(current->pid_ns, who) : current;
         if (!t) return -ESRCH;
         return t->ioprio;
     }
-    return current->ioprio;
+    uint32_t pg = who ? (uint32_t)who : current->pgid;
+    uint32_t uid = who ? (uint32_t)who : current->uid;
+    list_head_t *pos;
+    int found = 0, best = 0, bestrank = 1000;
+    list_for_each(pos, task_list_head()) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if (t->pid == 0) continue;
+        if (which == 2 && t->pgid != pg) continue;
+        if (which == 3 && t->uid != uid) continue;
+        int r = ioprio_rank(t->ioprio);
+        if (!found || r < bestrank) {
+            found = 1; best = t->ioprio; bestrank = r;
+        }
+    }
+    return found ? best : -ESRCH;
 }
 
 static int sys_capget_legacy(void *hdr, void *data)
@@ -5400,43 +5495,98 @@ static int sys_capset_legacy(void *hdr, void *data)
     return 0;
 }
 
+static int process_vm_may_access(task_struct_t *t)
+{
+    if (!t || t->pid == 0) return -ESRCH;
+    if (t->state == TASK_ZOMBIE || !t->mm) return -ESRCH;
+    if (t == current) return 0;
+    if (task_capable(current, CAP_SYS_PTRACE)) return 0;
+    if (current->euid == t->uid || current->euid == t->euid ||
+        current->uid == t->uid || current->uid == t->euid)
+        return 0;
+    return -EPERM;
+}
+
 static int sys_process_vm_legacy(int pid, struct iovec *local, int liovcnt,
                                  struct iovec *remote, int riovcnt,
                                  unsigned long flags, int is_write)
 {
-    (void)flags;
-    if (pid != current->pid && pid != current->tgid)
-        return -ESRCH;
+    if (flags != 0) return -EINVAL;
+    if (pid <= 0) return -ESRCH;
     if (liovcnt < 0 || riovcnt < 0 || liovcnt > 1024 || riovcnt > 1024)
         return -EINVAL;
-    if (liovcnt != riovcnt) return -EINVAL;
-    size_t total = 0;
-    char tmp[2048];
-    for (int i = 0; i < liovcnt; i++) {
-        struct iovec l, r;
-        if (copy_from_user(&l, &local[i], sizeof(l)) < 0) return -EFAULT;
-        if (copy_from_user(&r, &remote[i], sizeof(r)) < 0) return -EFAULT;
-        size_t n = l.iov_len < r.iov_len ? l.iov_len : r.iov_len;
-        size_t off = 0;
-        while (off < n) {
-            size_t chunk = n - off;
-            if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
-            if (!is_write) {
-                if (copy_from_user(tmp, (char *)r.iov_base + off, chunk) < 0)
-                    return total ? (int)total : -EFAULT;
-                if (copy_to_user((char *)l.iov_base + off, tmp, chunk) < 0)
-                    return total ? (int)total : -EFAULT;
-            } else {
-                if (copy_from_user(tmp, (char *)l.iov_base + off, chunk) < 0)
-                    return total ? (int)total : -EFAULT;
-                if (copy_to_user((char *)r.iov_base + off, tmp, chunk) < 0)
-                    return total ? (int)total : -EFAULT;
-            }
-            off += chunk;
+    if (!liovcnt || !riovcnt) return 0;
+    if (!local || !remote) return -EFAULT;
+    task_struct_t *target = (pid == current->tgid || pid == (int)current->pid)
+                            ? current
+                            : pidns_find_tgid(current->pid_ns, pid);
+    int pa = process_vm_may_access(target);
+    if (pa < 0) return pa;
+
+    int li = 0, ri = 0;
+    struct iovec l, r;
+    int have_l = 0, have_r = 0;
+    uint32_t loff = 0, roff = 0;
+    int64_t total = 0;
+    unsigned char tmp[2048];
+
+    for (;;) {
+        while (!have_l) {
+            if (li >= liovcnt) return (int)total;
+            if (copy_from_user(&l, &local[li++], sizeof(l)) < 0)
+                return total ? (int)total : -EFAULT;
+            if (l.iov_len && !l.iov_base)
+                return total ? (int)total : -EFAULT;
+            if ((uint64_t)l.iov_base + l.iov_len > (uint64_t)USER_STACK_TOP)
+                return total ? (int)total : -EFAULT;
+            loff = 0;
+            if (l.iov_len) have_l = 1;
         }
-        total += n;
+        while (!have_r) {
+            if (ri >= riovcnt) return (int)total;
+            if (copy_from_user(&r, &remote[ri++], sizeof(r)) < 0)
+                return total ? (int)total : -EFAULT;
+            if (r.iov_len && !r.iov_base)
+                return total ? (int)total : -EFAULT;
+            if ((uint64_t)r.iov_base + r.iov_len > (uint64_t)USER_STACK_TOP)
+                return total ? (int)total : -EFAULT;
+            roff = 0;
+            if (r.iov_len) have_r = 1;
+        }
+        size_t lrem = l.iov_len - loff;
+        size_t rrem = r.iov_len - roff;
+        size_t chunk = lrem < rrem ? lrem : rrem;
+        if (chunk > sizeof(tmp)) chunk = sizeof(tmp);
+        if (total + (int64_t)chunk > 0x7fffffffLL)
+            return total ? (int)total : -EINVAL;
+        if (!is_write) {
+            uint64_t phys = 0;
+            uint32_t raddr = (uint32_t)((uintptr_t)r.iov_base + roff);
+            if (mm_task_user_page(target, raddr, 0, &phys) < 0)
+                return total ? (int)total : -EFAULT;
+            void *map = kmap_page(phys);
+            if (!map) return total ? (int)total : -EFAULT;
+            memcpy(tmp, (char *)map + (raddr & 0xFFFu), chunk);
+            kunmap_page(map);
+            if (copy_to_user((char *)l.iov_base + loff, tmp, chunk) < 0)
+                return total ? (int)total : -EFAULT;
+        } else {
+            if (copy_from_user(tmp, (char *)l.iov_base + loff, chunk) < 0)
+                return total ? (int)total : -EFAULT;
+            uint64_t phys = 0;
+            uint32_t raddr = (uint32_t)((uintptr_t)r.iov_base + roff);
+            if (mm_task_user_page(target, raddr, 1, &phys) < 0)
+                return total ? (int)total : -EFAULT;
+            void *map = kmap_page(phys);
+            if (!map) return total ? (int)total : -EFAULT;
+            memcpy((char *)map + (raddr & 0xFFFu), tmp, chunk);
+            kunmap_page(map);
+        }
+        total += (int64_t)chunk;
+        loff += (uint32_t)chunk; roff += (uint32_t)chunk;
+        if (loff >= l.iov_len) have_l = 0;
+        if (roff >= r.iov_len) have_r = 0;
     }
-    return (int)total;
 }
 
 static int sys_phase3_unavailable(void)
@@ -6228,7 +6378,7 @@ static int syscall_dispatch(registers_t *regs, int num, uint32_t arg1,
         case SYS_VM86OLD: case SYS_PROFIL: case SYS_PROF:
             return -ENOSYS;
         case SYS__SYSCTL: return sys_sysctl_legacy((void *)arg1);
-        case SYS_ULIMIT: return -ENOSYS;
+        case SYS_ULIMIT: return sys_ulimit_legacy((long)arg1, (long)arg2);
         case SYS_FTIME: return sys_ftime_old((void *)arg1);
         case SYS_SETGID: return sys_setgid(arg1);
         case SYS_GETGID: return sys_getgid();

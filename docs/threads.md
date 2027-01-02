@@ -24,8 +24,10 @@ Every runnable entity is a `task_struct_t` with:
   - `nsproxy_t *ns` — namespace proxy identity (UTS nodename/domainname and
     namespace IDs; see section 5).
 
-`fork()`/`vfork()` create COW child processes with new `tgid` and copied
-files/fs/sighand/mm.  `clone()` with
+`fork()` creates a COW child process with a new `tgid` and copied
+files/fs/sighand/mm. `vfork()` shares the parent's mm, blocks the parent until
+the child execs or exits, and `do_exec` detaches a fresh mm for the child on
+exec so the parent image is preserved. `clone()` with
 `CLONE_VM|CLONE_THREAD|CLONE_SIGHAND` creates a shared-VM thread; the i386
 argument order is honored (`flags`, `child_stack`, `parent_tidptr`,
 `struct user_desc *tls`, `child_tidptr`).  `CLONE_SETTLS`,
@@ -96,14 +98,26 @@ The list walk is bounded by a large guard against cyclic user input.
 - `futex_waitv(2)` over a 32-bit-layout waiter array with a shared wait queue;
 - `FUTEX_OWNER_DIED` marking in the robust walk.
 
-The single-queue implementation rechecks the user word after wake and may
-produce spurious wakeups; PI futexes track ownership but do not boost the
-owner's scheduler priority, and futex_waitv timeout handling is basic.
+Futex waiters are matched by exact user address and bitset; WAKE/REQUEUE
+wake/requeue exact counts and never wake unrelated addresses. Relative WAIT
+and absolute WAIT_BITSET/WAIT_REQUEUE_PI timeouts are honored. PI locks maintain
+per-address PI state, transfer ownership on unlock, reject self-deadlock
+cycles (EDEADLK), boost the owner's effective scheduling priority from its
+highest-priority waiter (transitively) and hand the lock to the top waiter.
+WAIT_REQUEUE_PI/CMP_REQUEUE_PI provide proxy acquisition of the target PI
+mutex. `futex_waitv` uses the 24-byte i386 waiter array and 64-bit absolute
+timeout, returns the woken index and EAGAIN on initial value mismatch.
+`set_robust_list` requires length 12; exit walks the masked list (limit 2048),
+marks owner-died futexes, wakes waiters, handles pending entries and PI death,
+and is also run for every sibling during group exit/exec teardown.
 
-`rseq(2)` (386) validates the 32-byte registration area and writes
-`cpu_id_start = cpu_id = 0` (single CPU).  It stores the registration per task
-and supports clearing with `rseq(NULL, 0, 0, 0)`.  Preemption/abort and
-`rseq_cs` critical-section restart are not implemented.
+`rseq(2)` (386) validates a 32-byte-aligned area, maintains
+`cpu_id_start = cpu_id = 0` (single CPU), stores the signature and supports
+canonical RSEQ_FLAG_UNREGISTER (as well as the legacy NULL unregister). On
+preemption or signal delivery the kernel reads `rseq_cs`, validates it, clears
+the user field and redirects EIP to `abort_ip` when the saved IP is inside the
+`[start_ip, start_ip + post_commit_offset)` critical section; signal delivery
+saves the abort IP so the abort handler runs after the signal handler returns.
 
 ## 5. Namespaces and clone3
 
@@ -118,12 +132,18 @@ isolation gaps (mount propagation, per-netns external networking, full user
 map/capability scoping, cgroup controllers) are listed in
 [linux-cap.md](linux-cap.md) and [syscall-plan.md](syscall-plan.md).
 
-`clone3(2)` (435) accepts the Linux i386 `struct clone_args` layout (up to the
-11-u64-vector size), shared/COW creation, `stack`/`stack_size`
-(`child_stack = stack + stack_size`), TLS, parent/child tid pointers and the
-same namespace flags.  `set_tid`, `set_tid_size`, `pidfd` and `cgroup` are
-rejected with `-EINVAL`; `exit_signal` is not separately stored.  Without
-`CLONE_THREAD`, clone3 uses the COW fork path.
+`clone3(2)` (435) accepts the 11-u64 `struct clone_args` layout (sizes above
+88 return E2BIG), validates unknown flags and rejects CSIGNAL bits in flags,
+supports `stack`/`stack_size`, TLS, parent/child tid, CLONE_PARENT,
+CLONE_CLEAR_SIGHAND and the namespace flags. `set_tid`/`set_tid_size` select
+TIDs innermost→outermost (root namespace and a new PID namespace with
+requested PID 1 are supported; collisions return EEXIST, unprivileged use
+EPERM). `CLONE_PIDFD` installs an O_CLOEXEC pidfd reported to userspace and
+usable with `waitid(P_PIDFD)`; `CLONE_INTO_CGROUP` joins the cgroup directory
+fd passed in `cgroup`; `exit_signal` is stored separately (0 = no signal and
+auto-reaped; custom signals are delivered and clone children are waited with
+`__WALL`/`__WCLONE`). Without CLONE_THREAD clone3 uses the shared/COW fork
+path as selected by CLONE_VM/CLONE_VFORK.
 
 ## 6. Signals and thread groups
 
@@ -149,8 +169,10 @@ Effective thread-related calls: `exit`1/`exit_group`252, `clone`120,
 `tgkill`270, `rt_tgsigqueueinfo`335, `futex`240 (WAIT/WAKE/REQUEUE/PI/WAKE_OP),
 `futex_waitv`449, `sched_setaffinity`241/`sched_getaffinity`242,
 `set_tid_address`258, `set_robust_list`311/`get_robust_list`312, `rseq`386.
-`set_robust_list` registration length is capped at 4096 bytes; affinity is a
-single-CPU CPU-0 mask stub.
+`set_robust_list` requires length 12; affinity remains a single-CPU CPU-0 mask
+(SMP/NUMA intentionally out of scope). SCHED_FIFO/RR priority runqueues and
+SCHED_OTHER/BATCH weighted-fair vruntime (nice × cgroup cpu.shares) run on the
+single CPU; ioprio is honored by the block-layer admission scheduler.
 
 ## 8. Validation
 
@@ -174,7 +196,10 @@ image) were run in QEMU with the normal userland:
   - `execve` from a forked multithreaded child killing its busy sibling and
     executing `/bin/echo` successfully.
 
-The standard networking/QEMU smoke suite and the CPU model matrix are run
-again before the final commit.  Namespace isolation for net/IPC/PID/user/
-mount/cgroup and PI priority inheritance are the main remaining behavioral
-gaps despite the syscall and object-model implementations above.
+The normal regression suite (admin_test, captest, userns_test, permtest,
+sigtime_test, ptrace_test, cgroup_test, pidns_test) plus the new `proc_test`
+(scheduling/vfork/scripts/a.out/process_vm), `sync_test` (futex/requeue/PI/
+waitv/robust/rseq) and `clone_test` (clone3 set_tid/pidfd/cgroup/exit_signal/
+wait) programs pass in QEMU. Namespace isolation beyond the implemented
+features remains documented in [linux-cap.md](linux-cap.md); affinity stays
+CPU-0 because SMP/NUMA is intentionally out of scope.

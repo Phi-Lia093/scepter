@@ -90,6 +90,10 @@ int spawn_init(const char *path)
     task->rlimit_max[RLIMIT_MEMLOCK] = 0;
     task->rlimit_cur[RLIMIT_SIGPENDING] = SIGQUEUE_MAX;
     task->rlimit_max[RLIMIT_SIGPENDING] = SIGQUEUE_MAX;
+    task->rlimit_cur[RLIMIT_NICE] = 0;
+    task->rlimit_max[RLIMIT_NICE] = 0;
+    task->rlimit_cur[RLIMIT_RTPRIO] = 0;
+    task->rlimit_max[RLIMIT_RTPRIO] = 0;
     
     /* Open binary file */
     int fd = fs_open(path, O_RDONLY, 0);

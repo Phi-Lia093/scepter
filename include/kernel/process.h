@@ -11,6 +11,7 @@ struct task_struct;
 /* clone(2) flags (Linux i386 UAPI values). */
 #ifndef CLONE_VM
 #define CLONE_VM          0x00000100
+#define CLONE_PIDFD       0x00001000
 #define CLONE_FS          0x00000200
 #define CLONE_FILES       0x00000400
 #define CLONE_SIGHAND     0x00000800
@@ -30,6 +31,12 @@ struct task_struct;
 #define CLONE_NEWUSER     0x10000000
 #define CLONE_NEWPID      0x20000000
 #define CLONE_NEWNET      0x40000000
+#endif
+#ifndef CLONE_CLEAR_SIGHAND
+#define CLONE_CLEAR_SIGHAND 0x100000000ULL
+#endif
+#ifndef CLONE_INTO_CGROUP
+#define CLONE_INTO_CGROUP   0x200000000ULL
 #endif
 
 

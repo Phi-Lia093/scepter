@@ -67,6 +67,10 @@ typedef struct signalfd_obj {
     uint64_t mask;       /* kernel mask */
 } signalfd_obj_t;
 
+typedef struct pidfd_obj {
+    uint32_t tgid;
+} pidfd_obj_t;
+
 static uint64_t event_now_ns(int clockid)
 {
     uint64_t ns = 0;
@@ -96,6 +100,29 @@ int sys_eventfd2(unsigned int initval, int flags)
 int sys_eventfd(unsigned int initval, int flags)
 {
     return sys_eventfd2(initval, flags & (EFD_NONBLOCK | EFD_CLOEXEC | EFD_SEMAPHORE));
+}
+
+int pidfd_create_for(struct task_struct *target, int cloexec)
+{
+    if (!target) return -ESRCH;
+    pidfd_obj_t *p = (pidfd_obj_t *)kalloc(sizeof(*p));
+    if (!p) return -ENOMEM;
+    p->tgid = target->tgid ? target->tgid : target->pid;
+    int fd = fs_alloc_event_fd(p, EVENT_TYPE_PIDFD,
+                               O_RDONLY | (cloexec ? O_CLOEXEC : 0),
+                               cloexec != 0);
+    if (fd < 0) { kfree(p); return fd; }
+    return fd;
+}
+
+int pidfd_get_tgid(int fd, uint32_t *tgid)
+{
+    open_file_t *of = fs_get_file(fd);
+    if (!of || of->event_type != EVENT_TYPE_PIDFD || !of->event)
+        return -EBADF;
+    pidfd_obj_t *p = (pidfd_obj_t *)of->event;
+    if (tgid) *tgid = p->tgid;
+    return 0;
 }
 
 #define U64MAX 0xFFFFFFFFFFFFFFFFULL
@@ -472,6 +499,12 @@ int event_poll_obj(void *obj, int type, int flags)
         return 0;
     }
     if (type == EVENT_TYPE_BPF) return 0;
+    if (type == EVENT_TYPE_PIDFD) {
+        pidfd_obj_t *p = (pidfd_obj_t *)obj;
+        task_struct_t *t = p ? find_task_by_pid(p->tgid) : NULL;
+        if (!t || t->state == TASK_ZOMBIE) return POLLIN;
+        return 0;
+    }
     if (type == EVENT_TYPE_INOTIFY || type == EVENT_TYPE_FANOTIFY) return inotify_poll_obj(obj);
     if (type == EVENT_TYPE_EPOLL) return 0;
     return 0;
@@ -493,7 +526,7 @@ void event_close_obj(void *obj, int type)
         posix_mq_close_handle(obj);
     } else if (type == EVENT_TYPE_EVENTFD || type == EVENT_TYPE_TIMERFD ||
         type == EVENT_TYPE_SIGNALFD || type == EVENT_TYPE_EPOLL ||
-        type == EVENT_TYPE_PERF) {
+        type == EVENT_TYPE_PERF || type == EVENT_TYPE_PIDFD) {
         if (type == EVENT_TYPE_PERF) {
             perf_close_obj((perf_obj_t *)obj);
             return;

@@ -50,6 +50,7 @@ typedef struct {
 
 static cg_node_t cg_nodes[CG_MAX];
 static int cg_ready;
+static int g_cgfs_id = -1;
 static uint32_t cg_next_id = 2;
 static cgns_entry_t cgns_table[CGNS_MAX];
 static uint32_t cgns_next_id = 0x52000001u;
@@ -392,6 +393,16 @@ int cgroup_task_cpus_allowed(task_struct_t *t)
     return n ? (n->cpuset_cpus & 1) != 0 : 1;
 }
 
+uint32_t cgroup_task_cpu_shares(task_struct_t *t)
+{
+    if (!t || !cg_ready) return 1024;
+    cg_node_t *n = cg_find_base(t->cgroup_id ? t->cgroup_id : 1);
+    uint32_t s = n ? n->cpu_shares : 1024;
+    if (s < 2) s = 2;
+    if (s > 262144) s = 262144;
+    return s;
+}
+
 int cgroup_task_mems_allowed(task_struct_t *t)
 {
     if (!t || !cg_ready) return 1;
@@ -559,7 +570,7 @@ static int cgfs_write(void *fp, const void *buf, size_t count)
     }
     if (f->ftype == CG_FILE_CPU_SHARES) {
         uint64_t v = cg_parse_u64(tmp);
-        if (v < 2) return -EINVAL;
+        if (v < 2 || v > 262144) return -EINVAL;
         n->cpu_shares = (uint32_t)v; return (int)count;
     }
     if (f->ftype == CG_FILE_MEM_LIMIT) { n->memory_limit = cg_parse_u64(tmp); return (int)count; }
@@ -783,11 +794,24 @@ static fs_ops_t cgfs_ops = {
     .rename = cgfs_rename, .stat = cgfs_stat, .fstat = cgfs_fstat,
 };
 
+int cgroup_fd_to_id(int fd, uint32_t *id)
+{
+    if (!current) return -EINVAL;
+    open_file_t *of = fs_get_file(fd);
+    if (!of) return -EBADF;
+    if (g_cgfs_id < 0 || of->fs_id != g_cgfs_id) return -EINVAL;
+    cgfile_t *f = (cgfile_t *)of->file_private;
+    if (!f || !f->is_dir) return -ENOTDIR;
+    if (id) *id = f->node;
+    return 0;
+}
+
 void cgroup_init(void)
 {
     cgroup_root_id();
     cgroup_ns_root_id();
-    if (register_pseudo_filesystem("cgroup", &cgfs_ops) < 0)
+    g_cgfs_id = register_pseudo_filesystem("cgroup", &cgfs_ops);
+    if (g_cgfs_id < 0)
         printk("[cgroup] failed to register cgroup filesystem\n");
     else
         printk("[cgroup] filesystem type registered\n");

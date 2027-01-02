@@ -12,6 +12,9 @@ int pidns_is_ancestor(uint32_t anc_ns, uint32_t ns);
 void pidns_init_task(struct task_struct *t);
 void pidns_init_child(struct task_struct *child, struct task_struct *parent,
                       uint32_t clone_flags);
+void pidns_init_child_tids(struct task_struct *child, struct task_struct *parent,
+                           uint32_t clone_flags, const uint32_t *tids,
+                           int ntids);
 uint32_t pidns_nr_in(struct task_struct *t, uint32_t ns);
 uint32_t pidns_tgid_in(struct task_struct *t, uint32_t ns);
 struct task_struct *pidns_find_tgid(uint32_t ns, int pid);

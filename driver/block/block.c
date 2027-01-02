@@ -7,6 +7,7 @@
 #include "mm/slab.h"
 #include "lib/string.h"
 #include "lib/printk.h"
+#include "kernel/sched.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -77,6 +78,127 @@ int block_device_present(int prim_id)
 }
 
 /* =========================================================================
+ * I/O priority admission scheduler
+ *
+ * Synchronous PIO makes request queues hard to observe; Scepter therefore
+ * uses a cooperative single-in-flight admission gate for multi-sector block
+ * I/O.  A task with RT/BE/IDLE ioprio queues on the gate; the active request
+ * yields between sectors when a higher-priority request arrives, so the
+ * I/O priority class selects which request owns the device next.
+ * ========================================================================= */
+typedef struct blk_io_req {
+    list_head_t node;
+    task_struct_t *task;
+    int prio;
+    unsigned long seq;
+    int nested;
+    int queued;
+} blk_io_req_t;
+
+static LIST_HEAD(blk_io_waiters);
+static blk_io_req_t *blk_io_active;
+static unsigned long blk_io_seq;
+
+static int blk_ioprio_rank(int ioprio)
+{
+    int cls = (ioprio >> 13) & 7;
+    int data = ioprio & 0x1fff;
+    if (cls == 1) return data;               /* RT */
+    if (cls == 2) return 8 + data;           /* best-effort */
+    if (cls == 0) return 8 + 4;              /* NONE == BE level 4 */
+    if (cls == 3) return 16;                 /* IDLE */
+    return 32;
+}
+
+static blk_io_req_t *blk_io_best(void)
+{
+    blk_io_req_t *best = NULL;
+    list_head_t *pos;
+    list_for_each(pos, &blk_io_waiters) {
+        blk_io_req_t *r = list_entry(pos, blk_io_req_t, node);
+        if (!best || r->prio < best->prio ||
+            (r->prio == best->prio && r->seq < best->seq))
+            best = r;
+    }
+    return best;
+}
+
+static void blk_io_enter(blk_io_req_t *req)
+{
+    memset(req, 0, sizeof(*req));
+    req->task = current;
+    req->prio = blk_ioprio_rank(current ? current->ioprio : 0);
+    req->seq = ++blk_io_seq;
+    if (blk_io_active && blk_io_active->task == current) {
+        req->nested = 1;
+        return;
+    }
+    list_add_tail(&req->node, &blk_io_waiters);
+    req->queued = 1;
+    for (;;) {
+        if (!blk_io_active && blk_io_best() == req) {
+            list_del(&req->node);
+            req->queued = 0;
+            blk_io_active = req;
+            return;
+        }
+        current->state = TASK_BLOCKED;
+        schedule();
+    }
+}
+
+static void blk_io_leave(blk_io_req_t *req)
+{
+    if (!req || req->nested) return;
+    if (blk_io_active == req) blk_io_active = NULL;
+    if (req->queued) {
+        list_del(&req->node);
+        req->queued = 0;
+    }
+    list_head_t *pos;
+    list_for_each(pos, &blk_io_waiters) {
+        blk_io_req_t *r = list_entry(pos, blk_io_req_t, node);
+        if (r->task && r->task->state == TASK_BLOCKED)
+            r->task->state = TASK_READY;
+    }
+    if (!list_empty(&blk_io_waiters) && current && current->pid != 0)
+        schedule();
+}
+
+/* Called between sectors while holding the gate. */
+static void blk_io_yield_point(blk_io_req_t *req)
+{
+    if (!req || req->nested || blk_io_active != req) return;
+    blk_io_req_t *best = blk_io_best();
+    if (best && best->prio < req->prio) {
+        blk_io_active = NULL;
+        list_add_tail(&req->node, &blk_io_waiters);
+        req->queued = 1;
+        list_head_t *pos;
+        list_for_each(pos, &blk_io_waiters) {
+            blk_io_req_t *r = list_entry(pos, blk_io_req_t, node);
+            if (r->task && r->task->state == TASK_BLOCKED)
+                r->task->state = TASK_READY;
+        }
+        current->state = TASK_BLOCKED;
+        schedule();
+        for (;;) {
+            if (!blk_io_active && blk_io_best() == req) {
+                list_del(&req->node);
+                req->queued = 0;
+                blk_io_active = req;
+                return;
+            }
+            current->state = TASK_BLOCKED;
+            schedule();
+        }
+    }
+    /* Voluntary preemption point: lets other READY tasks run and enqueue
+     * an I/O request with a higher ioprio. */
+    schedule();
+}
+
+/* =========================================================================
  * Public API – I/O (with LRU cache)
  * ========================================================================= */
 
@@ -93,6 +215,8 @@ int bread(int prim_id, int scnd_id, void *buf, uint32_t offset, size_t count)
 
     uint8_t *out    = (uint8_t *)buf;
     uint8_t  tmp[CACHE_BLOCK_SIZE];
+    blk_io_req_t io_req;
+    blk_io_enter(&io_req);
 
     for (uint32_t i = 0; i < count; i++) {
         uint32_t sector = offset + i;
@@ -103,13 +227,17 @@ int bread(int prim_id, int scnd_id, void *buf, uint32_t offset, size_t count)
                 dest[b] = tmp[b];
         } else {
             int ret = dev->ops.read(prim_id, scnd_id, tmp, sector, 1);
-            if (ret < 0)
+            if (ret < 0) {
+                blk_io_leave(&io_req);
                 return (i > 0) ? (int)(i * CACHE_BLOCK_SIZE) : ret;
+            }
             cache_insert(prim_id, scnd_id, sector, tmp);
             for (int b = 0; b < CACHE_BLOCK_SIZE; b++)
                 dest[b] = tmp[b];
         }
+        if (i + 1 < count) blk_io_yield_point(&io_req);
     }
+    blk_io_leave(&io_req);
     return (int)(count * CACHE_BLOCK_SIZE);
 }
 
@@ -126,18 +254,24 @@ int bwrite(int prim_id, int scnd_id, const void *buf,
         return -1;
 
     const uint8_t *in = (const uint8_t *)buf;
+    blk_io_req_t io_req;
+    blk_io_enter(&io_req);
 
     for (uint32_t i = 0; i < count; i++) {
         uint32_t sector = offset + i;
         const uint8_t *src = in + i * CACHE_BLOCK_SIZE;
 
         int ret = dev->ops.write(prim_id, scnd_id, src, sector, 1);
-        if (ret < 0)
+        if (ret < 0) {
+            blk_io_leave(&io_req);
             return (i > 0) ? (int)(i * CACHE_BLOCK_SIZE) : ret;
+        }
 
         /* Keep the cache coherent (write-through). */
         cache_insert(prim_id, scnd_id, sector, src);
+        if (i + 1 < count) blk_io_yield_point(&io_req);
     }
+    blk_io_leave(&io_req);
     return (int)(count * CACHE_BLOCK_SIZE);
 }
 

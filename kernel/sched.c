@@ -5,6 +5,7 @@
 #include "kernel/sched.h"
 #include "kernel/process.h"
 #include "kernel/pidns.h"
+#include "kernel/rseq.h"
 #include "kernel/cgroup.h"
 #include "kernel/userns.h"
 #include "kernel/netns.h"
@@ -29,6 +30,8 @@ static task_struct_t kernel_task;
 
 /* Global task list */
 static LIST_HEAD(task_list);
+static uint64_t sched_min_vruntime;
+static int sched_is_rt(task_struct_t *t);
 
 /* Current running task */
 task_struct_t *current = &kernel_task;
@@ -410,6 +413,10 @@ task_struct_t *alloc_task(void)
     task->rlimit_max[RLIMIT_MEMLOCK] = 0;
     task->rlimit_cur[RLIMIT_SIGPENDING] = SIGQUEUE_MAX;
     task->rlimit_max[RLIMIT_SIGPENDING] = SIGQUEUE_MAX;
+    task->rlimit_cur[RLIMIT_NICE] = 0;
+    task->rlimit_max[RLIMIT_NICE] = 0;
+    task->rlimit_cur[RLIMIT_RTPRIO] = 0;
+    task->rlimit_max[RLIMIT_RTPRIO] = 0;
     
     /* Initialize lists and the private fd table. */
     INIT_LIST_HEAD(&task->task_list);
@@ -447,6 +454,8 @@ task_struct_t *alloc_task(void)
     /* Assign a per-thread tid and a process/task-group id. */
     task->pid = next_pid++;
     task->tgid = task->pid;
+    task->pi_policy = -1;
+    task->sched_vruntime = 0;
     pidns_init_task(task);
     task->cgroup_id = cgroup_root_id();
     task->state = TASK_READY;
@@ -559,6 +568,11 @@ void add_task(task_struct_t *task)
     list_add_tail(&task->task_list, &task_list);
 }
 
+void sched_reserve_pid(uint32_t pid)
+{
+    if (pid >= next_pid) next_pid = pid + 1;
+}
+
 /* Accessor so other kernel subsystems (e.g. signal.c) can iterate the
  * global task list without reaching into this file's static state. */
 list_head_t *task_list_head(void)
@@ -591,7 +605,7 @@ void timer_tick(int in_user)
 
     /* Futex waiters sleep on their own queue; wake them each tick so
      * timed waits can observe expiry and signals promptly. */
-    { extern void futex_wake_all(void); futex_wake_all(); }
+    { extern void futex_timeout_tick(void); futex_timeout_tick(); }
 
     /* ITIMER_REAL: counts for every task, every tick. */
     list_for_each(pos, &task_list) {
@@ -699,6 +713,10 @@ void wake_up(wait_queue_head_t *wq)
         wait_queue_t *w = list_entry(pos, wait_queue_t, node);
         if (w->task && w->task->state == TASK_BLOCKED) {
             w->task->state = TASK_READY;
+            if (!sched_is_rt(w->task) &&
+                w->task->sched_vruntime < sched_min_vruntime)
+                w->task->sched_vruntime = sched_min_vruntime;
+            w->task->sched_slice_left = 0;
         }
         if (w->task && w->task->wait_node == w)
             w->task->wait_node = NULL;
@@ -718,95 +736,244 @@ void remove_task(task_struct_t *task)
  * Scheduler Core
  * ============================================================================ */
 
+/* ============================================================================
+ * Scheduling classes and fair-share accounting
+ *
+ * Single CPU only: RT policies (FIFO/RR) form the upper class; SCHED_OTHER/
+ * BATCH use weighted fair vruntime; SCHED_IDLE only runs when nothing else is
+ * runnable.  Cgroup cpu.shares and nice both scale the fair-share weight.
+ * ============================================================================ */
+
+static const int sched_nice_weight[40] = {
+    88761, 71755, 56483, 46273, 36291, 29154, 23254, 18705, 14949, 11916,
+    9548,  7620,  6100,  4904,  3906,  3121,  2501,  1991,  1586,  1277,
+    1024,  820,   655,   526,   423,   335,   272,   215,   172,   137,
+    110,   87,    70,    56,    45,    36,    29,    23,    18,    15
+};
+
+int sched_effective_policy(task_struct_t *t)
+{
+    if (!t) return 0;
+    if (t->pi_policy >= 0) return t->pi_policy;
+    return t->policy;
+}
+
+int sched_effective_rtprio(task_struct_t *t)
+{
+    if (!t) return 0;
+    if (t->pi_policy == 1 || t->pi_policy == 2) return t->pi_rtprio;
+    return t->rt_priority;
+}
+
+int sched_effective_nice(task_struct_t *t)
+{
+    if (!t) return 0;
+    int n = t->priority;
+    if (t->pi_policy == 0 && t->pi_nice < n) n = t->pi_nice;
+    if (n < -20) n = -20;
+    if (n > 19) n = 19;
+    return n;
+}
+
+static int sched_is_rt(task_struct_t *t)
+{
+    int p = sched_effective_policy(t);
+    return p == 1 || p == 2;
+}
+
+static uint64_t sched_task_weight(task_struct_t *t)
+{
+    int n = sched_effective_nice(t);
+    uint64_t base = (uint64_t)sched_nice_weight[n + 20];
+    uint32_t shares = cgroup_task_cpu_shares(t);
+    uint64_t w = base * (uint64_t)shares / 1024ULL;
+    if (!w) w = 1;
+    return w;
+}
+
+static int sched_can_run(task_struct_t *t)
+{
+    if (!t || t->pid == 0) return 0;
+    if (t->state != TASK_READY && t != current) return 0;
+    if (cgroup_task_frozen(t) || !cgroup_task_cpus_allowed(t)) return 0;
+    return 1;
+}
+
+static void sched_update_min_vruntime(void)
+{
+    uint64_t min = UINT64_MAX;
+    list_head_t *pos;
+    list_for_each(pos, &task_list) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if (t->pid == 0 || sched_is_rt(t)) continue;
+        if (t->state != TASK_READY && t->state != TASK_RUNNING) continue;
+        if (t->sched_vruntime < min) min = t->sched_vruntime;
+    }
+    if (min != UINT64_MAX) sched_min_vruntime = min;
+}
+
+void sched_tick(void)
+{
+    task_struct_t *t = current;
+    if (!t || t->pid == 0 || t->state != TASK_RUNNING) return;
+    if (sched_is_rt(t)) {
+        if (t->sched_slice_left) t->sched_slice_left--;
+    } else {
+        uint64_t w = sched_task_weight(t);
+        t->sched_vruntime += (1024ULL * 1000ULL) / w;
+        if (!t->sched_vruntime) t->sched_vruntime = 1;
+        if (t->sched_slice_left) t->sched_slice_left--;
+    }
+    sched_update_min_vruntime();
+}
+
+void sched_pi_set_boost(task_struct_t *t, int policy, int rtprio, int nice)
+{
+    if (!t) return;
+    if (t->pi_policy < 0) {
+        t->pi_policy = policy;
+        t->pi_rtprio = rtprio;
+        t->pi_nice = nice;
+        return;
+    }
+    int cur = t->pi_policy;
+    int cur_rt = (cur == 1 || cur == 2);
+    int new_rt = (policy == 1 || policy == 2);
+    if (new_rt && !cur_rt) {
+        t->pi_policy = policy; t->pi_rtprio = rtprio; t->pi_nice = nice;
+    } else if (new_rt && cur_rt) {
+        if (rtprio > t->pi_rtprio) {
+            t->pi_policy = policy; t->pi_rtprio = rtprio; t->pi_nice = nice;
+        }
+    } else if (!new_rt && !cur_rt) {
+        if (nice < t->pi_nice) {
+            t->pi_policy = 0; t->pi_rtprio = 0; t->pi_nice = nice;
+        }
+    }
+}
+
+void sched_pi_clear_boost(task_struct_t *t)
+{
+    if (!t) return;
+    t->pi_policy = -1;
+    t->pi_rtprio = 0;
+    t->pi_nice = 0;
+}
+
+/* Pick the highest-priority READY RT task other than current.  Ties are
+ * resolved round-robin in task-list order after current. */
+static task_struct_t *sched_pick_rt(task_struct_t *cur, int *bestprio_out)
+{
+    int bestp = -1;
+    task_struct_t *best = NULL;
+    int passed_cur = (cur == NULL);
+    list_head_t *pos;
+    for (int pass = 0; pass < 2; pass++) {
+        list_for_each(pos, &task_list) {
+            task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+            if (t == cur) { passed_cur = 1; if (pass == 0) continue; }
+            if (t->pid == 0 || t->state != TASK_READY || t == cur) continue;
+            if (!sched_can_run(t) || !sched_is_rt(t)) continue;
+            if (pass == 0 && !passed_cur) continue;
+            int p = sched_effective_rtprio(t);
+            if (p > bestp) { bestp = p; best = t; }
+            if (bestp == 99) break;
+        }
+        if (best) break;
+        passed_cur = 1;
+    }
+    if (bestprio_out) *bestprio_out = bestp;
+    return best;
+}
+
+static task_struct_t *sched_pick_normal(task_struct_t *cur, int *any_nonidle)
+{
+    task_struct_t *best = NULL;
+    int best_idle = 0;
+    uint64_t best_v = UINT64_MAX;
+    int have_nonidle = 0;
+    list_head_t *pos;
+    list_for_each(pos, &task_list) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if (t->pid == 0 || t == cur || t->state != TASK_READY) continue;
+        if (!sched_can_run(t) || sched_is_rt(t)) continue;
+        int pol = sched_effective_policy(t);
+        if (pol != 0 && pol != 3 && pol != 5) continue;
+        int idle = (pol == 5);
+        if (!idle) have_nonidle = 1;
+    }
+    list_for_each(pos, &task_list) {
+        task_struct_t *t = list_entry(pos, task_struct_t, task_list);
+        if (t->pid == 0 || t == cur || t->state != TASK_READY) continue;
+        if (!sched_can_run(t) || sched_is_rt(t)) continue;
+        int pol = sched_effective_policy(t);
+        if (pol != 0 && pol != 3 && pol != 5) continue;
+        int idle = (pol == 5);
+        if (have_nonidle && idle) continue;
+        if (t->sched_vruntime < best_v) {
+            best_v = t->sched_vruntime; best = t; best_idle = idle;
+        }
+    }
+    if (any_nonidle) *any_nonidle = have_nonidle;
+    (void)best_idle;
+    return best;
+}
+
 task_struct_t *pick_next_task(void)
 {
-    task_struct_t *next = NULL;
-    list_head_t *pos;
-
-    /* A frozen cgroup's current task must yield the CPU rather than being
-     * kept as the preferred running task. */
+    /* A frozen or CPU-disallowed current task must yield. */
     if (current && current->pid != 0 &&
         (cgroup_task_frozen(current) || !cgroup_task_cpus_allowed(current)))
         current->state = TASK_READY;
 
-    /* Effective priority = nice value minus one step per 0.5 s spent waiting
-     * READY.  A low-priority task is therefore boosted until it gets a turn
-     * (capped at nice -20), which prevents starvation without giving up
-     * priority scheduling for runnable tasks. */
-    #define EFF_PRIO(t) \
-        (((t)->priority - (int)((t)->wait_ticks / 50u)) < -20 \
-             ? -20 : ((t)->priority - (int)((t)->wait_ticks / 50u)))
+    int cur_rt = (current && current->pid != 0 && current->state == TASK_RUNNING &&
+                  sched_is_rt(current));
+    int cur_normal = (current && current->pid != 0 &&
+                      current->state == TASK_RUNNING && !cur_rt);
+    int cur_idle = cur_normal && sched_effective_policy(current) == 5;
+    int cur_pol = current ? sched_effective_policy(current) : 0;
 
-    /* Find the best (lowest) nice value among runnable READY tasks that
-     * are NOT the current task. */
-    int best_other = 1000;
-    list_for_each(pos, &task_list) {
-        task_struct_t *task = list_entry(pos, task_struct_t, task_list);
-        if (task->state != TASK_READY || task == current ||
-            cgroup_task_frozen(task) || !cgroup_task_cpus_allowed(task))
-            continue;
-        if (EFF_PRIO(task) < best_other)
-            best_other = EFF_PRIO(task);
-    }
-
-    /* If the current task is strictly better than every other runnable
-     * task, keep it (priority scheduling: a -20 task is never preempted
-     * by a +19 task).  Otherwise round-robin among the best-priority
-     * READY tasks (so equal priorities still share the CPU). */
-    if (best_other == 1000) {
-        /* Nothing else runnable. */
-        if (current->state == TASK_RUNNING)
-            return current;
-    } else if (current->state == TASK_RUNNING &&
-               EFF_PRIO(current) < best_other) {
+    /* ---- RT class ---- */
+    if (cur_rt) {
+        int bestp = -1;
+        task_struct_t *best = sched_pick_rt(current, &bestp);
+        int curp = sched_effective_rtprio(current);
+        if (best && bestp > curp) return best;
+        if (best && bestp == curp) {
+            if (cur_pol == 1 && !current->sched_yield) return current;
+            if (cur_pol == 2 && current->sched_slice_left > 0 &&
+                !current->sched_yield) return current;
+            return best;
+        }
         return current;
     }
-
-    /* Round-robin over READY tasks with the best priority. */
     {
-        int found_current = 0;
-        list_for_each(pos, &task_list) {
-            task_struct_t *task = list_entry(pos, task_struct_t, task_list);
-            if (task->state != TASK_READY ||
-                cgroup_task_frozen(task) || !cgroup_task_cpus_allowed(task) ||
-                EFF_PRIO(task) != best_other)
-                continue;
-            if (found_current) {
-                next = task;
-                break;
-            }
-            if (task == current)
-                found_current = 1;
-        }
-        if (!next) {   /* wrap around */
-            list_for_each(pos, &task_list) {
-                task_struct_t *task = list_entry(pos, task_struct_t, task_list);
-                if (task->state == TASK_READY &&
-                    !cgroup_task_frozen(task) && cgroup_task_cpus_allowed(task) &&
-                    EFF_PRIO(task) == best_other && task != current) {
-                    next = task;
-                    break;
-                }
-            }
-        }
+        int bestp = -1;
+        task_struct_t *best = sched_pick_rt(NULL, &bestp);
+        if (best) return best;
     }
 
-    /* Keep current if READY and no other task */
-    if (!next && current->state == TASK_READY) {
-        next = current;
-    }
+    /* ---- Fair class ---- */
+    if (cur_rt) return current;   /* RT current with no competing RT */
 
-    /* Fallback: the idle (kernel) task.  It is always runnable and runs
-     * the sti;hlt loop in kernel_main when nothing else wants the CPU.
-     * (It is never picked while any user task is READY, so it does not
-     * steal CPU time from runnable processes.) */
-    if (!next) {
-        next = &kernel_task;
-        next->state = TASK_RUNNING;
+    int have_nonidle = 0;
+    task_struct_t *best = sched_pick_normal(current, &have_nonidle);
+    if (cur_normal) {
+        if (!best) return current;
+        int best_idle = (sched_effective_policy(best) == 5);
+        if (cur_idle && !best_idle) return best;
+        if (!cur_idle && best_idle) return current;
+        if (current->sched_yield) return best;
+        if (best->sched_vruntime < current->sched_vruntime) return best;
+        if (current->sched_slice_left == 0 &&
+            best->sched_vruntime <= current->sched_vruntime) return best;
+        return current;
     }
+    if (best) return best;
 
-    #undef EFF_PRIO
-    return next;
+    /* No runnable user task: kernel idle loop. */
+    kernel_task.state = TASK_RUNNING;
+    return &kernel_task;
 }
 
 static void reap_thread_zombies(void)
@@ -817,7 +984,7 @@ static void reap_thread_zombies(void)
         if (t == current || t->pid == 0)
             continue;
         if (t->state == TASK_ZOMBIE && t->thread_reap &&
-            t->pid != t->tgid && !t->wait_node) {
+            !t->wait_node) {
             list_del(&t->task_list);
             free_task(t);
         }
@@ -850,6 +1017,7 @@ void schedule(void)
     if (next == prev) {
         return;
     }
+    if (prev && prev->pid != 0) rseq_on_preempt(prev);
     
     /* Update states.  The idle (kernel) task yields the CPU permanently
      * once user tasks exist; pick_next_task's fallback still returns it
@@ -863,6 +1031,17 @@ void schedule(void)
     }
     next->state = TASK_RUNNING;
     next->wait_ticks = 0;
+    prev->sched_yield = 0;
+    if (next->pid != 0) {
+        int np = sched_effective_policy(next);
+        if (sched_is_rt(next)) {
+            next->sched_slice_left = (np == 2) ? 10u : 0u;
+        } else {
+            next->sched_slice_left = (np == 3) ? 4u : 2u;
+        }
+        if (next->sched_vruntime < sched_min_vruntime)
+            next->sched_vruntime = sched_min_vruntime;
+    }
     if (prev && prev->pid != 0) prev->perf_ctx_switches++;
     
     /* Update current */
@@ -915,6 +1094,8 @@ void sched_init(void)
     
     kernel_task.pid = 0;
     kernel_task.tgid = 0;
+    kernel_task.pi_policy = -1;
+    kernel_task.policy = 0;
     kernel_task.ppid = 0;
     kernel_task.state = TASK_RUNNING;
     strncpy(kernel_task.name, "kernel", sizeof(kernel_task.name) - 1);
@@ -951,6 +1132,10 @@ void sched_init(void)
     kernel_task.rlimit_max[RLIMIT_NPROC]  = RLIM_DEFAULT_NPROC;
     kernel_task.rlimit_cur[RLIMIT_MEMLOCK] = 0;
     kernel_task.rlimit_max[RLIMIT_MEMLOCK] = 0;
+    kernel_task.rlimit_cur[RLIMIT_NICE] = 0;
+    kernel_task.rlimit_max[RLIMIT_NICE] = 0;
+    kernel_task.rlimit_cur[RLIMIT_RTPRIO] = 0;
+    kernel_task.rlimit_max[RLIMIT_RTPRIO] = 0;
     
     /* Kernel task doesn't need user memory management */
     /* Its CR3 is already kernel_page_table */

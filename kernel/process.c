@@ -14,6 +14,7 @@
 #include "kernel/exec.h"
 #include "kernel/tls.h"
 #include "kernel/seccomp.h"
+#include "kernel/event.h"
 #include "kernel/fpu.h"
 #include "cpu.h"
 #include "gdt.h"
@@ -33,6 +34,13 @@
 #include "driver/char/random.h"
 #include "driver/char/tty.h"
 #include "driver/char/serial.h"
+
+#ifndef CLONE_PIDFD
+#define CLONE_PIDFD 0x00001000
+#endif
+#ifndef CLONE_INTO_CGROUP
+#define CLONE_INTO_CGROUP 0x200000000ULL
+#endif
 
 /* ============================================================================
  * Process Termination (exit)
@@ -91,12 +99,15 @@ static void do_exit_common(int status, int group)
             if (t == task || t->pid == 0 || t->tgid != task->tgid)
                 continue;
             t->exit_code = task->exit_code;
+            robust_list_walk(t);
+            if (t->cleartid) {
+                uint32_t z = 0;
+                (void)copy_to_user((void *)t->cleartid, &z, sizeof(z));
+                t->cleartid = 0;
+            }
             t->state = TASK_ZOMBIE;
-            t->thread_reap = (t->pid != t->tgid);
+            t->thread_reap = 1;
         }
-        /* Wake the common blocking queues so wait-node removal can happen
-         * before the zombie sweep frees a sibling kernel stack. */
-        futex_wake_all();
         wake_up(&timer_wq);
     }
 
@@ -122,8 +133,8 @@ static void do_exit_common(int status, int group)
     if (task->cleartid) {
         uint32_t zero = 0;
         copy_to_user((void *)task->cleartid, &zero, sizeof(zero));
-        extern void futex_wake_all(void);
-        futex_wake_all();
+        extern void futex_wake_cleartid(uintptr_t);
+        futex_wake_cleartid(task->cleartid);
     }
 
     /* Drop this thread's fd-table reference; the last CLONE_FILES reference
@@ -175,12 +186,24 @@ static void do_exit_common(int status, int group)
     /* Transition to ZOMBIE state.  Non-leader thread zombies are reaped by
      * the scheduler's thread-zombie sweep; the group leader remains visible
      * to its parent for wait4(). */
+    if (task->vfork_parent) {
+        task_struct_t *vp = task->vfork_parent;
+        task->vfork_parent = NULL;
+        vp->vfork_done = 1;
+        if (vp->state == TASK_BLOCKED) vp->state = TASK_READY;
+    }
     task->state = TASK_ZOMBIE;
-    task->thread_reap = (task->pid != task->tgid) ? 1 : 0;
+    task->thread_reap = (task->pid != task->tgid || task->exit_signal == 0) ? 1 : 0;
+    if (is_leader && task->exit_signal == 0) {
+        if (task->sibling.next && task->sibling.next != &task->sibling)
+            list_del(&task->sibling);
+        INIT_LIST_HEAD(&task->sibling);
+    }
     
-    /* Wake up parent if it's waiting in wait() and notify it (SIGCHLD).
-     * Thread-only exits do not generate a separate SIGCHLD. */
-    if (is_leader) {
+    /* Wake up parent if it's waiting in wait() and notify it (SIGCHLD by
+     * default, or the clone exit_signal).  Thread-only exits and
+     * exit_signal==0 clones generate no signal. */
+    if (is_leader && task->exit_signal != 0) {
         task_struct_t *parent = find_task_by_pid(task->ppid);
         if (parent && parent != task) {
             struct linux_siginfo si;
@@ -189,11 +212,11 @@ static void do_exit_common(int status, int group)
             int ccode, cstat;
             if (csig) { cstat = csig; ccode = (cst & 0x80) ? 3 : 2; }
             else { cstat = (cst >> 8) & 0xff; ccode = 1; }
-            si.si_signo = SIGCHLD; si.si_errno = 0; si.si_code = ccode;
+            si.si_signo = (int)task->exit_signal; si.si_errno = 0; si.si_code = ccode;
             uint32_t *fx = (uint32_t *)si._sifields;
             fx[0] = pidns_tgid_in(task, pidns_own_ns(parent)); fx[1] = task->uid; fx[2] = (uint32_t)cstat;
             fx[3] = task->uticks; fx[4] = task->sticks;
-            (void)send_signal_info(parent->pid, SIGCHLD, &si);
+            (void)send_signal_info(parent->pid, (int)task->exit_signal, &si);
             wake_up(&parent->wait);
         }
     }
@@ -252,11 +275,14 @@ static void fork_cleanup_failed(task_struct_t *child)
  */
 /* Shared fork path.  child_stack != 0 selects the i386 clone(2) return stack
  * used by musl posix_spawn; memory is still copied (M1 has no shared VM). */
-static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
+static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags,
+                       const uint32_t *tids, int ntids, int exit_sig,
+                       uint32_t ptid, uint32_t ctid)
 {
     task_struct_t *parent = current;
     if (parent->ns && pidns_is_dead(parent->ns->pid_ns))
         return -EINVAL;
+    if (exit_sig < 0 || exit_sig >= NSIG) return -EINVAL;
 
     /* RLIMIT_NPROC: cap the number of processes for this real UID. */
     if (parent->rlimit_cur[RLIMIT_NPROC] != RLIM_INFINITY) {
@@ -277,8 +303,19 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
         return -ENOMEM;
     }
     
+    /* CLONE_PARENT places the child in the grandparent's child list and
+     * inherits the group leader's exit_signal. */
+    task_struct_t *list_parent = parent;
+    if (flags & CLONE_PARENT) {
+        task_struct_t *gp = find_task_by_pid(parent->ppid);
+        if (gp) list_parent = gp;
+        task_struct_t *leader = find_task_by_pid(parent->tgid);
+        exit_sig = (leader && leader->exit_signal) ?
+                   (int)leader->exit_signal : SIGCHLD;
+    }
+    child->exit_signal = (uint32_t)exit_sig;
     /* Copy basic fields */
-    child->ppid = parent->pid;
+    child->ppid = list_parent->pid;
     strncpy(child->name, parent->name, sizeof(child->name));
     if ((flags & CLONE_FS) && !(flags & CLONE_NEWNS)) {
         kfree(child->fs);
@@ -323,7 +360,7 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
         userns_grant_new_ns_caps(child);
     memcpy(child->rlimit_cur, parent->rlimit_cur, sizeof(child->rlimit_cur));
     memcpy(child->rlimit_max, parent->rlimit_max, sizeof(child->rlimit_max));
-    child->cleartid = 0;
+    child->cleartid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
     memcpy(child->tls, parent->tls, sizeof(child->tls));
     child->iopl_level = parent->iopl_level;
     if (parent->io_bitmap) {
@@ -374,8 +411,8 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
     child->rt_priority = parent->rt_priority;
     child->ioprio = parent->ioprio;
     
-    /* Add child to parent's children list */
-    list_add_tail(&child->sibling, &parent->children);
+    /* Add child to its parent's (or CLONE_PARENT grandparent's) child list. */
+    list_add_tail(&child->sibling, &list_parent->children);
     
     /* Duplicate file descriptors, unless CLONE_FILES shares the table. */
     list_head_t *pos;
@@ -411,6 +448,14 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
     }
     }
     
+    int share_vm = (flags & CLONE_VM) != 0;
+    if (share_vm) {
+        /* CLONE_VM without CLONE_THREAD (vfork/posix_spawn): share the
+         * parent's address space; pages/VMAs are NOT copied. */
+        mm_put_task(child);
+        child->mm = parent->mm;
+        child->mm->refcount++;
+    } else {
     /* Duplicate memory: VMAs (metadata) */
     list_for_each(pos, &parent->mm->vma_list) {
         vma_t *pvma = list_entry(pos, vma_t, list);
@@ -462,6 +507,7 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
     child->mm->mmap_base = parent->mm->mmap_base;
     child->mm->mmap_end = parent->mm->mmap_end;
     child->mm->mlock_future = 0;
+    }
     
     /* Set up child's kernel stack for first execution.
      * When fork returns, the child should get EAX=0 (return value for
@@ -480,9 +526,35 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
     
     /* Add child to scheduler */
     child->state = TASK_READY;
-    pidns_init_child(child, parent, flags);
+    pidns_init_child_tids(child, parent, flags, tids, ntids);
     add_task(child);
+    if ((flags & CLONE_PARENT_SETTID) && ptid && !(flags & CLONE_PIDFD)) {
+        uint32_t tid = pidns_nr_in(child, pidns_own_ns(parent));
+        (void)copy_to_user((void *)ptid, &tid, sizeof(tid));
+    }
+    if ((flags & CLONE_CHILD_SETTID) && ctid) {
+        uint32_t tid = pidns_nr_in(child, child->pid_ns);
+        (void)copy_to_user((void *)ctid, &tid, sizeof(tid));
+    }
+    if ((flags & CLONE_PIDFD) && ptid) {
+        int pfd = pidfd_create_for(child, 1);
+        if (pfd >= 0) {
+            if (copy_to_user((void *)ptid, &pfd, sizeof(pfd)) < 0) {
+                fs_close(pfd);
+            }
+        }
+    }
     ptrace_fork_event(parent, child, flags, regs);
+    if (flags & CLONE_VFORK) {
+        child->vfork_parent = parent;
+        parent->vfork_done = 0;
+        while (!parent->vfork_done) {
+            parent->state = TASK_BLOCKED;
+            schedule();
+        }
+        parent->state = TASK_RUNNING;
+        parent->vfork_done = 0;
+    }
     
     /* Return child PID as visible in the parent's PID namespace. */
     return (int)pidns_tgid_in(child, pidns_own_ns(parent));
@@ -493,7 +565,8 @@ static int fork_common(registers_t *regs, uint32_t child_stack, uint32_t flags)
  * state) while keeping its own kernel stack, TLS, pending signals and tid. */
 static int thread_clone_common(registers_t *regs, uint32_t flags,
                                uint32_t child_stack, uint32_t ptid,
-                               uint32_t tls_arg, uint32_t ctid)
+                               uint32_t tls_arg, uint32_t ctid,
+                               const uint32_t *tids, int ntids)
 {
     task_struct_t *parent = current;
     if (parent->ns && pidns_is_dead(parent->ns->pid_ns))
@@ -516,6 +589,7 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     task_struct_t *child = alloc_task();
     if (!child)
         return -ENOMEM;
+    child->exit_signal = 0;
 
     /* Drop the fresh empty address space created by alloc_task and attach to
      * the parent's shared mm. */
@@ -605,7 +679,7 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     child->ptimer_remaining = child->ptimer_interval = 0;
     child->uticks = child->sticks = 0;
 
-    if (flags & CLONE_SIGHAND) {
+    if ((flags & CLONE_SIGHAND) && !(flags & CLONE_CLEAR_SIGHAND)) {
         kfree(child->sighand);
         child->sighand = parent->sighand;
         child->sighand->refcount++;
@@ -614,6 +688,12 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
         memcpy(child->sighand->hmask,    parent->sighand->hmask,    sizeof(child->sighand->hmask));
         memcpy(child->sighand->hflags,   parent->sighand->hflags,   sizeof(child->sighand->hflags));
         memcpy(child->sighand->restorer, parent->sighand->restorer, sizeof(child->sighand->restorer));
+        if (flags & CLONE_CLEAR_SIGHAND) {
+            memset(child->sighand->handlers, 0, sizeof(child->sighand->handlers));
+            memset(child->sighand->hmask, 0, sizeof(child->sighand->hmask));
+            memset(child->sighand->hflags, 0, sizeof(child->sighand->hflags));
+            memset(child->sighand->restorer, 0, sizeof(child->sighand->restorer));
+        }
     }
     child->altstack_sp = parent->altstack_sp;
     child->altstack_size = parent->altstack_size;
@@ -669,15 +749,22 @@ static int thread_clone_common(registers_t *regs, uint32_t flags,
     }
 
     child->state = TASK_READY;
-    pidns_init_child(child, parent, flags);
+    pidns_init_child_tids(child, parent, flags, tids, ntids);
     add_task(child);
+    if ((flags & CLONE_PIDFD) && ptid) {
+        int pfd = pidfd_create_for(child, 1);
+        if (pfd >= 0) {
+            if (copy_to_user((void *)ptid, &pfd, sizeof(pfd)) < 0)
+                fs_close(pfd);
+        }
+    }
     ptrace_fork_event(parent, child, flags, regs);
     return (int)pidns_tgid_in(child, pidns_own_ns(parent));
 }
 
 int sys_fork(registers_t *regs)
 {
-    return fork_common(regs, 0, 0);
+    return fork_common(regs, 0, 0, NULL, 0, SIGCHLD, 0, 0);
 }
 
 /* i386 clone ABI: flags, child_stack, parent_tidptr, user_desc *tls,
@@ -686,14 +773,19 @@ int sys_fork(registers_t *regs)
 int sys_clone(registers_t *regs, uint32_t flags, uint32_t child_stack,
               uint32_t ptid, uint32_t tls_arg, uint32_t ctid)
 {
+    int es = (int)(flags & 0xffu);
+    if (es >= NSIG) return -EINVAL;
+    if ((flags & CLONE_PIDFD) && (flags & CLONE_PARENT_SETTID))
+        return -EINVAL;
     if (flags & CLONE_THREAD) {
         if ((flags & (CLONE_VM | CLONE_SIGHAND)) !=
             (CLONE_VM | CLONE_SIGHAND))
             return -EINVAL;
+        if (es != 0) return -EINVAL;
         return thread_clone_common(regs, flags, child_stack, ptid,
-                                   tls_arg, ctid);
+                                   tls_arg, ctid, NULL, 0);
     }
-    return fork_common(regs, child_stack, flags);
+    return fork_common(regs, child_stack, flags, NULL, 0, es, ptid, ctid);
 }
 
 struct clone3_args_user {
@@ -716,45 +808,106 @@ struct clone3_args_user {
 int sys_clone3(registers_t *regs, void *uargs, uint32_t size)
 {
     struct clone3_args_user a;
-    if (!uargs || size < 64 || size > sizeof(a))
-        return -EINVAL;
+    if (!uargs) return -EFAULT;
+    if (size < 64) return -EINVAL;
+    if (size > sizeof(a)) return -E2BIG;
     memset(&a, 0, sizeof(a));
     if (copy_from_user(&a, uargs, size) < 0)
         return -EFAULT;
-    if (a.set_tid || a.set_tid_size || a.pidfd || a.cgroup)
+    uint64_t f64 = a.flags;
+    uint64_t allowed = 0xffffff00ULL | (1ULL << 32) | (1ULL << 33);
+    if (f64 & ~allowed) return -EINVAL;
+    if (f64 & 0x00400000ULL) return -EINVAL;   /* CLONE_DETACHED */
+    if ((f64 & (1ULL << 32)) && (f64 & CLONE_SIGHAND)) return -EINVAL;
+    if (f64 & CLONE_THREAD) {
+        if ((f64 & (CLONE_VM | CLONE_SIGHAND)) !=
+            (CLONE_VM | CLONE_SIGHAND))
+            return -EINVAL;
+        if (a.exit_signal != 0) return -EINVAL;
+    }
+    if (a.exit_signal >= NSIG || (a.exit_signal & ~0xffULL)) return -EINVAL;
+    if ((f64 & CLONE_PIDFD) && (f64 & CLONE_PARENT_SETTID))
         return -EINVAL;
-    uint32_t flags = (uint32_t)a.flags;
+    if (a.pidfd && !(f64 & CLONE_PIDFD)) return -EINVAL;
+    if ((f64 & CLONE_PIDFD) && !a.pidfd) return -EFAULT;
+    uint32_t cgid = 0;
+    int want_cgroup = 0;
+    if (f64 & (1ULL << 33)) {             /* CLONE_INTO_CGROUP */
+        if (!a.cgroup || a.cgroup > 0x7fffffffULL) return -EINVAL;
+        int cr = cgroup_fd_to_id((int)a.cgroup, &cgid);
+        if (cr < 0) return cr;
+        want_cgroup = 1;
+    } else if (a.cgroup) {
+        return -EINVAL;
+    }
+    uint32_t flags = (uint32_t)f64;
+    uint32_t tids[8];
+    int ntids = 0;
+    if (a.set_tid_size) {
+        if (!a.set_tid) return -EFAULT;
+        if (a.set_tid_size > 8) return -EINVAL;
+        if (copy_from_user(tids, (void *)(uintptr_t)a.set_tid,
+                           (size_t)a.set_tid_size * sizeof(uint32_t)) < 0)
+            return -EFAULT;
+        ntids = (int)a.set_tid_size;
+        if (!task_capable(current, CAP_SYS_ADMIN)) return -EPERM;
+        int depth = (int)current->pid_ns_depth + ((flags & CLONE_NEWPID) ? 1 : 0);
+        if (ntids > depth) return -EINVAL;
+        for (int i = 0; i < ntids; i++) {
+            if (!tids[i] || tids[i] > 0x7fffffffU) return -EINVAL;
+        }
+        if (flags & CLONE_NEWPID) {
+            if (tids[0] != 1) return -EINVAL;
+        }
+        if (ntids == depth) {
+            uint32_t rootreq = tids[depth - 1];
+            if (rootreq == 1 || find_task_by_pid(rootreq)) return -EEXIST;
+        }
+    } else if (a.set_tid) {
+        return -EINVAL;
+    }
     uint32_t stack = 0;
     if (a.stack && a.stack_size) {
-        if (a.stack + a.stack_size > 0xFFFFFFFFULL)
+        if (a.stack >= 0x80000000ULL || a.stack + a.stack_size > 0xC0000000ULL)
             return -EINVAL;
         stack = (uint32_t)(a.stack + a.stack_size);
     } else if (a.stack || a.stack_size) {
         return -EINVAL;
     }
-    uint32_t ptid = (uint32_t)a.parent_tid;
+    uint32_t ptid = (f64 & CLONE_PIDFD) ? (uint32_t)a.pidfd :
+                                          (uint32_t)a.parent_tid;
     uint32_t ctid = (uint32_t)a.child_tid;
     uint32_t tls = (uint32_t)a.tls;
+    int r;
     if (flags & CLONE_THREAD) {
-        if ((flags & (CLONE_VM | CLONE_SIGHAND)) !=
-            (CLONE_VM | CLONE_SIGHAND))
-            return -EINVAL;
-        if (!stack)
-            return -EINVAL;
-        return thread_clone_common(regs, flags, stack, ptid, tls, ctid);
+        if (!stack) return -EINVAL;
+        r = thread_clone_common(regs, flags, stack, ptid, tls, ctid,
+                                ntids ? tids : NULL, ntids);
+    } else {
+        r = fork_common(regs, stack, flags, ntids ? tids : NULL, ntids,
+                        (int)a.exit_signal, ptid, ctid);
     }
-    int r = fork_common(regs, stack, flags);
     if (r > 0) {
-        uint32_t tid = (uint32_t)r;
-        if ((flags & CLONE_PARENT_SETTID) && ptid)
-            (void)copy_to_user((void *)ptid, &tid, sizeof(tid));
+        task_struct_t *c = pidns_find_tid(current->pid_ns, r);
+        if (c) {
+            if (want_cgroup) c->cgroup_id = cgid;
+            if (f64 & (1ULL << 32)) {
+                if (c->sighand) {
+                    memset(c->sighand->handlers, 0, sizeof(c->sighand->handlers));
+                    memset(c->sighand->hmask, 0, sizeof(c->sighand->hmask));
+                    memset(c->sighand->hflags, 0, sizeof(c->sighand->hflags));
+                    memset(c->sighand->restorer, 0, sizeof(c->sighand->restorer));
+                }
+            }
+        }
     }
     return r;
 }
 
 int sys_vfork(registers_t *regs)
 {
-    return fork_common(regs, 0, 0);
+    return fork_common(regs, 0, CLONE_VM | CLONE_VFORK | SIGCHLD,
+                       NULL, 0, SIGCHLD, 0, 0);
 }
 
 /* ============================================================================
@@ -768,10 +921,12 @@ struct wait_rusage_x {
 static void wait_fill_rusage(task_struct_t *child, struct wait_rusage_x *ru)
 {
     memset(ru, 0, sizeof(*ru));
-    ru->utime_s = (int32_t)(child->uticks / 100);
-    ru->utime_us = (int32_t)((child->uticks % 100) * 10000);
-    ru->stime_s = (int32_t)(child->sticks / 100);
-    ru->stime_us = (int32_t)((child->sticks % 100) * 10000);
+    uint64_t ut = (uint64_t)child->uticks + child->child_uticks;
+    uint64_t st = (uint64_t)child->sticks + child->child_sticks;
+    ru->utime_s = (int32_t)(ut / 100);
+    ru->utime_us = (int32_t)((ut % 100) * 10000);
+    ru->stime_s = (int32_t)(st / 100);
+    ru->stime_us = (int32_t)((st % 100) * 10000);
 }
 static void wait_account_child(task_struct_t *parent, task_struct_t *child)
 {
@@ -792,105 +947,102 @@ static task_struct_t *find_subreaper_ancestor(task_struct_t *task)
     return NULL;
 }
 
+#ifndef __WNOTHREAD
+#define __WNOTHREAD 0x20000000
+#endif
+#ifndef __WALL
+#define __WALL      0x40000000
+#endif
+#ifndef __WCLONE
+#define __WCLONE    0x80000000
+#endif
+#ifndef P_PIDFD
+#define P_PIDFD 3
+#endif
+
+#define WAIT_OPT_MASK (WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | \
+                       __WALL | __WCLONE)
+
+static int wait_clone_match(task_struct_t *child, int options)
+{
+    int is_clone = (child->exit_signal != 0 &&
+                    child->exit_signal != (uint32_t)SIGCHLD);
+    if (options & __WALL) return 1;
+    if (options & __WCLONE) return is_clone;
+    return !is_clone;
+}
+
 /**
  * sys_wait4 - Wait for a child process to exit
- * @param pid   -1: any child; 0: any child in our group (treated as any);
- *               >0: that specific child
- * @param status_ptr User pointer to store exit status (can be NULL)
- * @param options    Ignored for now (0)
- * @param rusage     Ignored (NULL)
- * @return Child PID on success, -1 on error
  */
 int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
 {
     task_struct_t *parent = current;
+    if (options & ~WAIT_OPT_MASK)
+        return -EINVAL;
+    if (pid == (int)0x80000000u) return -ESRCH;
     if (rusage && !valid_user_pointer(rusage, sizeof(struct wait_rusage_x)))
         return -EFAULT;
 
-    /* Scan children once: reap a matching zombie, or note a live child. */
-    int found_live_child = 0;
+    for (;;) {
+        int found_child = 0;
+        int found_live = 0;
+        list_head_t *pos, *tmp;
+        list_for_each_safe(pos, tmp, &parent->children) {
+            task_struct_t *child = list_entry(pos, task_struct_t, sibling);
+            int child_pid_ns = (int)pidns_tgid_in(child, pidns_own_ns(parent));
+            if (pid > 0 && child_pid_ns != pid) continue;
+            if (pid == 0 && child->pgid != parent->pgid) continue;
+            if (pid < -1 && child->pgid != (uint32_t)(-pid)) continue;
+            if (!wait_clone_match(child, options)) continue;
+            found_child = 1;
 
-    list_head_t *pos, *tmp;
-    list_for_each_safe(pos, tmp, &parent->children) {
-        task_struct_t *child = list_entry(pos, task_struct_t, sibling);
-
-        int child_pid_ns = (int)pidns_tgid_in(child, pidns_own_ns(parent));
-        if (pid > 0 && child_pid_ns != pid)
-            continue;   /* not the requested child */
-        if (pid == 0 && child->pgid != parent->pgid)
-            continue;   /* not in the caller's process group */
-        if (pid < -1 && child->pgid != (uint32_t)(-pid))
-            continue;   /* not in the requested process group */
-
-        if (child->state == TASK_ZOMBIE) {
-            /* Found a matching zombie! */
-            int cpid = child_pid_ns;
-            int status = child->exit_code;
-
-            /* Return status and rusage to user if requested */
-            if (status_ptr) {
-                if (copy_to_user(status_ptr, &status, sizeof(status)) < 0)
+            if (child->state == TASK_ZOMBIE) {
+                int cpid = child_pid_ns;
+                int status = child->exit_code;
+                if (status_ptr &&
+                    copy_to_user(status_ptr, &status, sizeof(status)) < 0)
                     return -EFAULT;
-            }
-            if (rusage) {
-                struct wait_rusage_x wru; wait_fill_rusage(child, &wru);
-                if (copy_to_user(rusage, &wru, sizeof(wru)) < 0) return -EFAULT;
-            }
-            wait_account_child(parent, child);
-
-            /* Remove from children list */
-            list_del(&child->sibling);
-
-            /* Remove from scheduler and free task */
-            remove_task(child);
-            free_task(child);
-
-            return cpid;
-        }
-
-        /* Stopped child: report once when WUNTRACED is requested, and
-         * always report ptrace stops to the tracing parent. */
-        if (child->state == TASK_STOPPED && !child->stop_reported) {
-            if ((options & WUNTRACED) || child->ptrace_stopped) {
-                int status = (child->stop_sig << 8) | 0x7f;
-                if (status_ptr) {
-                    if (copy_to_user(status_ptr, &status, sizeof(status)) < 0)
+                if (rusage) {
+                    struct wait_rusage_x wru;
+                    wait_fill_rusage(child, &wru);
+                    if (copy_to_user(rusage, &wru, sizeof(wru)) < 0)
                         return -EFAULT;
                 }
-                child->stop_reported = 1;
+                wait_account_child(parent, child);
+                list_del(&child->sibling);
+                remove_task(child);
+                free_task(child);
+                return cpid;
+            }
+            if (child->state == TASK_STOPPED && !child->stop_reported) {
+                if ((options & WUNTRACED) || child->ptrace_stopped) {
+                    int status = ((int)child->stop_sig << 8) | 0x7f;
+                    if (status_ptr &&
+                        copy_to_user(status_ptr, &status, sizeof(status)) < 0)
+                        return -EFAULT;
+                    child->stop_reported = 1;
+                    return child_pid_ns;
+                }
+                found_live = 1;
+                continue;
+            }
+            if (child->continued && (options & WCONTINUED)) {
+                int status = 0xffff;
+                if (status_ptr &&
+                    copy_to_user(status_ptr, &status, sizeof(status)) < 0)
+                    return -EFAULT;
+                child->continued = 0;
                 return child_pid_ns;
             }
-            found_live_child = 1;
-            continue;
+            found_live = 1;
         }
-
-        /* Continued after a stop: report once when WCONTINUED is requested. */
-        if (child->continued && (options & WCONTINUED)) {
-            int status = 0xffff;
-            if (status_ptr) {
-                if (copy_to_user(status_ptr, &status, sizeof(status)) < 0)
-                    return -EFAULT;
-            }
-            child->continued = 0;
-            return (int)child->pid;
-        }
-
-        found_live_child = 1;
+        if (!found_child) return -ECHILD;
+        if (options & WNOHANG) return 0;
+        if (!found_live) return -ECHILD;
+        if (signal_pending_deliverable(parent)) return -EINTR;
+        sleep_on(&parent->wait);
     }
-
-    /* No matching child at all: ECHILD. */
-    if (!found_live_child)
-        return -ECHILD;
-
-    /* WNOHANG: report "no state change" without blocking. */
-    if (options & WNOHANG)
-        return 0;
-
-    /* Matching children exist but none are zombies yet - block until a
-     * child exits (sys_exit wakes us) or stops (do_signal wakes us).
-     * Then re-scan. */
-    sleep_on(&parent->wait);
-    return sys_wait4(pid, status_ptr, options, rusage);
 }
 
 #ifndef WEXITED
@@ -899,72 +1051,123 @@ int sys_wait4(int pid, int *status_ptr, int options, void *rusage)
 #ifndef WNOWAIT
 #define WNOWAIT 0x01000000
 #endif
+
+static void wait_fill_siginfo(unsigned char info[128], int signo, int cpid,
+                              uint32_t cuid, int code, int status,
+                              task_struct_t *child)
+{
+    memset(info, 0, 128);
+    memcpy(info, &signo, 4);
+    int err = 0;
+    memcpy(info + 4, &err, 4);
+    memcpy(info + 8, &code, 4);
+    memcpy(info + 12, &cpid, 4);
+    memcpy(info + 16, &cuid, 4);
+    memcpy(info + 20, &status, 4);
+    if (child) {
+        uint32_t ut = (uint32_t)(child->uticks + child->child_uticks);
+        uint32_t st = (uint32_t)(child->sticks + child->child_sticks);
+        memcpy(info + 24, &ut, 4);
+        memcpy(info + 28, &st, 4);
+    }
+}
+
 /* Linux waitid(2): fill siginfo_t with child status and optionally reap. */
 int sys_waitid(int which, int pid, void *uinfo, int options, void *rusage)
 {
-    (void)rusage;
-    if (which < 0 || which > 2) return -EINVAL;
-    if (which != 0 && pid <= 0) return -EINVAL;
-    if (options & ~(WNOHANG|WUNTRACED|WEXITED|WCONTINUED|WNOWAIT)) return -EINVAL;
-    if (!(options & (WUNTRACED|WEXITED|WCONTINUED))) return -EINVAL;
+    if (which < 0 || which > P_PIDFD) return -EINVAL;
+    if (options & ~(WAIT_OPT_MASK | WEXITED | WNOWAIT)) return -EINVAL;
+    if (!(options & (WUNTRACED | WEXITED | WCONTINUED))) return -EINVAL;
+    if (which == 1 && pid <= 0) return -EINVAL;
+    if (which == 2 && pid < 0) return -EINVAL;
+    if (which == P_PIDFD && pid < 0) return -EINVAL;
     if (uinfo && !valid_user_pointer(uinfo, 128)) return -EFAULT;
+
+    uint32_t pidfd_tgid = 0;
+    if (which == P_PIDFD) {
+        int pr = pidfd_get_tgid(pid, &pidfd_tgid);
+        if (pr < 0) return pr;
+    }
 
     task_struct_t *parent = current;
     for (;;) {
         int found_live = 0;
+        int any = 0;
         list_head_t *pos, *tmp;
         list_for_each_safe(pos, tmp, &parent->children) {
             task_struct_t *child = list_entry(pos, task_struct_t, sibling);
             int child_pid_ns = (int)pidns_tgid_in(child, pidns_own_ns(parent));
             if (which == 1 && child_pid_ns != pid) continue;
-            if (which == 2 && child->pgid != (uint32_t)pid) continue;
+            if (which == 2 && child->pgid !=
+                (uint32_t)(pid ? pid : (int)parent->pgid)) continue;
+            if (which == P_PIDFD && child->tgid != pidfd_tgid) continue;
+            if (!wait_clone_match(child, options)) continue;
+            any = 1;
 
             unsigned char info[128];
-            memset(info, 0, sizeof(info));
-            int signo = SIGCHLD, err = 0, code = 0, cpid = child_pid_ns;
-            uint32_t cuid = child->uid; int status = 0;
+            int signo = SIGCHLD;
+            int cpid = child_pid_ns;
+            uint32_t cuid = child->uid;
 
-            if (child->state == TASK_ZOMBIE && (options & WEXITED)) {
+            if (child->state == TASK_ZOMBIE) {
+                if (!(options & WEXITED)) continue;
                 int st = child->exit_code;
-                int sig = st & 0x7f;
+                int sig = st & 0x7f, status, code;
                 if (sig) { status = sig; code = (st & 0x80) ? 3 : 2; }
                 else { status = (st >> 8) & 0xff; code = 1; }
-                memcpy(info, &signo, 4); memcpy(info+4, &err, 4);
-                memcpy(info+8, &code, 4); memcpy(info+12, &cpid, 4);
-                memcpy(info+16, &cuid, 4); memcpy(info+20, &status, 4);
-                if (uinfo && copy_to_user(uinfo, info, sizeof(info)) < 0) return -EFAULT;
+                wait_fill_siginfo(info, signo, cpid, cuid, code, status, child);
+                if (uinfo && copy_to_user(uinfo, info, sizeof(info)) < 0)
+                    return -EFAULT;
                 if (options & WNOWAIT) return 0;
+                if (rusage) {
+                    struct wait_rusage_x wru;
+                    wait_fill_rusage(child, &wru);
+                    if (!valid_user_pointer(rusage, sizeof(wru)) ||
+                        copy_to_user(rusage, &wru, sizeof(wru)) < 0) {
+                        list_del(&child->sibling); remove_task(child); free_task(child);
+                        return -EFAULT;
+                    }
+                }
                 wait_account_child(parent, child);
                 list_del(&child->sibling);
-                remove_task(child); free_task(child);
+                remove_task(child);
+                free_task(child);
                 return 0;
             }
             if (child->state == TASK_STOPPED && !child->stop_reported &&
                 ((options & WUNTRACED) || child->ptrace_stopped)) {
-                code = 5; status = child->stop_sig;
-                memcpy(info, &signo, 4); memcpy(info+4, &err, 4);
-                memcpy(info+8, &code, 4); memcpy(info+12, &cpid, 4);
-                memcpy(info+16, &cuid, 4); memcpy(info+20, &status, 4);
-                if (uinfo && copy_to_user(uinfo, info, sizeof(info)) < 0) return -EFAULT;
+                int status = (int)child->stop_sig;
+                wait_fill_siginfo(info, signo, cpid, cuid, 5, status, child);
+                if (uinfo && copy_to_user(uinfo, info, sizeof(info)) < 0)
+                    return -EFAULT;
                 if (!(options & WNOWAIT)) child->stop_reported = 1;
                 return 0;
             }
             if (child->continued && (options & WCONTINUED)) {
-                code = 6; status = SIGCONT;
-                memcpy(info, &signo, 4); memcpy(info+4, &err, 4);
-                memcpy(info+8, &code, 4); memcpy(info+12, &cpid, 4);
-                memcpy(info+16, &cuid, 4); memcpy(info+20, &status, 4);
-                if (uinfo && copy_to_user(uinfo, info, sizeof(info)) < 0) return -EFAULT;
+                wait_fill_siginfo(info, signo, cpid, cuid, 6, SIGCONT, child);
+                if (uinfo && copy_to_user(uinfo, info, sizeof(info)) < 0)
+                    return -EFAULT;
                 if (!(options & WNOWAIT)) child->continued = 0;
                 return 0;
             }
-            if (child->state != TASK_ZOMBIE) found_live = 1;
+            if (child->state == TASK_STOPPED) {
+                if (options & (WEXITED | WCONTINUED)) found_live = 1;
+            } else {
+                found_live = 1;
+            }
         }
-        if (!found_live) return -ECHILD;
+        if (!any) return -ECHILD;
         if (options & WNOHANG) {
-            if (uinfo) { unsigned char zero[128]; memset(zero,0,sizeof(zero)); if (copy_to_user(uinfo,zero,sizeof(zero))<0) return -EFAULT; }
+            if (uinfo) {
+                unsigned char zero[128];
+                memset(zero, 0, sizeof(zero));
+                if (copy_to_user(uinfo, zero, sizeof(zero)) < 0)
+                    return -EFAULT;
+            }
             return 0;
         }
+        if (!found_live) return -ECHILD;
+        if (signal_pending_deliverable(parent)) return -EINTR;
         sleep_on(&parent->wait);
     }
 }
@@ -1219,6 +1422,18 @@ int setup_initial_stack(void *stack_pages, uintptr_t stack_vaddr,
  * On success, execution continues at the entry point of the new program with
  * argc/argv/envp delivered on the user stack (parsed by the C runtime).
  */
+static int exec_add_str(exec_strings_t *out, const char *str)
+{
+    if (!out || !str) return -1;
+    if (out->count >= EXEC_MAX_ARGS - 1) return -1;
+    size_t l = strlen(str) + 1;
+    if (l > EXEC_MAX_STR || out->data_len + l > EXEC_MAX_DATA) return -1;
+    memcpy(out->data + out->data_len, str, l);
+    out->ptrs[out->count++] = out->data + out->data_len;
+    out->data_len += (uint32_t)l;
+    return 0;
+}
+
 static int do_exec(const char *user_path, char **user_argv, char **user_envp)
 {
     task_struct_t *task = current;
@@ -1272,42 +1487,107 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     
     /* Default argv: {path} when none was supplied */
     if (argv.count == 0) {
-        uint32_t plen = strlen(kernel_path) + 1;
-        if (plen > EXEC_MAX_DATA)
+        if (exec_add_str(&argv, kernel_path) < 0)
             return -E2BIG;
-        strcpy(argv.data, kernel_path);
-        argv.ptrs[0] = argv.data;
-        argv.count = 1;
-        argv.data_len = plen;
     }
     
-    /* Open the executable file */
-    int fd = fs_open_exec(kernel_path, &exec_st);
-    if (fd < 0) {
-        printk("[EXEC] Failed to open executable\n");
-        return (fd < -1) ? fd : -EACCES;
+    int fd = -1;
+    uint32_t file_size = 0;
+    int script_depth = 0;
+    for (;;) {
+        fd = fs_open_exec(kernel_path, &exec_st);
+        if (fd < 0) {
+            printk("[EXEC] Failed to open executable\n");
+            return (fd < -1) ? fd : -EACCES;
+        }
+        int file_size_tmp = fs_seek(fd, 0, SEEK_END);
+        if (file_size_tmp <= 0) {
+            fs_close(fd);
+            return -ENOEXEC;
+        }
+        fs_seek(fd, 0, SEEK_SET);
+        uint32_t fsize = (uint32_t)file_size_tmp;
+        unsigned char hdr[256];
+        memset(hdr, 0, sizeof(hdr));
+        int hn = fs_pread(fd, hdr, sizeof(hdr) - 1, 0);
+        if (hn >= 2 && hdr[0] == '#' && hdr[1] == '!') {
+            if (++script_depth > 4) { fs_close(fd); return -ELOOP; }
+            char script_path[256];
+            strncpy(script_path, kernel_path, sizeof(script_path) - 1);
+            script_path[sizeof(script_path) - 1] = 0;
+            int i = 2;
+            while (i < hn && (hdr[i] == ' ' || hdr[i] == '\t')) i++;
+            char interp[EXEC_MAX_STR];
+            int il = 0;
+            while (i < hn && hdr[i] != ' ' && hdr[i] != '\t' &&
+                   hdr[i] != '\n' && hdr[i] != '\r') {
+                if (il >= (int)sizeof(interp) - 1) { fs_close(fd); return -ENOEXEC; }
+                interp[il++] = (char)hdr[i++];
+            }
+            interp[il] = 0;
+            if (!il) { fs_close(fd); return -ENOEXEC; }
+            while (i < hn && (hdr[i] == ' ' || hdr[i] == '\t')) i++;
+            char arg[EXEC_MAX_STR];
+            int al = 0;
+            while (i < hn && hdr[i] != '\n' && hdr[i] != '\r') {
+                if (al < (int)sizeof(arg) - 1) arg[al++] = (char)hdr[i];
+                i++;
+            }
+            while (al > 0 && (arg[al - 1] == ' ' || arg[al - 1] == '\t'))
+                al--;
+            arg[al] = 0;
+
+            exec_strings_t tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            int bad = 0;
+            if (exec_add_str(&tmp, interp) < 0) bad = 1;
+            if (!bad && al > 0 && exec_add_str(&tmp, arg) < 0) bad = 1;
+            if (!bad && exec_add_str(&tmp, script_path) < 0) bad = 1;
+            for (uint32_t ai = 1; !bad && ai < argv.count; ai++)
+                if (exec_add_str(&tmp, argv.ptrs[ai]) < 0) bad = 1;
+            if (bad) { fs_close(fd); return -E2BIG; }
+            /* Rebase pointers onto argv's own data buffer. */
+            for (uint32_t ai = 0; ai < tmp.count; ai++)
+                argv.ptrs[ai] = argv.data + (tmp.ptrs[ai] - tmp.data);
+            memcpy(argv.data, tmp.data, tmp.data_len);
+            argv.count = tmp.count;
+            argv.data_len = tmp.data_len;
+            argv.ptrs[argv.count] = NULL;
+            strncpy(kernel_path, interp, sizeof(kernel_path) - 1);
+            kernel_path[sizeof(kernel_path) - 1] = 0;
+            {
+                const char *base = kernel_path, *q = kernel_path;
+                while (*q) { if (*q == '/') base = q + 1; q++; }
+                strncpy(task->name, base, sizeof(task->name) - 1);
+                task->name[sizeof(task->name) - 1] = 0;
+            }
+            fs_close(fd);
+            fd = -1;
+            continue;
+        }
+        if (exec_format_check(fd, fsize) < 0) {
+            printk("[EXEC] Not a loadable executable: %s\n", kernel_path);
+            fs_close(fd);
+            return -ENOEXEC;
+        }
+        file_size = fsize;
+        break;
     }
-    
-    /* Get file size */
-    int file_size_tmp = fs_seek(fd, 0, SEEK_END);
-    if (file_size_tmp <= 0) {
-        printk("[EXEC] Invalid file size: %d (path=%s fd=%d)\n",
-               file_size_tmp, kernel_path, fd);
-        fs_close(fd);
-        return -ENOEXEC;
+
+    /* A CLONE_VM child (vfork) must detach from the shared address space
+     * before exec tears down the old image; the parent keeps the old mm. */
+    int shared_mm_exec = 0;
+    if (task->mm && task->mm->refcount > 1) {
+        mm_struct_t *oldmm = task->mm;
+        mm_struct_t *newmm = (mm_struct_t *)kalloc(sizeof(mm_struct_t));
+        if (!newmm) { fs_close(fd); return -ENOMEM; }
+        oldmm->refcount--;
+        memset(newmm, 0, sizeof(*newmm));
+        task->mm = newmm;
+        init_task_mm(task);
+        shared_mm_exec = 1;
     }
-    fs_seek(fd, 0, SEEK_SET);
-    uint32_t file_size = (uint32_t)file_size_tmp;
-    
-    /* Pre-flight format check BEFORE tearing down the old image, so a bad
-     * executable (malformed ELF, wrong class, ...) fails cleanly without
-     * destroying the caller's memory. */
-    if (exec_format_check(fd, file_size) < 0) {
-        printk("[EXEC] Not a loadable executable: %s\n", kernel_path);
-        fs_close(fd);
-        return -ENOEXEC;
-    }
-    
+
     /* POSIX exec from a multithreaded process terminates every other thread
      * in the group and leaves the caller with a private address space.  Mark
      * siblings dead and drop their mm references before the old image is
@@ -1320,11 +1600,16 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
             if (t == task || t->pid == 0 || t->tgid != task->tgid)
                 continue;
             t->state = TASK_ZOMBIE;
-            t->thread_reap = (t->pid != t->tgid);
+            t->thread_reap = 1;
+            robust_list_walk(t);
+            if (t->cleartid) {
+                uint32_t z = 0;
+                (void)copy_to_user((void *)t->cleartid, &z, sizeof(z));
+                t->cleartid = 0;
+            }
             mm_put_task(t);
             wake_up(&t->wait);
         }
-        futex_wake_all();
         wake_up(&timer_wq);
     }
     if (task->pid != task->tgid)
@@ -1334,8 +1619,10 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     /* Switch to kernel page tables before freeing user memory */
     __asm__ volatile("mov %0, %%cr3" : : "r"(kernel_pgdir_phys()));
     
-    /* Free all existing user memory (VMAs and pages) */
+    /* Free all existing user memory (VMAs and pages), unless exec detached
+     * from a shared vfork mm (the parent still owns the old address space). */
     list_head_t *pos, *tmp;
+    if (!shared_mm_exec) {
     list_for_each_safe(pos, tmp, &task->mm->vma_list) {
         vma_t *vma = list_entry(pos, vma_t, list);
         
@@ -1350,6 +1637,7 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     
     /* Free all user page tables (also clears the user half of pgdir) */
     mmu_free_user_tables(task);
+    }
     
     /* exec resets signal state (POSIX): handlers back to default, no
      * pending signals, no handler in flight.  Credentials, process group
@@ -1365,6 +1653,9 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     task->robust_len = 0;
     task->rseq_ptr = 0;
     task->rseq_len = 0;
+    task->rseq_sig = 0;
+    task->rseq_preempted = 0;
+    task->rseq_abort_ip = 0;
     signal_queue_flush(task);
     task->pending    = 0;
     task->blocked    = 0;
@@ -1485,6 +1776,14 @@ static int do_exec(const char *user_path, char **user_argv, char **user_envp)
     uint32_t cr3 = mmu_get_pgd_phys(task);
     printk("[EXEC] pid %d: %s\n", (int)task->pid, task->name);
     
+    /* A successful exec releases the parent blocked by vfork(2). */
+    if (task->vfork_parent) {
+        task_struct_t *vp = task->vfork_parent;
+        task->vfork_parent = NULL;
+        vp->vfork_done = 1;
+        if (vp->state == TASK_BLOCKED) vp->state = TASK_READY;
+    }
+
     /* This will never return - it directly jumps to userspace */
     enter_userspace(cr3, img.entry, user_esp);
     

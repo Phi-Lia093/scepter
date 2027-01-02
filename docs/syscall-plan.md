@@ -6,23 +6,8 @@ Completed work is intentionally omitted.
 
 ## Process, threads and scheduling
 
-- `vfork` uses COW copy instead of literal vfork semantics.
-- `process_vm_readv`/`process_vm_writev` only support the caller's own process.
-- Some `wait4`/`waitid` option and edge-case semantics remain basic.
-- Scripts and old a.out binaries are not executable.
-- PI futexes lack priority inheritance; requeue uses a single queue and may
-  spuriously wake; `futex_waitv` timeout semantics are partial.
-- Robust-list exit handling does not cover every kernel corner.
-- `rseq` lacks preemption/abort handling and `rseq_cs` critical-section restart.
-- `clone3` rejects `set_tid`, `set_tid_size`, `pidfd` and `cgroup`; separate
-  `exit_signal` semantics are incomplete.
-- Affinity is a single-CPU CPU-0 mask; no NUMA/SMP policy.
-- `cpu.shares` scheduling weight is not enforced (the attribute is stored).
-- `sched_setscheduler` policy/priority state is stored, but scheduling still
-  uses the nice/priority model rather than true RT/FIFO/RR runqueues.
-- `ioprio_set`/`ioprio_get` values are stored but not acted on by an I/O
-  scheduler; `ulimit` returns `-ENOSYS`.
-
+- Affinity remains a single-CPU CPU-0 mask; multi-CPU affinity and NUMA/SMP
+  policy are intentionally out of scope (SMP/NUMA excluded).
 ## Memory
 
 - NUMA/SMP memory policy is intentionally not implemented (single CPU/node;

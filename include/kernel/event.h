@@ -13,6 +13,7 @@
 #define EVENT_TYPE_FANOTIFY 7
 #define EVENT_TYPE_PERF 8
 #define EVENT_TYPE_BPF 9
+#define EVENT_TYPE_PIDFD 10
 int bpf_close_obj(void *obj);
 
 int event_read(void *obj, int type, void *buf, size_t count, int nonblock);
@@ -40,5 +41,10 @@ int sys_timerfd_gettime64(int fd, void *value);
 int sys_signalfd(int fd, void *mask, size_t sigsetsize);
 int sys_signalfd4(int fd, void *mask, size_t sigsetsize, int flags);
 int sys_perf_event_open_legacy(void *attr, int pid, int cpu, int group_fd, unsigned long flags);
+
+/* pidfd objects used by clone3(CLONE_PIDFD) and waitid(P_PIDFD). */
+struct task_struct;
+int pidfd_create_for(struct task_struct *target, int cloexec);
+int pidfd_get_tgid(int fd, uint32_t *tgid);
 
 #endif

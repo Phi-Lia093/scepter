@@ -108,10 +108,10 @@ void timer_isr(uint32_t cs)
     extern void vfs_poll_wakeup(void);
     vfs_poll_wakeup();
 
-    /* Call scheduler every 10 ticks (100ms at 100Hz) */
-    if (timer_ticks % 10 == 0) {
-        schedule();
-    }
+    /* Account the running task and run the single-CPU scheduler each tick
+     * (10 ms): RT/RR slices, weighted fair vruntime and wakeups all use it. */
+    { extern void sched_tick(void); sched_tick(); }
+    schedule();
 }
 
 /* =========================================================================
@@ -187,9 +187,9 @@ static void __attribute__((naked)) lapic_timer_entry(void)
         "movw %%ax, %%fs\n\t"
         "movw %%ax, %%gs\n\t"
         "pushl 56(%%esp)\n\t"       /* interrupted CS */
+        "call lapic_send_eoi\n\t"
         "call timer_isr\n\t"
         "addl $4, %%esp\n\t"
-        "call lapic_send_eoi\n\t"
         "pushl %%esp\n\t"
         "call irq_user_return\n\t"
         "addl $4, %%esp\n\t"

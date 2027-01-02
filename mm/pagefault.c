@@ -358,6 +358,53 @@ int mm_prepare_user_write(uint32_t addr)
     return 0;
 }
 
+/* Cross-task equivalent of mm_prepare_user_write: locate the VMA in the
+ * target address space, grow the stack if needed, fault in missing pages and
+ * break COW on write.  Returns the physical frame backing addr. */
+int mm_task_user_page(struct task_struct *task, uint32_t addr, int write,
+                      uint64_t *phys_out)
+{
+    uint32_t vaddr = PAGE_ALIGN_DOWN(addr);
+    uint32_t pte_flags = 0;
+    uint64_t phys = 0;
+    vma_t *vma;
+
+    if (!task || !task->mm || vaddr >= KERNEL_VMA || !phys_out)
+        return -1;
+    vma = vma_find(task, addr);
+    if (!vma)
+        return -1;
+    if ((vma->vm_flags & VM_GROWSDOWN) && addr < vma->vm_start) {
+        uint32_t new_start = PAGE_ALIGN_DOWN(addr);
+        if (vma->vm_end - new_start > 8u * 1024u * 1024u)
+            return -1;
+        vma->vm_start = new_start;
+    }
+    if (write) {
+        if (!(vma->vm_flags & VM_WRITE))
+            return -1;
+    } else {
+        if (!(vma->vm_flags & (VM_READ | VM_WRITE | VM_EXEC)))
+            return -1;
+    }
+    if (!mmu_user_lookup(task, vaddr, &phys, &pte_flags)) {
+        if (allocate_page(task, addr, vma) < 0)
+            return -1;
+        if (!mmu_user_lookup(task, vaddr, &phys, &pte_flags))
+            return -1;
+    }
+    if (write && !(pte_flags & 0x2)) {
+        if ((vma->vm_flags & VM_IO) || vma->vm_shared)
+            return -1;
+        if (!cow_handle_fault(task, addr))
+            return -1;
+        if (!mmu_user_lookup(task, vaddr, &phys, &pte_flags))
+            return -1;
+    }
+    *phys_out = phys;
+    return 0;
+}
+
 void page_fault_handler(uint32_t error_code, uint32_t fault_addr)
 {
     if (current) {

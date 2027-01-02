@@ -115,8 +115,9 @@ static int build_ns_chain(uint32_t own_ns, uint32_t out_ids[PIDNS_MAX_DEPTH])
     return d;
 }
 
-void pidns_init_child(task_struct_t *child, task_struct_t *parent,
-                      uint32_t clone_flags)
+void pidns_init_child_tids(task_struct_t *child, task_struct_t *parent,
+                           uint32_t clone_flags, const uint32_t *tids,
+                           int ntids)
 {
     uint32_t root = pidns_root_id();
     uint32_t cns = (child->ns && child->ns->pid_ns) ? child->ns->pid_ns : root;
@@ -136,23 +137,45 @@ void pidns_init_child(task_struct_t *child, task_struct_t *parent,
     child->pid_ns = cns;
     child->pid_ns_depth = (uint8_t)d;
     for (int i = 0; i < d; i++) {
+        uint32_t nr;
+        int requested = (i < ntids && tids);
+        if (requested) nr = tids[i];
+        else if (ids[i] == root) nr = child->pid;
+        else nr = pidns_alloc_nr(ids[i]);
+
+        if (requested) {
+            if (ids[i] == root) {
+                child->pid = nr;
+                sched_reserve_pid(nr);
+            } else {
+                for (int k = 0; k < PIDNS_MAX; k++)
+                    if (pidns_table[k].used && pidns_table[k].id == ids[i] &&
+                        pidns_table[k].next_nr <= nr)
+                        pidns_table[k].next_nr = nr + 1;
+            }
+        }
         child->pid_ns_ids[i] = ids[i];
-        if (ids[i] == root)
-            child->pid_nrs[i] = child->pid;
-        else
-            child->pid_nrs[i] = pidns_alloc_nr(ids[i]);
+        child->pid_nrs[i] = nr;
         if (clone_flags & CLONE_THREAD) {
             uint32_t tg = pidns_tgid_in(parent, ids[i]);
-            child->tgid_nrs[i] = tg ? tg : child->pid_nrs[i];
+            child->tgid_nrs[i] = tg ? tg : nr;
         } else {
-            child->tgid_nrs[i] = child->pid_nrs[i];
+            child->tgid_nrs[i] = nr;
         }
     }
+    if (ntids > 0 && tids && ids[d - 1] == root && !(clone_flags & CLONE_THREAD))
+        child->tgid = child->pid;
     for (int i = d; i < PIDNS_MAX_DEPTH; i++) {
         child->pid_ns_ids[i] = 0;
         child->pid_nrs[i] = 0;
         child->tgid_nrs[i] = 0;
     }
+}
+
+void pidns_init_child(task_struct_t *child, task_struct_t *parent,
+                      uint32_t clone_flags)
+{
+    pidns_init_child_tids(child, parent, clone_flags, NULL, 0);
 }
 
 uint32_t pidns_nr_in(task_struct_t *t, uint32_t ns)
