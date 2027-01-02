@@ -17,6 +17,10 @@ Current implementation references:
 [threading chapter](docs/threads.md), the
 [driver UAPI parity plan](docs/driver-plan.md) with
 [procfs](docs/procfs-plan.md) and [sysfs](docs/sysfs-plan.md) plans.
+The [SMP + kernel preemption audit and plan](docs/smp-preempt-audit.md), the
+[`/arch/ia32` split design](docs/arch-ia32.md) and the
+[locking/atomic-context rules](docs/locking.md) are planning documents for
+the next phase; they do not describe features enabled in this build.
 
 ## Requirements
 
