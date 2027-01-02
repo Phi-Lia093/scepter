@@ -36,6 +36,80 @@ PARTS_DIR ?= $(BUILD)/parts
 SWAP_DISK ?= $(BUILD)/swapdisk.img
 JOBS ?= $(shell nproc 2>/dev/null || printf 4)
 
+# ---------------------------------------------------------------------------
+# P0 configuration scaffolding (architecture / SMP / preemption)
+#
+# Defaults intentionally preserve the current single-CPU, non-preemptible
+# kernel.  The non-default values are reserved for the staged SMP/preempt
+# implementation (see docs/smp-preempt-audit.md); until the owning Part lands
+# they fail early instead of silently building a different kernel than asked.
+# QEMU test-topology variables are separate from build configuration:
+#   make run SMP=2            (convenience passed to tools/run.sh)
+#   make run QEMU_SMP=2 MACHINE=pc
+# ---------------------------------------------------------------------------
+ARCH ?= ia32
+CONFIG_SMP ?= 0
+CONFIG_NR_CPUS ?= 8
+CONFIG_PREEMPT ?= none
+CONFIG_DEBUG_LOCKS ?= 0
+CONFIG_SMP_BRINGUP_BKL ?= 0
+QEMU_SMP ?= 1
+MACHINE ?=
+QEMU_EXTRA_ARGS ?=
+
+ifeq ($(CONFIG_PREEMPT),off)
+override CONFIG_PREEMPT := none
+endif
+
+ifneq ($(ARCH),ia32)
+$(error unsupported ARCH='$(ARCH)': only ia32 is implemented (P1 will add arch/ia32))
+endif
+ifneq ($(filter $(CONFIG_SMP),0 1),$(CONFIG_SMP))
+$(error CONFIG_SMP must be 0 or 1, got '$(CONFIG_SMP)')
+endif
+ifneq ($(CONFIG_SMP),0)
+$(error CONFIG_SMP=1 is reserved for P5/P6 (per-CPU/AP bring-up); default is 0)
+endif
+ifneq ($(filter $(CONFIG_NR_CPUS),1 2 3 4 8 16 32),$(CONFIG_NR_CPUS))
+$(error unsupported CONFIG_NR_CPUS='$(CONFIG_NR_CPUS)' (allowed: 1 2 3 4 8 16 32))
+endif
+ifneq ($(CONFIG_PREEMPT),none)
+$(error CONFIG_PREEMPT='$(CONFIG_PREEMPT)' is reserved for P4; default is none)
+endif
+ifneq ($(filter $(CONFIG_DEBUG_LOCKS),0 1),$(CONFIG_DEBUG_LOCKS))
+$(error CONFIG_DEBUG_LOCKS must be 0 or 1, got '$(CONFIG_DEBUG_LOCKS)')
+endif
+ifneq ($(CONFIG_DEBUG_LOCKS),0)
+$(error CONFIG_DEBUG_LOCKS=1 requires the P2 lock primitives/lockdep implementation)
+endif
+ifneq ($(filter $(CONFIG_SMP_BRINGUP_BKL),0 1),$(CONFIG_SMP_BRINGUP_BKL))
+$(error CONFIG_SMP_BRINGUP_BKL must be 0 or 1, got '$(CONFIG_SMP_BRINGUP_BKL)')
+endif
+ifneq ($(CONFIG_SMP_BRINGUP_BKL),0)
+$(error CONFIG_SMP_BRINGUP_BKL=1 requires P7 bring-up lock implementation)
+endif
+ifneq ($(filter $(QEMU_SMP),1 2 3 4 8),$(QEMU_SMP))
+$(error QEMU_SMP must be 1, 2, 3, 4 or 8, got '$(QEMU_SMP)')
+endif
+# Convenience used by the run targets: "make run SMP=2" maps to QEMU -smp 2.
+# The build configuration stays in CONFIG_SMP (0 until P5/P6).
+RUN_SMP := $(if $(SMP),$(SMP),$(QEMU_SMP))
+
+CONFIG_DEFINES := -DCONFIG_ARCH_IA32=1 -DCONFIG_SMP=$(CONFIG_SMP) \
+	-DCONFIG_NR_CPUS=$(CONFIG_NR_CPUS) -DCONFIG_PREEMPT_NONE=1 \
+	-DCONFIG_DEBUG_LOCKS=$(CONFIG_DEBUG_LOCKS) \
+	-DCONFIG_SMP_BRINGUP_BKL=$(CONFIG_SMP_BRINGUP_BKL)
+
+config:
+	@printf 'ARCH=%s\n' '$(ARCH)'
+	@printf 'CONFIG_SMP=%s\n' '$(CONFIG_SMP)'
+	@printf 'CONFIG_NR_CPUS=%s\n' '$(CONFIG_NR_CPUS)'
+	@printf 'CONFIG_PREEMPT=%s\n' '$(CONFIG_PREEMPT)'
+	@printf 'CONFIG_DEBUG_LOCKS=%s\n' '$(CONFIG_DEBUG_LOCKS)'
+	@printf 'CONFIG_SMP_BRINGUP_BKL=%s\n' '$(CONFIG_SMP_BRINGUP_BKL)'
+	@printf 'QEMU_SMP=%s\n' '$(QEMU_SMP)'
+	@printf 'MACHINE=%s\n' '$(MACHINE)'
+
 # Tool overrides use the same SCEPTER_* names as the old driver.  CLANG/LLD/
 # OBJDUMP/NM/HOSTCC/LLVM_AR/LLVM_RANLIB/QEMU are Make variables and may also be
 # supplied in the environment.
@@ -90,6 +164,7 @@ KERNEL_CFLAGS := --target=i386-unknown-none-elf -m32 -march=i386 -O2 \
 	-fno-omit-frame-pointer -fstack-protector-strong -mstack-protector-guard=global \
 	-Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
 	-Wno-unused-command-line-argument \
+	$(CONFIG_DEFINES) \
 	-I$(ROOT)/include -I$(ROOT)/kernel
 KERNEL_ASFLAGS := --target=i386-unknown-none-elf -m32 -march=i386 \
 	-Wno-unused-command-line-argument
@@ -299,13 +374,17 @@ run: $(RUN_DEPS)
 		SERIAL_CONSOLE="$(SERIAL_CONSOLE)" CMDLINE="$(CMDLINE)" \
 		INITRAMFS="$(INITRAMFS)" FORCE_CHS="$(FORCE_CHS)" \
 		FORCE_E820="$(FORCE_E820)" FRESH="$(FRESH)" \
+		SMP="$(RUN_SMP)" MACHINE="$(MACHINE)" \
+		QEMU_EXTRA_ARGS="$(QEMU_EXTRA_ARGS)" \
 		QEMU="$(QEMU)" MAKE="$(MAKE)" bash $(ROOT)/tools/run.sh
 
 run-headless:
 	$(MAKE) run HEADLESS=1 TIMEOUT=$(if $(TIMEOUT),$(TIMEOUT),15) \
 		CMDLINE="$(CMDLINE)" INITRAMFS="$(INITRAMFS)" NO_SWAP="$(NO_SWAP)" \
 		GDB="$(GDB)" NO_BUILD="$(NO_BUILD)" FORCE_CHS="$(FORCE_CHS)" \
-		FORCE_E820="$(FORCE_E820)" SERIAL_CONSOLE="$(SERIAL_CONSOLE)"
+		FORCE_E820="$(FORCE_E820)" SERIAL_CONSOLE="$(SERIAL_CONSOLE)" \
+		SMP="$(RUN_SMP)" QEMU_SMP="$(QEMU_SMP)" MACHINE="$(MACHINE)" \
+		QEMU_EXTRA_ARGS="$(QEMU_EXTRA_ARGS)"
 
 # ---------------------------------------------------------------------------
 # Kernel test matrix
@@ -353,9 +432,10 @@ help:
 		'  run               build, image, swap and boot QEMU' \
 		'  run HEADLESS=1 TIMEOUT=15   unattended QEMU run + serial tail' \
 		'  matrix            boot 486/pentium/pentium3/qemu32/max test matrix' \
+		'  config            print P0 architecture/SMP/preemption build config' \
 		'  check-image       validate MBR, bootfs, BCB, kernel/initrd CRC, ext2' \
 		'  clean             remove build/, build-musl/, boot/kernel.elf, scepter.img'
 
 .PHONY: all build clean distclean help kernel bootloader stage1 stage2 musl \
 	busybox userland kmods initramfs parts assemble image swap check-image \
-	validate run run-headless matrix check-tools
+	validate run run-headless matrix check-tools config

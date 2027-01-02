@@ -11,6 +11,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HEADLESS="${HEADLESS:-0}"
 TIMEOUT="${TIMEOUT:-}"
 GDB="${GDB:-0}"
+SMP="${SMP:-1}"
+MACHINE="${MACHINE:-}"
+QEMU_EXTRA_ARGS="${QEMU_EXTRA_ARGS:-}"
 NO_BUILD="${NO_BUILD:-0}"
 NO_SWAP="${NO_SWAP:-0}"
 SERIAL_CONSOLE="${SERIAL_CONSOLE:-0}"
@@ -24,6 +27,10 @@ SERIAL_LOG="${SERIAL_LOG:-$SCEPTER_BUILD/serial.log}"
 RUN_INITRAMFS="${INITRAMFS:-$SCEPTER_BUILD/initramfs.cpio.gz}"
 
 need_cmd "$QEMU" "install QEMU or set QEMU=/path/to/qemu-system-i386"
+case "$SMP" in
+    ''|*[!0-9]*) die "SMP must be a positive integer (got '$SMP')" ;;
+esac
+[ "$SMP" -ge 1 ] || die "SMP must be >= 1 (got '$SMP')"
 
 run_cmdline="$CMDLINE"
 if [ "$SERIAL_CONSOLE" = "1" ]; then
@@ -51,8 +58,12 @@ rm -f "$SERIAL_LOG"
 
 qemu_args=(
     -m 128
+    -smp "$SMP"
     -drive "file=$SCEPTER_IMAGE,format=raw,if=ide,index=0"
 )
+if [ -n "$MACHINE" ]; then
+    qemu_args+=(-M "$MACHINE")
+fi
 if [ "$use_swap" -eq 1 ]; then
     qemu_args+=(-drive "file=$SCEPTER_BUILD/swapdisk.img,format=raw,if=ide,index=1")
 fi
@@ -63,11 +74,17 @@ qemu_args+=(
     -no-reboot
     -serial "file:$SERIAL_LOG"
 )
+if [ -n "$QEMU_EXTRA_ARGS" ]; then
+    read -r -a qemu_extra <<< "$QEMU_EXTRA_ARGS"
+    qemu_args+=("${qemu_extra[@]}")
+fi
 if [ "$GDB" = "1" ]; then
     qemu_args+=(-s -S)
 fi
 
 printf '[scepter] qemu  : %s\n' "$QEMU"
+printf '[scepter] smp   : %s%s%s\n' "$SMP" \
+    "${MACHINE:+ machine=$MACHINE}" "${QEMU_EXTRA_ARGS:+ extra=$QEMU_EXTRA_ARGS}"
 printf '[scepter] serial: %s\n' "$SERIAL_LOG"
 printf '[scepter] booting %s with %s\n' "$SCEPTER_IMAGE" "$QEMU"
 

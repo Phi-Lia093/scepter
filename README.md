@@ -141,6 +141,28 @@ from `userland/` into `build/musl-root`, copies the musl loader/libc, runs
 `/etc/sudoers`, and copies BusyBox to `/bin/busybox`.  BusyBox compiles
 against the Linux 2.6.32 UAPI headers vendored in `third_party/linux-uapi` (compatibility baseline lowered from 3.2 to 2.6.32).
 
+## SMP/preemption build configuration (P0 scaffolding)
+
+The accepted SMP/preemption plan is tracked in
+[progress](docs/smp-progress.md).  P0 adds the configuration surface without
+enabling any new behaviour yet:
+
+```sh
+make config             # print ARCH / CONFIG_* / QEMU topology values
+make ARCH=ia32          # default (only implemented architecture)
+make CONFIG_NR_CPUS=8   # reserved for later Parts
+make run SMP=2          # QEMU convenience: -smp 2 (build stays UP for now)
+make run QEMU_SMP=2 MACHINE=pc QEMU_EXTRA_ARGS="-cpu qemu32"
+```
+
+Defaults preserve the current single-CPU, non-preemptible kernel:
+`CONFIG_SMP=0`, `CONFIG_NR_CPUS=8`, `CONFIG_PREEMPT=none`,
+`CONFIG_DEBUG_LOCKS=0`, `CONFIG_SMP_BRINGUP_BKL=0`.  Requesting a reserved
+non-default value currently fails early with a clear message instead of
+silently building something else; future Parts lift each guard as its
+implementation and test gate land.  Verification for P0 is
+`bash tools/test_p0.sh` (add `P0_MATRIX=1` for the model matrix).
+
 ## Build and run
 
 ```sh
