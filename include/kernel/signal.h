@@ -148,6 +148,11 @@ void do_signal(registers_t *regs);
 int signal_pending_deliverable(struct task_struct *task);
 void signal_queue_flush(struct task_struct *task);
 
+/* P3.3 global signal-state lock (send/pending/sigqueue/signal syscalls).
+ * Class SIGNAL=112; safe to nest tasklist/waitqueue/scheduler locks inside. */
+unsigned long signal_lock_irqsave(void);
+void signal_unlock_irqrestore(unsigned long flags);
+
 /**
  * send_signal - Set the pending bit on a task (no delivery here).
  * Safe to call from interrupt context (IF=0).

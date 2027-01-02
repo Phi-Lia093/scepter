@@ -25,7 +25,7 @@ last verified mode (UP, non-preemptible) until its own gate says otherwise.
 | P0 | baseline, config scaffolding (`ARCH`, `CONFIG_*`, `QEMU_SMP`/`MACHINE`), P0 test | **done** | `d5b3fb8` | `bash tools/test_p0.sh` (+ `P0_MATRIX=1`) |
 | P1 | mechanical `/arch/ia32` split (no behaviour change) | **done** | `ba91784` | `bash tools/test_p1.sh` (+ `P1_MATRIX=1`) |
 | P2 | atomics/spinlocks/mutex/waitqueue/refcount/preempt-count/per-CPU CPU0 + lockdep-lite | **done** | `f38f1a6` | `bash tools/test_p2.sh` (+ `P2_MATRIX=1 P2_DEBUG_MATRIX=1`) |
-| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.2 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
+| P3 | lock coverage under UP non-preemptible | **in progress (P3.1–P3.3 done)** | see git log | `bash tools/test_p3.sh` (+ `P3_MATRIX=1 P3_DEBUG_MATRIX=1`) |
 | P4 | UP preemption (voluntary then tick) | pending | | |
 | P5 | per-CPU model, still CPU0 online | pending | | |
 | P6 | AP trampoline/INIT-SIPI, parked APs, IPIs/TLB shootdown | pending | | |
@@ -387,7 +387,77 @@ checks)**.
 * `wake_up()` takes `sched_lock` once per waiter while holding the queue
   lock; fine for UP/P3.1, optimize/hand-off in P5.
 
-## P3.2–P8 — pending
+### P3.3 — signal-state lock for send/pending/queue/wait syscalls (done)
+
+Delivered in the P3.3 commit:
+
+* **Signal lock:** new `LOCK_CLASS_SIGNAL=112` (`signal_lock_irqsave()` /
+  `signal_unlock_irqrestore()` in `kernel/signal.c`, public in
+  `kernel/signal.h`).  It is outer to tasklist/sched (118) and waitqueue
+  (115), and inner to future IPC/event classes (110).  RT siginfo nodes are
+  allocated *before* taking the lock and freed *after* dropping it;
+  `signal_queue_info_locked()` only counts/links under the lock.
+* **Send path:** `send_signal_info()` preallocates an RT siginfo node, takes
+  the signal lock, and calls `send_signal_info_locked()` (find_task_by_pid,
+  permission/disposition checks, queueing, pending bit, SIGCONT/SIGSTOP
+  state transitions and wakeups all under the lock).  `send_sigchld_info` has
+  a locked variant used for nested SIGCONT/SIGCHLD sends; public wrapper takes
+  the lock.  `signal_pending_deliverable()` reads pending/blocked under the
+  lock.
+* **Queue/consume paths:** `signal_queue_flush()` detaches nodes under the
+  lock and frees them outside; `signal_dequeue_siginfo()`/`_locked()` remove
+  one queued siginfo and update the real-time pending bit atomically, freeing
+  the node outside the lock.
+* **Signal syscalls:** `rt_sigaction` old/new action copies read/update
+  `sighand` under the lock with user copies outside; `rt_sigprocmask`,
+  `rt_sigpending`; `pause`, `sigsuspend` setup/restore, condition checks;
+  `sigtimedwait_common` pending consume/dequeue under the lock with sleep
+  outside; `sigreturn_force_segv` pending set.  `do_signal()` dequeues through
+  the locked helper.
+* **Stress addition:** `tests/user/p3_stress.c` runs 2 `sigtimedwait` rounds
+  on blocked `SIGRTMIN+1` (child sends the queued RT signal after 5 ms;
+  parent waits up to 2 s and checks siginfo/signo, then unblocks), in addition
+  to the ITIMER_REAL, kill(0), pause, pipe, wait and fork phases.
+
+### P3.3 verification record
+
+Run: `P3_MATRIX=1 P3_DEBUG_MATRIX=1 bash tools/test_p3.sh` — **PASS (9
+checks)**.
+
+* Default stress boot: `P3STRESS PASS (0 failures)` including RT sigtimedwait;
+  no lockdep/atomic/panic markers.
+* DEBUG_LOCKS stress boot: `P3STRESS PASS (0 failures)`,
+  `[LOCKDEP] order selftest PASS (violations=1)`; no lock-order/identity/IRQ
+  or `[ATOMIC]` warnings across signal send/queue/dequeue, ITIMER, group kill,
+  pause/select and scheduler/waitqueue locks.
+* Default and DEBUG_LOCKS model matrices: all five models PASS, no lock
+  warnings.
+* Kernel SHA-256 `4c7b21edb4533d0373ef5f6883dd4a4544aaea6c67d144da13557cd22d0faa5a`,
+  image SHA-256 `062b6b7326a97fcc7a1e51e8098a6b0786682e12eeb73f85f72236ce7d75ca9b`,
+  stress init SHA-256 `07212551946cddf19c0db22fb38115611ca05baa29696be337d5ecd08bd37379`
+  (`build/p3-baseline.txt`; logs `build/p3-*`).
+
+### P3.3 deviations / remaining P3 work
+
+* `do_signal()` still clears `task->pending`/reads handler/blocked fields and
+  builds signal frames outside the signal lock; `event.c` signalfd,
+  `rseq.c`, `ptrace.c`, `seccomp.c`, `arch/ia32/entry/trap.c` and some
+  `syscall.c` pending reads/writes are not yet converted.  Full delivery
+  locking (copy handler state under lock, user frame setup outside, avoid
+  holding signal lock across do_exit/schedule/user copies) is P3.4.
+* Signal delivery can call `do_exit`/`schedule`/user-copy paths, so the
+  signal lock is deliberately not held across those; task refs and a
+  `TASK_WAKING`/condition protocol remain P3.4/P5 work.
+* Exit/reap handshake and remaining task-list readers (`process.c` exit
+  group/children/wait loops, signal delivery task-list loops, cgroup/futex/
+  sysvipc/posix_timer/syscall) remain; P3.4 continues this.
+* `pidns_table` state, MM/VMA/pagecache/swap, VFS/files/events/block,
+  IPC/AIO/net/futex/PI/ptrace and remaining drivers/console/panic are still
+  pending (P3.4+).
+* `pidns_test`/event/signalfd regression should be covered when P3.4
+  converts their pending/sigqueue accesses.
+
+## P3.4–P8 — pending
 
 Each Part's exact deliverables, gates and risks are in the audit plan:
 §7 (P0–P8), §6.5/§6.6 (memory/AP boot), §6.8/§6.9 (locking/transitional

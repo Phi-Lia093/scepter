@@ -187,6 +187,34 @@ int main(void)
                 failures++;
     }
 
+    /* sigtimedwait + queued RT signal (signal_queue_info/dequeue under the
+     * signal lock; send_signal_info preallocates the siginfo node before it). */
+    for (int round = 0; round < 2; round++) {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGRTMIN + 1);
+        if (sigprocmask(SIG_BLOCK, &set, NULL) != 0)
+            failures++;
+        pid_t p = fork();
+        if (p == 0) {
+            usleep(5000);
+            kill(getppid(), SIGRTMIN + 1);
+            _exit(0);
+        }
+        struct timespec ts;
+        ts.tv_sec = 2;
+        ts.tv_nsec = 0;
+        siginfo_t si;
+        memset(&si, 0, sizeof(si));
+        int got = sigtimedwait(&set, &si, &ts);
+        if (got != SIGRTMIN + 1 || si.si_signo != SIGRTMIN + 1)
+            failures++;
+        if (!wait_status(p, 0))
+            failures++;
+        if (sigprocmask(SIG_UNBLOCK, &set, NULL) != 0)
+            failures++;
+    }
+
     /* select(0) timer waits and longer nanosleeps. */
     for (int i = 0; i < 8; i++) {
         struct timeval tv;

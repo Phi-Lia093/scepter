@@ -36,6 +36,22 @@
 #include "lib/string.h"
 #include "mm/slab.h"
 
+/* P3.3: protects pending/blocked/sigqueue/action-table state and wakeups
+ * triggered by signal delivery.  Signal lock is outer to tasklist/sched and
+ * waitqueue locks; allocations/frees are done outside it (or before it) so
+ * allocator locks are never nested inside SIGNAL. */
+static spinlock_t signal_lock = SPINLOCK_INITIALIZER("signal", LOCK_CLASS_SIGNAL);
+
+unsigned long signal_lock_irqsave(void)
+{
+    return spin_lock_irqsave(&signal_lock);
+}
+
+void signal_unlock_irqrestore(unsigned long flags)
+{
+    spin_unlock_irqrestore(&signal_lock, flags);
+}
+
 /* ============================================================================
  * Default action tables
  * ============================================================================ */
@@ -127,12 +143,14 @@ int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
         struct linux_sigaction old;
         if (!valid_user_pointer(user_old, sizeof(old)))
             return -EFAULT;
+        unsigned long flags = signal_lock_irqsave();
         old.sa_handler  = task->sighand->handlers[signum];
         old.sa_flags    = task->sighand->hflags[signum];
         old.sa_restorer = task->sighand->restorer[signum];
         uint64_t km = kernel_mask_to_linux(task->sighand->hmask[signum]);
         old.sa_mask[0]  = (uint32_t)km;
         old.sa_mask[1]  = (uint32_t)(km >> 32);
+        signal_unlock_irqrestore(flags);
         if (copy_to_user(user_old, &old, sizeof(old)) < 0)
             return -EFAULT;
     }
@@ -143,13 +161,14 @@ int sys_rt_sigaction(int signum, const void *user_new, void *user_old,
             return -EFAULT;
         if (copy_from_user(&n, user_new, sizeof(n)) < 0)
             return -EFAULT;
-
+        unsigned long flags = signal_lock_irqsave();
         task->sighand->handlers[signum] = n.sa_handler;
         task->sighand->hflags[signum]   = n.sa_flags;
         task->sighand->restorer[signum] = n.sa_restorer;
         task->sighand->hmask[signum]    =
             linux_mask_to_kernel((uint64_t)n.sa_mask[0] |
                                  ((uint64_t)n.sa_mask[1] << 32));
+        signal_unlock_irqrestore(flags);
     }
     return 0;
 }
@@ -163,7 +182,9 @@ int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
         return -EINVAL;
 
     if (user_old) {
+        unsigned long flags = signal_lock_irqsave();
         uint64_t old = kernel_mask_to_linux(task->blocked);
+        signal_unlock_irqrestore(flags);
         if (copy_to_user(user_old, &old, sizeof(old)) < 0)
             return -EFAULT;
     }
@@ -176,7 +197,7 @@ int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
         return -EFAULT;
 
     uint64_t new = linux_mask_to_kernel(new64);
-
+    unsigned long flags = signal_lock_irqsave();
     switch (how) {
         case SIG_BLOCK:
             task->blocked |= new;
@@ -188,8 +209,10 @@ int sys_rt_sigprocmask(int how, void *user_new, void *user_old,
             task->blocked = new;
             break;
         default:
+            signal_unlock_irqrestore(flags);
             return -EINVAL;
     }
+    signal_unlock_irqrestore(flags);
     return 0;
 }
 
@@ -200,7 +223,9 @@ int sys_rt_sigpending(void *user_set, uint32_t sigsetsize)
     if (!user_set || !valid_user_pointer(user_set, 8))
         return -EFAULT;
 
+    unsigned long flags = signal_lock_irqsave();
     uint64_t set = kernel_mask_to_linux(current->pending & current->blocked);
+    signal_unlock_irqrestore(flags);
     if (copy_to_user(user_set, &set, sizeof(set)) < 0)
         return -EFAULT;
     return 0;
@@ -213,32 +238,44 @@ int sys_rt_sigpending(void *user_set, uint32_t sigsetsize)
 int sys_pause(void)
 {
     task_struct_t *task = current;
-    while (!(task->pending & ~task->blocked))
+    for (;;) {
+        unsigned long flags = signal_lock_irqsave();
+        int pending = (task->pending & ~task->blocked) != 0;
+        signal_unlock_irqrestore(flags);
+        if (pending)
+            break;
         sleep_on(&task->wait);
+    }
     return -EINTR;
 }
 
 static void sigsuspend_finish(task_struct_t *task)
 {
+    unsigned long flags = signal_lock_irqsave();
     if (task->sigsuspend_active) {
         task->blocked = task->sigsuspend_saved_mask;
         task->sigsuspend_active = 0;
     }
+    signal_unlock_irqrestore(flags);
 }
 
 static int sigsuspend_mask(uint64_t mask)
 {
     task_struct_t *task = current;
+    unsigned long flags = signal_lock_irqsave();
     task->sigsuspend_saved_mask = task->blocked;
     task->sigsuspend_active = 1;
     task->blocked = mask & ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
+    signal_unlock_irqrestore(flags);
 
-    /* Wait until a signal is actually deliverable under the temporary mask.
-     * A wake-up for a blocked signal must not end sigsuspend.  Interrupts
-     * are disabled during syscalls, so this check and sleep_on() are atomic
-     * with respect to IRQ-driven wakeups. */
-    while (!(task->pending & ~task->blocked))
+    for (;;) {
+        flags = signal_lock_irqsave();
+        int pending = (task->pending & ~task->blocked) != 0;
+        signal_unlock_irqrestore(flags);
+        if (pending)
+            break;
         sleep_on(&task->wait);
+    }
     return -EINTR;
 }
 
@@ -255,8 +292,12 @@ int sys_rt_sigsuspend(void *user_mask, uint32_t sigsetsize)
     return sigsuspend_mask(linux_mask_to_kernel(mask64));
 }
 
-static void send_sigchld_info(task_struct_t *parent, task_struct_t *child,
-                               int code, int status)
+static int send_signal_info_locked(uint32_t pid, int signum,
+                                   const struct linux_siginfo *info,
+                                   sigqueue_node_t *prealloc, int *node_used);
+
+static void send_sigchld_info_locked(task_struct_t *parent, task_struct_t *child,
+                                     int code, int status)
 {
     if (!parent || parent == child || !parent->sighand) return;
     if (parent->sighand->hflags[SIGCHLD] & SA_NOCLDSTOP) return;
@@ -266,36 +307,60 @@ static void send_sigchld_info(task_struct_t *parent, task_struct_t *child,
     uint32_t *fx = (uint32_t *)si._sifields;
     fx[0] = child->pid; fx[1] = child->uid; fx[2] = (uint32_t)status;
     fx[3] = child->uticks; fx[4] = child->sticks;
-    (void)send_signal_info(parent->pid, SIGCHLD, &si);
+    (void)send_signal_info_locked(parent->pid, SIGCHLD, &si, NULL, NULL);
+}
+
+static void send_sigchld_info(task_struct_t *parent, task_struct_t *child,
+                               int code, int status)
+{
+    unsigned long flags = signal_lock_irqsave();
+    send_sigchld_info_locked(parent, child, code, status);
+    signal_unlock_irqrestore(flags);
 }
 
 /* Queued siginfo support.  Standard signals (1..31) do not queue multiple
  * instances; every queued record is consumed by do_signal/sigtimedwait. */
 int signal_pending_deliverable(struct task_struct *task)
 {
-    return task && (task->pending & ~task->blocked) != 0;
+    if (!task) return 0;
+    unsigned long flags = signal_lock_irqsave();
+    int r = (task->pending & ~task->blocked) != 0;
+    signal_unlock_irqrestore(flags);
+    return r;
 }
 
 void signal_queue_flush(struct task_struct *task)
 {
     if (!task) return;
+    list_head_t doomed;
+    INIT_LIST_HEAD(&doomed);
+    unsigned long flags = signal_lock_irqsave();
     list_head_t *pos, *tmp;
     list_for_each_safe(pos, tmp, &task->sigqueue) {
+        sigqueue_node_t *n = list_entry(pos, sigqueue_node_t, node);
+        list_del(&n->node);
+        list_add_tail(&n->node, &doomed);
+    }
+    signal_unlock_irqrestore(flags);
+    list_for_each_safe(pos, tmp, &doomed) {
         sigqueue_node_t *n = list_entry(pos, sigqueue_node_t, node);
         list_del(&n->node);
         kfree(n);
     }
 }
 
-int signal_dequeue_siginfo(task_struct_t *task, int sig, struct linux_siginfo *out)
+static int signal_dequeue_siginfo_locked(task_struct_t *task, int sig,
+                                         struct linux_siginfo *out,
+                                         sigqueue_node_t **victim)
 {
     list_head_t *pos, *tmp;
+    *victim = NULL;
     list_for_each_safe(pos, tmp, &task->sigqueue) {
         sigqueue_node_t *n = list_entry(pos, sigqueue_node_t, node);
         if (n->info.si_signo == sig) {
             if (out) *out = n->info;
             list_del(&n->node);
-            kfree(n);
+            *victim = n;
             /* Multiple queued instances of a real-time signal keep the
              * pending bit asserted until the final instance is consumed. */
             list_for_each(pos, &task->sigqueue) {
@@ -310,8 +375,21 @@ int signal_dequeue_siginfo(task_struct_t *task, int sig, struct linux_siginfo *o
     }
     return 0;
 }
-static int signal_queue_info(task_struct_t *task, int sig,
-                             const struct linux_siginfo *info)
+
+int signal_dequeue_siginfo(task_struct_t *task, int sig, struct linux_siginfo *out)
+{
+    sigqueue_node_t *victim = NULL;
+    unsigned long flags = signal_lock_irqsave();
+    int found = signal_dequeue_siginfo_locked(task, sig, out, &victim);
+    signal_unlock_irqrestore(flags);
+    if (victim)
+        kfree(victim);
+    return found;
+}
+
+static int signal_queue_info_locked(task_struct_t *task, int sig,
+                                    const struct linux_siginfo *info,
+                                    sigqueue_node_t *n, int *node_used)
 {
     if (sig < SIGRTMIN && (task->pending & SIG_BIT(sig)))
         return 0;
@@ -337,13 +415,13 @@ static int signal_queue_info(task_struct_t *task, int sig,
     uint32_t lim = task->rlimit_cur[RLIMIT_SIGPENDING];
     if (lim != RLIM_INFINITY && queued >= lim)
         return -EAGAIN;
-    sigqueue_node_t *n = (sigqueue_node_t *)kalloc(sizeof(*n));
-    if (!n) return -ENOMEM;
-    memset(n, 0, sizeof(*n));
+    if (!n)
+        return -ENOMEM;
     n->info = *info;
     n->info.si_signo = sig;
     INIT_LIST_HEAD(&n->node);
     list_add_tail(&n->node, &task->sigqueue);
+    if (node_used) *node_used = 1;
     return 0;
 }
 
@@ -351,7 +429,9 @@ static int signal_queue_info(task_struct_t *task, int sig,
  * send_signal - Set the pending bit on a task (no delivery here).
  * Safe from interrupt context: only touches task fields + wake_up().
  */
-int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
+static int send_signal_info_locked(uint32_t pid, int signum,
+                                   const struct linux_siginfo *info,
+                                   sigqueue_node_t *prealloc, int *node_used)
 {
     if (signum < 1 || signum >= NSIG)
         return -EINVAL;
@@ -360,9 +440,6 @@ int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
     if (!task || task->state == TASK_ZOMBIE || !task->sighand)
         return -ESRCH;
 
-    /* PID namespace init (namespace PID 1) only receives signals it has a
-     * handler for; SIGKILL/SIGSTOP are accepted only from an ancestor
-     * namespace.  Same-namespace SIGKILL/SIGSTOP are silently ignored. */
     if (task->pid == task->tgid && task->pid_ns != pidns_root_id() &&
         pidns_tgid_in(task, task->pid_ns) == 1) {
         uint32_t h = task->sighand->handlers[signum];
@@ -379,8 +456,6 @@ int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
         }
     }
 
-    /* Discard signals that are ignored by disposition.  Still wake blocked
-     * waiters so wait4() can re-scan for a zombie child. */
     uint32_t handler = task->sighand->handlers[signum];
     if (handler == SIG_IGN ||
         (handler == SIG_DFL && sig_default_ignores(signum) &&
@@ -391,19 +466,14 @@ int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
         return 0;
     }
 
-    int qr = signal_queue_info(task, signum, info);
+    int qr = signal_queue_info_locked(task, signum, info, prealloc, node_used);
     if (qr < 0) {
-        /* Standard signals and SIGKILL/SIGSTOP must not be lost merely
-         * because a siginfo queue exhausted RLIMIT_SIGPENDING.  They can be
-         * delivered with a basic SI_USER siginfo; queued real-time signals
-         * still report EAGAIN to their senders. */
         if (signum >= SIGRTMIN && signum != SIGKILL && signum != SIGSTOP)
             return qr;
     }
     task->pending |= SIG_BIT(signum);
     wake_up(&timer_wq);
 
-    /* SIGCONT: resume a stopped task and wake a blocked one. */
     if (signum == SIGCONT) {
         if (task->state == TASK_STOPPED) {
             task->state = TASK_READY;
@@ -412,7 +482,7 @@ int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
             task->continued = 1;
             task_struct_t *parent = find_task_by_pid(task->ppid);
             if (parent && parent != task) {
-                send_sigchld_info(parent, task, 6, SIGCONT);
+                send_sigchld_info_locked(parent, task, 6, SIGCONT);
                 wake_up(&parent->wait);
             }
         } else if (task->state == TASK_BLOCKED) {
@@ -421,19 +491,35 @@ int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
         return 0;
     }
 
-    /* A stopped task must be woken so it can handle a terminating signal. */
     if (task->state == TASK_STOPPED && sig_default_terminates(signum)) {
         task->state = TASK_READY;
         task->stop_sig = 0;
         task->stop_reported = 0;
     }
 
-    /* Wake a blocked task so it can notice the pending signal
-     * (read()/nanosleep() return -EINTR; wait() re-scans). */
     if (task->state == TASK_BLOCKED)
         wake_up(&task->wait);
 
     return 0;
+}
+
+int send_signal_info(uint32_t pid, int signum, const struct linux_siginfo *info)
+{
+    if (signum < 1 || signum >= NSIG)
+        return -EINVAL;
+    sigqueue_node_t *pre = NULL;
+    if (signum >= SIGRTMIN) {
+        pre = (sigqueue_node_t *)kalloc(sizeof(*pre));
+        if (!pre)
+            return -ENOMEM;
+    }
+    int used = 0;
+    unsigned long flags = signal_lock_irqsave();
+    int r = send_signal_info_locked(pid, signum, info, pre, &used);
+    signal_unlock_irqrestore(flags);
+    if (pre && !used)
+        kfree(pre);
+    return r;
 }
 
 int send_signal(uint32_t pid, int signum)
@@ -842,7 +928,6 @@ static int sigtimedwait_common(uint64_t waitmask, struct linux_siginfo *info,
     uint64_t ticks = 0;
     uint32_t start;
 
-    /* SIGKILL and SIGSTOP cannot be waited for. */
     waitmask &= ~(SIG_BIT(SIGKILL) | SIG_BIT(SIGSTOP));
 
     if (have_timeout) {
@@ -855,21 +940,29 @@ static int sigtimedwait_common(uint64_t waitmask, struct linux_siginfo *info,
 
     start = timer_get_ticks();
     for (;;) {
+        unsigned long flags = signal_lock_irqsave();
         uint64_t set = task->pending & waitmask;
         if (set) {
             int sig = __builtin_ctzll(set) + 1;
             task->pending &= ~SIG_BIT(sig);
-            if (!signal_dequeue_siginfo(task, sig, info))
+            sigqueue_node_t *victim = NULL;
+            int got = signal_dequeue_siginfo_locked(task, sig, info, &victim);
+            signal_unlock_irqrestore(flags);
+            if (victim)
+                kfree(victim);
+            if (!got)
                 fill_siginfo(info, sig);
             return sig;
         }
+        int deliverable = (task->pending & ~task->blocked) != 0;
+        signal_unlock_irqrestore(flags);
         if (have_timeout) {
             if (ticks == 0)
                 return -EAGAIN;
             if ((uint32_t)(timer_get_ticks() - start) >= ticks)
                 return -EAGAIN;
         }
-        if (task->pending & ~task->blocked)
+        if (deliverable)
             return -EINTR;
         sleep_on(&timer_wq);
     }
@@ -963,7 +1056,9 @@ static void fill_ucontext(struct linux_ucontext *uc, registers_t *regs,
 static int sigreturn_force_segv(registers_t *regs)
 {
     (void)regs;
+    unsigned long flags = signal_lock_irqsave();
     current->pending |= SIG_BIT(SIGSEGV);
+    signal_unlock_irqrestore(flags);
     return -EFAULT;
 }
 
